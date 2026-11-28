@@ -73,6 +73,32 @@ def test_cycle_and_duplicate_references_are_finite_and_deterministic(tmp_path):
     assert requirements_fingerprint(root) != initial
 
 
+@pytest.mark.parametrize("depth, exceeds_limit", [(100, False), (101, True), (1200, True)])
+def test_include_nesting_has_an_actionable_depth_limit(tmp_path, depth, exceeds_limit):
+    for index in range(depth + 1):
+        content = (
+            f"{'-r' if index % 2 else '-c'} {index + 1}.txt\n"
+            if index < depth
+            else "package>=1\n-r 0.txt\n"
+        )
+        (tmp_path / f"{index}.txt").write_text(content)
+    root = tmp_path / "0.txt"
+    if exceeds_limit:
+        with pytest.raises(
+            DependencyError, match="Requirements include nesting exceeds"
+        ) as error:
+            requirements_fingerprint(root)
+        message = str(error.value)
+        assert "100 levels" in message
+        assert str(root) in message
+        assert str(tmp_path / "101.txt") in message
+        assert "Flatten" in message
+    else:
+        initial = requirements_fingerprint(root)
+        (tmp_path / f"{depth}.txt").write_text("package>=2\n-r 0.txt\n")
+        assert requirements_fingerprint(root) != initial
+
+
 def test_equivalent_directory_trees_have_the_same_fingerprint(tmp_path):
     left = tmp_path / "left"
     left.mkdir()

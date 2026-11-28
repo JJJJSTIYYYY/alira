@@ -322,7 +322,8 @@ async def test_exact_sync_prunes_extras_but_run_preserves_them(
 ):
     env = deployment
     lock = await env.dependency.resolve(env.declaration, env.specs, cwd=env.root)
-    monkeypatch.setattr(code, "run_uv", AsyncMock())
+    installer = AsyncMock()
+    monkeypatch.setattr(code, "run_uv", installer)
     monkeypatch.setattr(code, "_installed_distributions", lambda: ({}, set()))
     monkeypatch.setattr(
         env.dependency,
@@ -334,13 +335,11 @@ async def test_exact_sync_prunes_extras_but_run_preserves_them(
             "kernel-runtime": "1.0",
         },
     )
-    uninstall = AsyncMock()
-    monkeypatch.setattr(env.dependency, "uninstall_packages", uninstall)
     await env.dependency.install(lock, cwd=env.root, prune=prune)
-    if prune:
-        assert uninstall.call_args.args == ({"unrelated"},)
-    else:
-        uninstall.assert_not_called()
+    removals = [
+        call.args for call in installer.await_args_list if call.args[0] == "uninstall"
+    ]
+    assert removals == ([("uninstall", "unrelated")] if prune else [])
 
 
 async def test_tampered_artifact_hash_fails_before_installation(

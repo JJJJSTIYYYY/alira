@@ -51,3 +51,24 @@
 - A module's `src/shared` only defines reusable methods and public types. Other modules may import these definitions, but must not use them to exchange runtime data or access the owning module's internal state. Instances of shared types carrying business data are transmitted through Apixis events.
 - Declare runtime module dependencies through `BaseModule.required_modules` so prerequisite modules are ready before dependents start. Modules awaiting alignment retain their current implementation until their alignment is explicitly requested.
 - Preserve dependency-direction and import-order checks in `tests/test_package_exports.py` when changing package exports or moving implementations.
+
+## Documentation Guidelines
+
+### 1. Organize by Reader and Responsibility
+
+- `docs/guides/`: Alira users; installation, commands, configuration, troubleshooting, and frequently asked questions.
+- `docs/development/`: framework developers; implementation details, ownership boundaries, key decisions, and code review findings.
+- `docs/modules/`: module authors; development conventions, declarations, lifecycle, public interfaces, and communication contracts.
+- Keep `docs/README.md` as the documentation index and the project `README.md` as a concise introduction and entry point. Split long documents by responsibility; link to the owning document instead of duplicating contracts.
+
+### 2. Describe the Current State
+
+- Base documentation on current source code and relevant tests. Verify dependency APIs against the actual dependency implementation or authoritative documentation rather than assuming old examples remain valid.
+- Only `docs/development/` may retain historical or obsolete decisions. Clearly distinguish those decisions from the current implementation. All other documentation, including the project README, must describe the current state without obsolete proposals, migration narratives, or accounts of the documentation editing process. Describe a currently supported migration command by its inputs and behavior.
+
+### 3. Keep Claims Specific and Verifiable
+
+- Explain commands and interfaces from the reader's perspective, including relevant completion, failure, cancellation, cleanup, and ownership semantics. Keep internal implementation details in `docs/development/` unless they affect a user's decision.
+- Keep common test commands and their prerequisites in `docs/development/`. Do not maintain a separate testing documentation directory, test-result snapshots, or exhaustive regression checklists; executable tests define the expected behavior.
+- When reviewing source while writing documentation, distinguish deliberate design tradeoffs, known limitations, and confirmed defects. Record a defect's trigger, evidence, impact, and implementation location in development documentation. Do not describe a proposed fix as implemented.
+- Update navigation, relative links, anchors, and source references when moving or splitting documents. Check local links and code fragment syntax; execute examples only when needed to verify their stated behavior.

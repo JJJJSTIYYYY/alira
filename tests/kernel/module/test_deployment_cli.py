@@ -134,6 +134,27 @@ async def test_cli_deployment_and_removal_survive_process_restarts(deployment_cl
     assert json.loads(ledger.read_text())["modules"] == {}
 
 
+def test_cli_reports_excessive_requirements_nesting_without_a_traceback(deployment_cli):
+    root, site, script = deployment_cli
+    module = root / "cli_modules/demo"
+    (module / "requirements.txt").write_text("-r 0.txt\n")
+    for index in range(101):
+        (module / f"{index}.txt").write_text(
+            f"-r {index + 1}.txt\n" if index < 100 else "left-pkg==1.0\n"
+        )
+
+    result = run_cli(root, script, "add", "demo")
+    assert result.returncode == 1
+    assert "Requirements include nesting exceeds 100 levels" in result.stderr
+    assert str(module / "100.txt") in result.stderr
+    assert "Flatten nested" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert "RecursionError" not in result.stderr
+    assert not (root / "state/modules.json").exists()
+    assert not (root / "state/modules.lock.json").exists()
+    assert installed(site) == {}
+
+
 async def test_cli_repairs_missing_locked_packages_without_changing_records(
     deployment_cli,
 ):

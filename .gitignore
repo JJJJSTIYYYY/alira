@@ -66,9 +66,6 @@ temp/
 *.db
 test-results
 
-# Development reference documents, it will be added back to the repository when the project is released
-/docs/reference/
-
 # Modules: ignore local/dev modules, keep the inner modules
 src/alira/modules/*
 !src/alira/modules/agent/

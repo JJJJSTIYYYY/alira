@@ -96,7 +96,7 @@ def _development_packages(directory: Path) -> set[str]:
 
     Follow included groups and installed distribution metadata, evaluating markers
     and requested extras for the current interpreter. Missing development packages
-    are not installed here; this only determines which packages pruning retains.
+    are not installed here; this only determines which packages removal retains.
     No resolver, project lock or network access is needed.
     """
     project = next(
@@ -575,7 +575,6 @@ class ModuleDependencies:
         """
         try:
             protected = kernel_packages()
-            development = _development_packages(cwd) if prune else set()
             if lock["kernel"] != {
                 "version": __version__,
                 "python": platform.python_version(),
@@ -625,10 +624,7 @@ class ModuleDependencies:
                     )
             if prune:
                 await self.uninstall_packages(
-                    self.installed().keys()
-                    - packages.keys()
-                    - protected.keys()
-                    - development,
+                    self.installed().keys() - packages.keys(),
                     cwd=cwd,
                     background=background,
                 )
@@ -640,14 +636,32 @@ class ModuleDependencies:
     async def uninstall_packages(
         self, names: Collection[str], *, cwd: Path, background: bool = False
     ) -> None:
-        """Remove distributions while releasing claims on kernel-owned files first."""
-        protected = kernel_packages()
-        removable = sorted(set(names) - protected.keys())
-        if removable:
-            try:
+        """Remove requested packages except kernel and installed project dev dependencies.
+
+        Args:
+            names: Canonical distribution names eligible for removal.
+            cwd: Module source root; its nearest ancestor pyproject.toml supplies
+                the dev group, including included groups, extras and transitive
+                dependencies. Missing development packages are not installed.
+            background: Capture uv output while awaiting completion.
+
+        Raises:
+            DependencyInstallError: Reading project configuration, releasing file
+                claims or uninstalling packages fails. Package changes may be partial.
+            asyncio.CancelledError: The uv child is killed and reaped, then propagated.
+
+        Other distributions' claims on kernel-owned files are released first.
+        If all requested packages are protected, uv is not invoked.
+        """
+        try:
+            protected = kernel_packages()
+            removable = sorted(
+                set(names) - protected.keys() - _development_packages(cwd)
+            )
+            if removable:
                 _release_kernel_file_claims(removable, protected)
                 await run_uv("uninstall", *removable, cwd=cwd, capture=background)
-            except (DependencyError, OSError) as exc:
-                raise DependencyInstallError(
-                    f"dependency removal failed: {exc}", hint=sync_hint()
-                ) from exc
+        except (DependencyError, OSError) as exc:
+            raise DependencyInstallError(
+                f"dependency removal failed: {exc}", hint=sync_hint()
+            ) from exc

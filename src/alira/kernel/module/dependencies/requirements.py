@@ -8,6 +8,8 @@ from urllib.parse import unquote, urlsplit
 
 from alira.kernel.module.dependencies.types import DependencyError
 
+_MAX_INCLUDE_DEPTH = 100
+
 
 def _included_paths(content: str, source: Path):
     """Yield resolved local -r/-c includes; retain remote references for uv to resolve.
@@ -65,8 +67,10 @@ def requirements_fingerprint(path: Path | None) -> str | None:
         content and root-relative paths; repeated/cyclic includes are visited once.
 
     Raises:
-        DependencyError: A local input is unreadable, not UTF-8 or has invalid include
-            syntax. Missing includes are errors rather than silently ignored.
+        DependencyError: A local input is unreadable, not UTF-8, has invalid include
+            syntax or exceeds 100 nested local includes. The root file is depth 0;
+            already visited inputs do not consume another level. Missing includes
+            are errors rather than silently ignored.
 
     Notes:
         Remote include URLs are hashed as text in their parent but never fetched;
@@ -78,10 +82,16 @@ def requirements_fingerprint(path: Path | None) -> str | None:
     visited = set()
     digest = hashlib.sha256()
 
-    def visit(source: Path) -> None:
+    def visit(source: Path, depth: int) -> None:
         """Hash one local input and traverse its includes once, rejecting unreadable content."""
         if source in visited:
             return
+        if depth > _MAX_INCLUDE_DEPTH:
+            raise DependencyError(
+                f"Requirements include nesting exceeds {_MAX_INCLUDE_DEPTH} levels "
+                f"at {source} (root: {root}). Flatten nested -r/--requirement "
+                "and -c/--constraint includes."
+            )
         visited.add(source)
         try:
             content = source.read_bytes()
@@ -100,9 +110,9 @@ def requirements_fingerprint(path: Path | None) -> str | None:
                 f"Requirements input must be UTF-8: {source}"
             ) from exc
         for included in _included_paths(text, source):
-            visit(included)
+            visit(included, depth + 1)
 
-    visit(root)
+    visit(root, 0)
     return digest.hexdigest()
 
 
@@ -110,7 +120,7 @@ def requirements_hash(path: Path | None) -> str | None:
     """Return the prefixed fingerprint used by declarations and locks, or None.
 
     Reads the same local inputs as requirements_fingerprint and propagates its
-    DependencyError when an input is unreadable or invalid.
+    DependencyError when an input is unreadable, invalid or nested beyond the limit.
     """
     digest = requirements_fingerprint(path)
     return f"sha256:{digest}" if digest is not None else None

@@ -217,6 +217,57 @@ async def test_kernel_packages_are_pinned_and_never_removed(
     assert installed(site) == {"shared-pkg": "1.0"}
 
 
+async def test_removal_preserves_dev_packages_and_their_transitive_dependencies(
+    environment, module_manager_factory
+):
+    root, packages, site = environment
+    wheel(packages, "dev-pkg", "1.0", ["shared-pkg==1.0", "extra-pkg[feature]"])
+    project = root / "pyproject.toml"
+    project.write_text(
+        '[dependency-groups]\ndev = [{include-group = "testing"}]\n'
+        'testing = ["dev-pkg"]\n'
+    )
+    before = project.read_bytes()
+    await run_uv(
+        "install",
+        "--no-index",
+        "--find-links",
+        str(packages),
+        "dev-pkg",
+        "right-pkg",
+        cwd=root,
+    )
+    manager = module_manager_factory(root)
+    add_module(manager, packages, "a", "left-pkg\ndev-pkg")
+    await manager.add("a")
+    assert installed(site) == {
+        "dev-pkg": "1.0",
+        "extra-pkg": "1.0",
+        "leaf-pkg": "1.0",
+        "shared-pkg": "1.0",
+        "left-pkg": "1.0",
+        "right-pkg": "1.0",
+    }
+
+    await manager.remove("a")
+    retained = {
+        "dev-pkg": "1.0",
+        "extra-pkg": "1.0",
+        "leaf-pkg": "1.0",
+        "shared-pkg": "1.0",
+        "right-pkg": "1.0",
+    }
+    assert installed(site) == retained
+    assert not manager.deployments
+    assert not manager.dependencies
+    assert project.read_bytes() == before
+
+    await manager.sync()
+    assert installed(site) == {
+        name: version for name, version in retained.items() if name != "right-pkg"
+    }
+
+
 async def test_uv_cancellation_reaps_process(tmp_path, monkeypatch):
     executable = tmp_path / "uv"
     pid_file = tmp_path / "pid"

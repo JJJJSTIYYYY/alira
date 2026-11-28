@@ -615,8 +615,10 @@ class ModuleManager:
     ) -> None:
         """Release declarations and exclusive packages, preserving sources by default.
 
-        Retained modules must not require a removed name. ``purge`` sends selected
-        sources to the system trash before changing packages. If trash fails,
+        Kernel packages and installed project dev dependencies remain protected,
+        including dev's transitive dependencies. Retained modules must not require
+        a removed name. ``purge`` sends selected sources to the system trash before
+        changing packages. If trash fails,
         permanent deletion requires an exact y/Y confirmation; other input or
         unavailable stdin cancels without changing packages. Errors restore
         sources and declaration/lock snapshots; package recovery after a package
