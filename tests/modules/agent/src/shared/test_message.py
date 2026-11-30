@@ -9,6 +9,7 @@ from my_llm import (
     TextContent,
     ToolMessage,
     UserMessage,
+    Usage,
 )
 
 from alira.modules.agent.src.shared.model.message import (
@@ -40,6 +41,7 @@ def test_from_middleware_preserves_native_fields_without_copying(
         protocol="openai_responses",
         item=ItemIdentity("item-1", "completed"),
         origin=Origin("$.output", {"id": "item-1"}),
+        usage=Usage(input=2, output=1, total=3),
         **tool_fields,
     )
     message = message_type.from_middleware(
@@ -53,6 +55,7 @@ def test_from_middleware_preserves_native_fields_without_copying(
     assert message.content is native.content
     assert message.item is native.item
     assert message.origin is native.origin
+    assert message.usage is native.usage
     assert message.user_uid == "user-1"
     assert message.conversation_uid == "conversation-1"
     assert message.uploaded_files == ["brief.pdf"]
@@ -68,7 +71,13 @@ def test_from_middleware_preserves_native_fields_without_copying(
         (AliraToolMessage, "tool", {"call_id": "call-1"}),
     ],
 )
-def test_record_round_trip_restores_business_message(message_type, role, tool_fields):
+@pytest.mark.parametrize(
+    "usage",
+    [None, Usage(), Usage(input=2, output=1, total=3, cached=1, reasoning=0, cache_write=1)],
+)
+def test_record_round_trip_restores_business_message(
+    message_type, role, tool_fields, usage
+):
     business_fields = {
         "message_uid": "message-1",
         "user_uid": "user-1",
@@ -76,7 +85,7 @@ def test_record_round_trip_restores_business_message(message_type, role, tool_fi
         "generation_id": "generation-1",
         "node_id": "node-1",
         "parent_id": "root",
-        "metadata": {"usage": {"total_tokens": 3}},
+        "metadata": {"duration": 1},
         "extensions": {"uploaded_files": ["brief.pdf"]},
     }
     message = message_type(
@@ -86,6 +95,7 @@ def test_record_round_trip_restores_business_message(message_type, role, tool_fi
         protocol="openai_responses",
         item=ItemIdentity("item-1", "completed"),
         origin=Origin("$.output", {"id": "item-1"}),
+        usage=usage,
         **business_fields,
         **tool_fields,
     )
@@ -94,6 +104,8 @@ def test_record_round_trip_restores_business_message(message_type, role, tool_fi
     assert {key: record[key] for key in business_fields} == business_fields
     assert record["content"] == [{"type": "text", "text": "上海"}]
     assert record["call_id"] == tool_fields.get("call_id")
+    assert record["usage"] == (usage.to_record() if usage is not None else None)
+    assert "origin" not in record
     assert not business_fields.keys() & message.to_wire().keys()
 
     # Storage-only fields do not become model fields or protocol content.
@@ -109,7 +121,9 @@ def test_record_round_trip_restores_business_message(message_type, role, tool_fi
     assert restored.to_record() == record
     assert restored.to_wire() == message.to_wire()
     assert restored.item == message.item
-    assert restored.origin == message.origin
+    assert restored.usage == usage
+    if usage is not None:
+        assert restored.usage is not usage
     assert restored.uploaded_files == ["brief.pdf"]
     assert all(not hasattr(restored, key) for key in storage_fields)
 

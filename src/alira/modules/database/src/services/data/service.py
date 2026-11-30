@@ -450,7 +450,8 @@ class DataService:
                 and have ``is_deleted = 0``.
                 ``message`` contains flat middleware Message fields: ``role``,
                 ordered ``content`` blocks, ``name``, ``protocol``, ``item`` and
-                ``origin``; ToolMessage also has ``call_id``. A unique
+                optional flat ``usage`` counters; ToolMessage also has ``call_id``.
+                Request source provenance is not stored. A unique
                 ``message_uid`` is required. ``generation_id``, ``node_id`` and
                 ``parent_id`` default to empty strings; ``metadata`` and
                 ``extensions`` default to objects. JSON values are native data.
@@ -473,7 +474,7 @@ class DataService:
         message = payload["message"]
         if not message:
             return business_error_result(StoreCode.INVALID_PAYLOAD)
-        for field in ("metadata", "extensions"):
+        for field in ("metadata", "extensions", "usage"):
             if message.get(field) is not None and not isinstance(message[field], dict):
                 return business_error_result(StoreCode.INVALID_PAYLOAD)
         validate_messages([message_wire_from_record(message)])
@@ -518,7 +519,7 @@ class DataService:
                         content=encode_json(message["content"]),
                         protocol=message.get("protocol"),
                         item=encode_optional_json(message.get("item")),
-                        origin=encode_optional_json(message.get("origin")),
+                        usage=encode_optional_json(message.get("usage")),
                         call_id=message.get("call_id"),
                         metadata=encode_json(message.get("metadata"), default={}),
                         extensions=encode_json(message.get("extensions"), default={}),
@@ -616,7 +617,7 @@ class DataService:
             Success: ``{"success": True, "code": 0, "messages": rows, "next_cursor": int}``.
                 Rows follow ascending ``msg_cursor`` order and contain
                 ``message_uid``, ``msg_cursor``, ``role``, ``name``, ``content``,
-                ``protocol``, ``item``, ``origin``, ``call_id``, ``metadata``,
+                ``protocol``, ``item``, ``usage``, ``call_id``, ``metadata``,
                 ``extensions``, ``timestamp``, ``generation_id``, ``node_id``,
                 ``parent_id``, ``user_uid``, ``conversation_uid`` and integer
                 ``is_deleted``. JSON columns are decoded; internal ``id`` and

@@ -11,9 +11,9 @@ from my_llm import (
     ModelProfile,
     ProviderProfile,
     TextContent,
-    UserMessage,
 )
 
+from alira.modules.agent.src.shared.model.message import AliraUserMessage
 from tests.modules.agent.src.sdk.test_bot import make_profile_bot
 
 
@@ -44,7 +44,7 @@ async def test_provider_options_pass_to_library_without_native_request_translati
     )
     monkeypatch.setattr(bot.llm, "generate", generate)
     await bot.invoke(
-        [UserMessage(role="user", content=[TextContent("hi")])],
+        [AliraUserMessage(content=[TextContent("hi")])],
         reasoning=True,
         extra_body={"temperature": 0.2},
     )

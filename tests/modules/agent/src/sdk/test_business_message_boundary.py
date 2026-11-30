@@ -13,6 +13,7 @@ from my_llm import (
     ProviderProfile,
     TextContent,
     ToolCall,
+    Usage,
 )
 
 from alira.modules.agent.src.shared.model.message import (
@@ -58,6 +59,7 @@ async def test_middleware_sdk_requests_exclude_business_fields(
         AliraUserMessage(content=[TextContent("weather?")], **business_fields),
         AliraAssistantMessage(
             content=[ToolCall("call-1", "weather", {"city": "Tokyo"})],
+            usage=Usage(input=12, output=5, total=17),
             **business_fields,
         ),
         AliraToolMessage(
@@ -82,11 +84,9 @@ async def test_middleware_sdk_requests_exclude_business_fields(
     )
     bot.bind_tools([weather.get_schema()])
     if streaming:
-        stream = await bot.stream(messages)
-        async with stream:
-            async for _ in stream:
-                pass
-        result = stream.result
+        async for _ in bot.stream(messages):
+            pass
+        result = bot.get_last_completed_message()
     else:
         result = await bot.invoke(messages)
     assert result.content[0].text == "hello"
@@ -100,3 +100,7 @@ async def test_middleware_sdk_requests_exclude_business_fields(
         assert not business_fields.keys() & request.keys()
         assert "call-1" in serialized and "sunny" in serialized
         assert "weather" in serialized and "Tokyo" in serialized
+        assert all(
+            "usage" not in message
+            for message in request.get("messages", request.get("input", []))
+        )

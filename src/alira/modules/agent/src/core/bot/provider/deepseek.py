@@ -1,4 +1,4 @@
-"""DeepSeek Responses presets. Field evidence: docs/provider-presets.md."""
+"""DeepSeek Responses presets."""
 
 from my_llm import (
     Attribute,

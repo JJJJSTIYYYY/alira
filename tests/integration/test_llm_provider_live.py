@@ -12,6 +12,7 @@ from alira.modules.agent.src.core.bot import (
     ModelProfile,
     ProviderProfile,
 )
+from alira.modules.agent.src.shared.model.generation import Generation, generation_context
 from alira.modules.agent.src.shared.model.message import AliraUserMessage
 
 pytestmark = pytest.mark.skipif(
@@ -23,8 +24,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def live_generation():
+    with generation_context(Generation(identity={
+        "id": "live-test", "name": "Live Test", "platform": "test",
+        "conversation_uid": "live-conversation",
+    })):
+        yield
+
+
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_live_chat(streaming):
+async def test_live_chat(streaming, live_generation):
     protocol = os.environ["ALIRA_LIVE_PROTOCOL"]
     token_paths = {
         "openai_chat": "$.max_completion_tokens",
@@ -61,11 +71,9 @@ async def test_live_chat(streaming):
     )
     history = [AliraUserMessage(content=[TextContent("Reply with exactly: OK")])]
     if streaming:
-        stream = await bot.stream(history, api_key=os.environ["ALIRA_LIVE_API_KEY"])
-        async with stream:
-            async for event in stream:
-                assert isinstance(event, MessageEvent)
-        assert stream.result.content
+        async for event in bot.stream(history, api_key=os.environ["ALIRA_LIVE_API_KEY"]):
+            assert isinstance(event, MessageEvent)
+        assert bot.get_last_completed_message().content
     else:
         assert (
             await bot.invoke(history, api_key=os.environ["ALIRA_LIVE_API_KEY"])

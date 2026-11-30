@@ -130,6 +130,7 @@ async def test_restored_message_records_are_normalized_before_reads(tmp_path, pa
                             "metadata": None,
                             "extensions": '{"task":{"type":"review"}}',
                             "item": '{"id":"item-1"}',
+                            "usage": '{"input":2,"output":1,"total":3}',
                         }
                     ],
                     "expires_at": 10**20,
@@ -147,6 +148,7 @@ async def test_restored_message_records_are_normalized_before_reads(tmp_path, pa
             "metadata": {},
             "extensions": {"task": {"type": "review"}},
             "item": {"id": "item-1"},
+            "usage": {"input": 2, "output": 1, "total": 3},
         }
     ]
 

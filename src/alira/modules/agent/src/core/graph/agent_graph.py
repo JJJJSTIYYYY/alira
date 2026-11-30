@@ -1,4 +1,4 @@
-'''AgentGraph should only manage a context prepare node, a messages compressor node and a llm node.
+'''AgentGraph should only manage a context prepare node, a messages __COMPRESSOR__ node and a llm node.
 The tool node should be portable; we simply send a tool call event to the foreign tool module
 and wait its result whenever a tool call is generated.
 '''

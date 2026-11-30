@@ -115,9 +115,9 @@ messages = Table(
     Column("protocol", Text),
     Column("item", Text, CheckConstraint("item IS NULL OR json_type(item) = 'object'")),
     Column(
-        "origin",
+        "usage",
         Text,
-        CheckConstraint("origin IS NULL OR json_type(origin) = 'object'"),
+        CheckConstraint("usage IS NULL OR json_type(usage) = 'object'"),
     ),
     Column("call_id", Text),
     CheckConstraint(

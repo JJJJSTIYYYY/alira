@@ -1,4 +1,4 @@
-"""MiMo V2.6 Responses presets. Field evidence: docs/provider-presets.md."""
+"""MiMo V2.6 Responses presets."""
 
 from my_llm import (
     Attribute,

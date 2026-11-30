@@ -10,6 +10,7 @@ from my_llm import (
     TextContent,
     ToolCall,
     ToolMessage,
+    Usage,
 )
 
 from alira.modules.database.src.services.data import DataService
@@ -49,7 +50,8 @@ async def test_sqlite_content_and_protocol_fields_round_trip(
                     TextContent(text),
                     ToolCall("c1", "weather", {"city": "上海"}),
                 ],
-                metadata={"usage": {"total": 3}},
+                usage=Usage(input=2, output=1, total=3, cached=1, reasoning=0, cache_write=1),
+                metadata={"duration": 1},
                 extensions={"custom": {"x": 1}},
             ),
             AliraToolMessage(
@@ -62,7 +64,7 @@ async def test_sqlite_content_and_protocol_fields_round_trip(
                     ),
                 ],
             ),
-            AliraAssistantMessage(content=[TextContent("done")]),
+            AliraAssistantMessage(content=[TextContent("done")], usage=Usage()),
         ]
         payload = {"user_uid": "user-1", "conversation_uid": "conv-1"}
         for index, message in enumerate(original):
@@ -84,6 +86,8 @@ async def test_sqlite_content_and_protocol_fields_round_trip(
             assert type(restored) is type(message)
             assert restored.to_record() == message.to_record()
             assert restored.to_wire() == message.to_wire()
+            assert restored.usage == message.usage
+            assert "origin" not in row
             assert "id" not in row and "conversation_id" not in row
             assert row["conversation_uid"] == "conv-1" and row["user_uid"] == "user-1"
             assert row["generation_id"] == "generation-1"
@@ -162,11 +166,11 @@ async def test_storage_rejects_unsupported_roles_and_mismatched_tool_identity(
     [
         {"item": "invalid"},
         {"item": {"unknown": "field"}},
-        {"origin": "invalid"},
-        {"origin": {"path": "$.output"}},
+        {"usage": "invalid"},
+        {"usage": []},
     ],
 )
-async def test_invalid_record_identity_does_not_allocate_a_cursor(
+async def test_invalid_record_fields_do_not_allocate_a_cursor(
     tmp_path, monkeypatch, invalid_fields
 ):
     db = DataService(tmp_path / "invalid-identity.sqlite3")
@@ -185,7 +189,7 @@ async def test_invalid_record_identity_does_not_allocate_a_cursor(
                 },
             }
         )
-        assert not result["success"]
+        assert result["code"] != 0
         assert (await db.list_messages(payload))["messages"] == []
         assert (await db.get_conversation(payload))["messages"][0]["latest_cursor"] == 0
     finally:

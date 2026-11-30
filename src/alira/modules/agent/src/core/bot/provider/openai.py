@@ -1,4 +1,4 @@
-"""OpenAI Responses presets. Field evidence: docs/provider-presets.md."""
+"""OpenAI Responses presets."""
 
 from my_llm import (
     Attribute,

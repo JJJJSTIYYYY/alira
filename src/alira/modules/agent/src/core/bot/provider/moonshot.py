@@ -1,4 +1,4 @@
-"""Kimi Responses and model-specific Chat presets. Evidence: docs/provider-presets.md."""
+"""Kimi Responses and model-specific Chat presets."""
 
 from my_llm import (
     Attribute,

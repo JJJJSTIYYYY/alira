@@ -4,7 +4,7 @@ from typing import TypedDict
 
 
 class AgentIdentity(TypedDict):
-    """Identify an Alira user on a platform."""
+    """Identify an Alira user on a platform. It is used to distinguish between user-level resources."""
 
     id: str  # user_uid
     name: str  # username
@@ -12,7 +12,7 @@ class AgentIdentity(TypedDict):
 
 
 class ConversationIdentity(AgentIdentity):
-    """Identify one conversation belonging to an Alira user."""
+    """Identify one conversation belonging to an Alira user. It is used to distinguish between conversation-level resources."""
 
     conversation_uid: str
 

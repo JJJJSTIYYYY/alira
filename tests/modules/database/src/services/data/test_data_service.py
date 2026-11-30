@@ -95,7 +95,7 @@ async def test_lifecycle_helpers_and_transaction_rollback(tmp_path):
             "content",
             "protocol",
             "item",
-            "origin",
+            "usage",
             "call_id",
             "metadata",
             "extensions",

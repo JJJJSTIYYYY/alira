@@ -11,8 +11,8 @@ from my_llm import (
     InstructionMessage,
     ItemIdentity,
     Message,
+    MessageEvent,
     MessageStream,
-    Origin,
     ToolMessage,
     UserMessage,
     ImageContent,
@@ -21,9 +21,10 @@ from my_llm import (
     TextContent,
     ToolCall,
     ToolResult,
-    Usage
+    Usage,
 )
 from my_llm.middleware.models import messages_from_wire
+from pydantic import BaseModel, Field
 
 
 @dataclass(kw_only=True)
@@ -43,29 +44,28 @@ class AliraMessageExtension:
     extensions: dict[str, Any] = field(default_factory=dict)
 
     def to_record(self) -> dict[str, Any]:
-        """Project native and business fields, keeping tool identity outside content."""
+        """Project persistent fields, serializing Usage and omitting request provenance.
+
+        Protocol and item identity are retained for native history replay. Origin
+        only locates values for diagnostics and is regenerated when history is read.
+        """
         return {
             "role": self.role,
             "content": [part.to_wire() for part in self.content],
             "name": self.name,
             "protocol": self.protocol,
             "item": self.item.to_wire() if self.item is not None else None,
-            "origin": {"path": self.origin.path, "value": self.origin.value}
-            if self.origin is not None
-            else None,
+            "usage": self.usage.to_record() if self.usage is not None else None,
             "call_id": self.call_id if isinstance(self, ToolMessage) else None,
             **{f.name: getattr(self, f.name) for f in fields(AliraMessageExtension)},
         }
 
     @classmethod
     def from_record(cls, record: dict[str, Any]) -> Self:
-        """Restore a database record through the library's middleware parser."""
+        """Restore typed content and Usage with fresh middleware source provenance."""
         (message,) = messages_from_wire([message_wire_from_record(record)])
         message.item = (
             ItemIdentity(**record["item"]) if record.get("item") is not None else None
-        )
-        message.origin = (
-            Origin(**record["origin"]) if record.get("origin") is not None else None
         )
         return cls.from_middleware(
             message,
@@ -88,6 +88,8 @@ class AliraMessageExtension:
                     f"{cls.__name__} does not support role {message.role!r}"
                 )
             message_class = cls
+        if message_class is AliraUserMessage and message.name == "__COMPRESSOR__":
+            message_class = AliraCompressedMessage
         native_type = ToolMessage if isinstance(message, ToolMessage) else Message
         return message_class(
             **{f.name: getattr(message, f.name) for f in fields(native_type)},
@@ -127,36 +129,6 @@ class AliraMessageExtension:
         else:
             self.extensions["referenced_message"] = value
 
-    @property
-    def task(self) -> dict[str, Any] | None:
-        value = self.extensions.get("task")
-        return value if isinstance(value, dict) else None
-
-    @task.setter
-    def task(self, value: dict[str, Any] | None) -> None:
-        if value is None:
-            self.extensions.pop("task", None)
-        else:
-            self.extensions["task"] = value
-
-    @property
-    def todo_list(self) -> list[dict[str, Any]]:
-        value = self.extensions.get("todo_list")
-        return value if isinstance(value, list) else []
-
-    @todo_list.setter
-    def todo_list(self, value: list[dict[str, Any]]) -> None:
-        self.extensions["todo_list"] = value
-
-    @property
-    def system_instruction(self) -> list[str]:
-        value = self.extensions.get("system_instruction")
-        return value if isinstance(value, list) else []
-
-    @system_instruction.setter
-    def system_instruction(self, value: list[str]) -> None:
-        self.extensions["system_instruction"] = value
-
 
 @dataclass(slots=True)
 class AliraSystemMessage(InstructionMessage, AliraMessageExtension):
@@ -173,6 +145,17 @@ class AliraUserMessage(UserMessage, AliraMessageExtension):
     """User message bound to an Alira DB record."""
 
     role: Literal["user"] = "user"
+
+
+@dataclass(slots=True)
+class AliraCompressedMessage(AliraUserMessage):
+    """Compressed context carried as a user message named ``__COMPRESSOR__``.
+
+    Inherits user-message content and application fields. Middleware and record
+    restoration recognize this variant by its user role and __COMPRESSOR__ name.
+    """
+
+    name: Literal["__COMPRESSOR__"] = "__COMPRESSOR__"
 
 
 @dataclass(slots=True)
@@ -193,6 +176,7 @@ AliraMessage: TypeAlias = (
     AliraSystemMessage | AliraUserMessage | AliraAssistantMessage | AliraToolMessage
 )
 AliraMessageStream: TypeAlias = MessageStream
+AliraMessageEvent: TypeAlias = MessageEvent
 
 _MESSAGE_CLASSES_BY_ROLE = {
     "system": AliraSystemMessage,
@@ -217,14 +201,9 @@ def message_wire_from_record(record: dict[str, Any]) -> dict[str, Any]:
         not isinstance(item, dict) or not item.keys() <= {"id", "status"}
     ):
         raise ValueError("message item must contain only id and status")
-    origin = record.get("origin")
-    if origin is not None and (
-        not isinstance(origin, dict) or origin.keys() != {"path", "value"}
-    ):
-        raise ValueError("message origin requires path and value")
     wire = {
         key: record[key]
-        for key in ("role", "content", "name", "protocol", "item")
+        for key in ("role", "content", "name", "protocol", "item", "usage")
         if record.get(key) is not None
     }
     if role == "tool":
@@ -241,14 +220,76 @@ def message_wire_from_record(record: dict[str, Any]) -> dict[str, Any]:
     return wire
 
 
+class CompressedContext(BaseModel):
+    user_intent: str | None = Field(
+        default=None,
+        description="The user's current intent, goals, and expected outcomes.",
+    )
+
+    user_requirements: list[str] = Field(
+        default_factory=list,
+        description="Relevant explicit user requirements, constraints, and preferences.",
+    )
+
+    decisions: list[str] = Field(
+        default_factory=list,
+        description="Established decisions and their rationale.",
+    )
+
+    unresolved: list[str] = Field(
+        default_factory=list,
+        description="Unresolved questions, pending tasks, and unverified issues.",
+    )
+
+    context: str = Field(
+        default="",
+        description=(
+            "Additional context necessary for subsequent reasoning or conversation. "
+            "Organize information freely using any appropriate format. "
+            "Preserve important details and semantic relationships. "
+            "Retain precision-sensitive information verbatim when necessary."
+        ),
+    )
+
+    def to_message(self) -> AliraCompressedMessage:
+        """Return a compressed user message with tagged, readable context.
+
+        Nonempty fields appear in named sections inside ``<compressed_context>``.
+        Requirements, decisions and unresolved items use bullet lists; intent
+        and context retain their original text. Empty fields are omitted.
+        The message uses the default ``__COMPRESSOR__`` name and newly
+        initialized application fields.
+        """
+        sections: list[str] = []
+        if self.user_intent:
+            sections.append(f"<user_intent>\n{self.user_intent}\n</user_intent>")
+        for tag, items in (
+            ("user_requirements", self.user_requirements),
+            ("decisions", self.decisions),
+            ("unresolved", self.unresolved),
+        ):
+            if items:
+                text = "\n".join(f"- {item}" for item in items)
+                sections.append(f"<{tag}>\n{text}\n</{tag}>")
+        if self.context:
+            sections.append(f"<context>\n{self.context}\n</context>")
+        text = "\n\n".join(sections)
+        return AliraCompressedMessage(
+            content=[TextContent(f"<compressed_context>\n{text}\n</compressed_context>")]
+        )
+
+
 __all__ = [
-    "AliraMessage",
     "AliraMessageStream",
+    "AliraMessageEvent",
+    "AliraMessage",
     "AliraAssistantMessage",
+    "AliraCompressedMessage",
     "AliraMessageExtension",
     "AliraSystemMessage",
     "AliraToolMessage",
     "AliraUserMessage",
+    "CompressedContext",
     "message_wire_from_record",
     "ImageContent",
     "MessageContent",
@@ -256,5 +297,5 @@ __all__ = [
     "TextContent",
     "ToolCall",
     "ToolResult",
-    "Usage"
+    "Usage",
 ]

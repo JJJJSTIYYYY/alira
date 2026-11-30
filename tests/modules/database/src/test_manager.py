@@ -98,7 +98,7 @@ async def test_query_store_round_trip_cache_isolation_and_restart(
             "parent_id": "-",
             "role": "assistant",
             "content": [{"type": "text", "text": "null"}],
-            "metadata": {"usage": {"total": 2}},
+            "usage": {"total": 2},
         }
         if as_object:
             from alira.modules.agent.src.shared.model.message import AliraAssistantMessage
@@ -126,7 +126,7 @@ async def test_query_store_round_trip_cache_isolation_and_restart(
                 "conversation_id",
             )
         )
-        cached["messages"]["messages"][0].metadata["usage"]["total"] = 999
+        cached["messages"]["messages"][0].usage.total = 999
         state = manager._state
         await manager.stop()
         assert not state.thread.is_alive()
@@ -906,7 +906,7 @@ async def test_system_messages_are_rejected_before_persistence(manager, as_recor
 async def test_search_returns_business_messages_and_separate_conversation_details(
     manager, action
 ):
-    from my_llm import TextContent
+    from my_llm import TextContent, Usage
 
     from alira.modules.agent.src.shared.model.message import AliraAssistantMessage, AliraUserMessage
 
@@ -919,7 +919,7 @@ async def test_search_returns_business_messages_and_separate_conversation_detail
         ),
         AliraAssistantMessage(
             content=[TextContent("find this answer")],
-            metadata={"usage": {"total": 2}},
+            usage=Usage(total=2),
             extensions={"task": {"type": "review"}},
         ),
     ]

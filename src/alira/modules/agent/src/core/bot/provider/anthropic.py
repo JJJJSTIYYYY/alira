@@ -1,4 +1,4 @@
-"""Claude adaptive-thinking presets. Field evidence: docs/provider-presets.md."""
+"""Claude adaptive-thinking presets."""
 
 from my_llm import (
     Attribute,

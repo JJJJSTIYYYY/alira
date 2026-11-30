@@ -1,10 +1,10 @@
-"""Alira persistence retains generated reasoning across database and cache restarts."""
+"""Alira persistence retains generated reasoning and Usage across restarts."""
 
 import json
 
 import httpx
 import pytest
-from my_llm import TextContent, UserMessage
+from my_llm import TextContent, Usage
 
 from tests.modules.agent.src.sdk.test_bot_protocols import install_sdk
 
@@ -12,7 +12,7 @@ from tests.modules.agent.src.sdk.test_bot_protocols import install_sdk
 @pytest.mark.parametrize(
     "provider,model", [("deepseek", "deepseek-flash"), ("anthropic", "claude-opus-5-5")]
 )
-async def test_sdk_reasoning_survives_database_and_cache_restart(
+async def test_sdk_reasoning_and_usage_survive_database_and_cache_restart(
     tmp_path, monkeypatch, provider, model
 ):
     from alira.modules.agent.src.core.bot import AliraBot
@@ -51,6 +51,8 @@ async def test_sdk_reasoning_survives_database_and_cache_restart(
         payload = {"user_uid": "user-1", "conversation_uid": "conv-1"}
         user = AliraUserMessage(content=[TextContent("hi")])
         answer = await bot.invoke([user], api_key="test")
+        assert isinstance(answer.usage, Usage)
+        assert answer.usage.input is not None and answer.usage.output is not None
         record = answer.to_record()
         assert (await db.append_message({**payload, "message": record}))["success"]
         assert (await cache.set_messages({**payload, "messages": [record]}))[
@@ -63,6 +65,7 @@ async def test_sdk_reasoning_survives_database_and_cache_restart(
         row = (await db.list_messages(payload))["messages"][0]
         cached = (await cache.get_messages(payload))["messages"][0]
         restored = AliraMessageExtension.from_record(row)
+        assert restored.usage == answer.usage
         assert restored.to_wire() == answer.to_wire()
         assert (
             AliraMessageExtension.from_record(cached).to_wire() == answer.to_wire()
@@ -71,7 +74,7 @@ async def test_sdk_reasoning_survives_database_and_cache_restart(
             [
                 user,
                 restored,
-                UserMessage(role="user", content=[TextContent("continue")]),
+                AliraUserMessage(content=[TextContent("continue")]),
             ],
             api_key="test",
         )

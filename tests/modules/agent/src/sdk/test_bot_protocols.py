@@ -13,12 +13,11 @@ from my_llm import (
     ModelProfile,
     ProviderProfile,
     TextContent,
-    UserMessage,
 )
 from openai import AsyncOpenAI
 
 from alira.modules.tool.src import ToolNode
-from alira.modules.agent.src.shared.model.message import AliraAssistantMessage, AliraUserMessage
+from alira.modules.agent.src.shared.model.message import AliraUserMessage
 from tests.modules.agent.src.sdk.test_bot import make_profile_bot, weather
 
 
@@ -43,6 +42,7 @@ def wire(protocol):
                 "response": {
                     "id": "r",
                     "status": "completed",
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
                     "output": [
                         {
                             "type": "message",
@@ -154,14 +154,16 @@ async def test_sdk_protocols_keep_chat_input_and_output(
     bot.bind_tools([weather.get_schema()]).set_tool_permission()
     messages = [AliraUserMessage(content=[TextContent("hi")])]
     if streaming:
-        stream = await bot.stream(messages, api_key="test")
-        async with stream:
-            events = [event async for event in stream]
+        events = [event async for event in bot.stream(messages, api_key="test")]
         assert all(isinstance(event, MessageEvent) for event in events)
-        result = AliraAssistantMessage.from_middleware(stream.result)
+        result = bot.get_last_completed_message()
     else:
         result = await bot.invoke(messages, api_key="test")
     assert result.content[0].text == "hello"
+    if protocol == "openai_chat":
+        assert result.usage is None
+    else:
+        assert result.usage.input == 1 and result.usage.output == 1
     body = json.loads(requests[0].content)
     assert "hi" in str(body)
     assert "weather" in str(body)

@@ -6,6 +6,7 @@ from my_llm import (
     TextContent,
     ToolCall,
     ToolMessage,
+    Usage,
 )
 
 from alira.modules.agent.src.shared.model.message import AliraAssistantMessage, AliraToolMessage
@@ -21,7 +22,8 @@ def test_message_object_keeps_application_fields_out_of_protocol():
             TextContent("answer"),
             ToolCall("call-1", "search", {"query": "alira"}),
         ],
-        metadata={"usage": {"input_tokens": 2}},
+        usage=Usage(input=2),
+        metadata={"source": "test"},
         extensions={"uploaded_files": ["brief.pdf"]},
     )
     assert isinstance(message, AssistantMessage)
@@ -44,15 +46,11 @@ def test_extension_properties_update_the_underlying_dictionary():
     assert message.role == "tool"
     message.active_file = "notes.md"
     message.referenced_message = {"role": "user"}
-    message.task = {"type": "automated_task"}
-    message.todo_list = [{"content": "read", "status": "pending"}]
-    message.system_instruction = ["cite sources"]
+    message.uploaded_files = ["notes.md"]
     assert message.extensions == {
         "active_file": "notes.md",
         "referenced_message": {"role": "user"},
-        "task": {"type": "automated_task"},
-        "todo_list": [{"content": "read", "status": "pending"}],
-        "system_instruction": ["cite sources"],
+        "uploaded_files": ["notes.md"],
     }
-    message.active_file = message.referenced_message = message.task = None
-    assert not {"active_file", "referenced_message", "task"} & message.extensions.keys()
+    message.active_file = message.referenced_message = None
+    assert not {"active_file", "referenced_message"} & message.extensions.keys()

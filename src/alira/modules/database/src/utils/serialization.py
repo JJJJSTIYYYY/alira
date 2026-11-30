@@ -11,7 +11,7 @@ from typing import Any
 
 from alira.utils.serialization import json_default
 
-JSON_MESSAGE_FIELDS = ("item", "origin")
+JSON_MESSAGE_FIELDS = ("item", "usage")
 
 
 def encode_json(value: Any, *, default: Any = None) -> str:

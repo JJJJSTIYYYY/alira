@@ -17,7 +17,6 @@ from my_llm import (
     ProviderProfile,
     ReasoningContent,
     TextContent,
-    UserMessage,
     omit,
 )
 from my_llm.codec.openai.chat.prebuilt import chat_semantic_loss_hook
@@ -194,16 +193,14 @@ async def test_middleware_bot_preserves_native_reasoning_feedback(
         ),
     )
     if streaming:
-        stream = await bot.stream(
-            [UserMessage(role="user", content=[TextContent("hi")])], api_key="test"
-        )
-        async with stream:
-            async for _ in stream:
-                pass
-        result = stream.result
+        async for _ in bot.stream(
+            [AliraUserMessage(content=[TextContent("hi")])], api_key="test"
+        ):
+            pass
+        result = bot.get_last_completed_message()
     else:
         result = await bot.invoke(
-            [UserMessage(role="user", content=[TextContent("hi")])], api_key="test"
+            [AliraUserMessage(content=[TextContent("hi")])], api_key="test"
         )
     thinking = next(
         part for part in result.content if isinstance(part, ReasoningContent)
@@ -394,11 +391,9 @@ async def test_each_builtin_preset_dispatches_through_official_sdk(
     history = [AliraUserMessage(content=[TextContent("hi")])]
     bot.bind_tools([weather.get_schema()])
     if streaming:
-        stream = await bot.stream(history, api_key="test")
-        async with stream:
-            async for _ in stream:
-                pass
-        result = stream.result
+        async for _ in bot.stream(history, api_key="test"):
+            pass
+        result = bot.get_last_completed_message()
     else:
         result = await bot.invoke(history, api_key="test")
     assert result.content[0].text == "hello"

@@ -270,8 +270,9 @@ class StoreExecutor:
         Args:
             payload: Required ``user_uid``, ``conversation_uid`` and ``message`` (an
                 AliraMessage or flat record). The message requires ``role`` and
-                ``content``; optional identity, node, metadata, extensions and protocol
-                fields follow DataService.append_message. The caller retains ownership.
+                ``content``; optional identity, node, metadata, extensions, protocol
+                and flat ``usage`` fields follow DataService.append_message. Source
+                provenance is not persisted. The caller retains ownership.
 
         Returns:
             ``{"success": True, "code": 0, "messages": result}``, where result is
