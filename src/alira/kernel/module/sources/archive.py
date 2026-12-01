@@ -1,6 +1,7 @@
 """Validate and atomically publish project-local module source trees."""
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from zipfile import BadZipFile, ZipFile
 from alira.kernel.module.dependencies.ledger import DependencyLedger
 from alira.kernel.module.dependencies.types import DependencyError
 from alira.kernel.module.discovery.catalog import ModuleSpec, module_directory
+from alira.shared.application import config
 
 
 def prepare_source(source: str, directory: Path, ref: str | None = None) -> Path:
@@ -180,8 +182,10 @@ def source_hash(directory: Path) -> str:
     return digest.hexdigest()
 
 
-def _source_receipt(staging: Path, source: str, ref: str | None) -> Path:
-    """Key a retry receipt by source identity and local input content."""
+def _source_receipt(
+    staging: Path, source: str, ref: str | None, modules_root: Path
+) -> Path:
+    """Key a project retry receipt by source identity and local input content."""
     parsed = urlsplit(source)
     if parsed.scheme == "https":
         identity = {"url": source, "ref": ref}
@@ -200,6 +204,7 @@ def _source_receipt(staging: Path, source: str, ref: str | None) -> Path:
                 "Module source must be a local ZIP, directory or a GitHub repository URL"
             )
         identity = {"path": str(local), "sha256": digest, "ref": ref}
+    identity["modules-root"] = str(modules_root.resolve())
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return staging / f"receipt-{key}.json"
 
@@ -233,8 +238,10 @@ async def publish_source(
         asyncio.CancelledError: Cancellation after the preparation worker exits.
 
     Notes:
-        Staging lives under modules_root/.alira-staging so os.replace is atomic.
-        Small publication receipts remain there for interrupted-batch retries;
+        Staging lives under ALIRA_HOME_PROJECTS/.alira-staging. If the destination
+        is on another filesystem, prepared sources are copied into a temporary
+        sibling before atomic publication. Temporary trees are cleaned on exit.
+        Small project-specific receipts remain for interrupted-batch retries;
         they contain source identities and digests, never source archives or trees.
         Matching installed content is reused without downloading or extracting it.
         Local input changes invalidate receipts. Git receipts identify the requested
@@ -245,8 +252,8 @@ async def publish_source(
         raise DependencyError(f"Module source root does not exist: {modules_root}")
     if ref is not None and urlsplit(source).scheme != "https":
         raise DependencyError("--ref is only supported for GitHub repositories")
-    staging = modules_root / ".alira-staging"
-    receipt = _source_receipt(staging, source, ref)
+    staging = Path(config.ALIRA_HOME_PROJECTS) / ".alira-staging"
+    receipt = _source_receipt(staging, source, ref, modules_root)
     expected = expected_hash.removeprefix("sha256:") if expected_hash else None
     if receipt.exists():
         record = json.loads(receipt.read_text(encoding="utf-8"))
@@ -259,7 +266,7 @@ async def publish_source(
                     f"Module '{name}' already exists with different content; existing sources are preserved"
                 )
             return name, metadata
-    staging.mkdir(exist_ok=True)
+    staging.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="source-", dir=staging) as temporary:
         spec = await prepare_module_source(source, Path(temporary), modules_root, ref)
         digest = source_hash(spec.directory)
@@ -291,7 +298,17 @@ async def publish_source(
             ).encode(),
         )
         if not exists:
-            os.replace(spec.directory, destination)
+            try:
+                os.replace(spec.directory, destination)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                with TemporaryDirectory(
+                    prefix=".alira-publish-", dir=modules_root
+                ) as local:
+                    prepared = Path(local) / spec.name
+                    shutil.copytree(spec.directory, prepared)
+                    os.replace(prepared, destination)
             if on_publish is not None:
                 on_publish(spec.name)
         return spec.name, metadata
@@ -316,6 +333,8 @@ def uninstall_sources(modules_dir: Path, names: Collection[str]) -> Iterator[Non
         BaseExceptionGroup: The original failure and incomplete source restoration.
 
     Notes:
+        Backups use temporary subdirectories of ALIRA_HOME_TMP and are cleaned
+        after successful removal or restoration.
         System trash failure prompts once for permission to permanently delete
         remaining sources. Only an exact y or Y response accepts; every other
         response or unavailable input cancels. Body failure, cancellation or
@@ -328,7 +347,10 @@ def uninstall_sources(modules_dir: Path, names: Collection[str]) -> Iterator[Non
     for directory in directories:
         if not (directory / "main.py").is_file():
             raise DependencyError(f"Module not found: {directory.name}")
-    with TemporaryDirectory(prefix="alira-uninstall-") as temporary:
+    Path(config.ALIRA_HOME_TMP).mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(
+        prefix="alira-uninstall-", dir=config.ALIRA_HOME_TMP
+    ) as temporary:
         backup = Path(temporary)
         for directory in directories:
             shutil.copytree(directory, backup / directory.name, symlinks=True)

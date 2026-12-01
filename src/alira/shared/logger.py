@@ -16,6 +16,7 @@ from threading import Condition, RLock, Thread
 from typing import Any, ClassVar
 
 from alira.shared.application.config import (
+    ALIRA_HOME_LOGS,
     DEBUG_LEVEL,
     LOG_BUFFER_SIZE,
     MAX_LOG_FILE_SIZE,
@@ -273,7 +274,7 @@ class Logger:
     """Colored console logging with bounded, batched background file output."""
 
     _writer: ClassVar[LogWriter] = LogWriter(
-        Path.home() / ".alira" / "logs", LOG_BUFFER_SIZE, MAX_LOG_FILE_SIZE
+        ALIRA_HOME_LOGS, LOG_BUFFER_SIZE, MAX_LOG_FILE_SIZE
     )
     _time_cache: ClassVar[tuple[int | None, str]] = (None, "")
 

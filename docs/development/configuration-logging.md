@@ -6,7 +6,7 @@
 
 [`YamlConfig`](../../src/alira/utils/config.py)通过 `yaml.safe_load` 读取调用方指定的文件，只接受 YAML mapping；文件缺失或空文件得到空配置。点分路径逐层读取 mapping，缺键或 null 返回调用方默认值，不支持表达式执行。
 
-[`shared/application/config.py`](../../src/alira/shared/application/config.py)在导入时读取工作目录的 `config.yaml` 并导出常量，不提供热重载。应用全局配置和日志属于 shared；业务模块拥有各自配置结构和 `SERVER.base_dir` 的解释，内核不借该项更改状态根或日志根。
+[`shared/application/config.py`](../../src/alira/shared/application/config.py)在导入时读取工作目录的 `config.yaml` 并导出常量，不提供热重载。应用全局配置和日志属于 shared；业务模块拥有各自配置结构。内核和业务模块统一使用固定为 `~/.alira` 的 `ALIRA_HOME`；项目状态、日志、临时目录由对应 `ALIRA_HOME_*` 常量定义，均不从配置读取。
 
 `LOG.debug_level`、`LOG.trace`、`LOG.max_log_file_size`、`LOG.log_buffer_size` 控制日志；`RUNTIME.cache_clean_interval` 控制定时清理。配置名、默认值和运行命令见[使用指南](../guides/README.md)。更改默认值或读取位置时同步更新配置测试和用户说明；不要因配置名有全局前缀就把业务服务实现移入 shared。
 

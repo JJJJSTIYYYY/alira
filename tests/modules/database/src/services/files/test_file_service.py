@@ -73,7 +73,7 @@ async def test_save_files_reports_invalid_payloads(tmp_path, payload_factory):
 async def test_import_skill_packages_moves_valid_zip_and_extracts_metadata(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(file_module, "ALIRA_BASE_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path / "data"))
     monkeypatch.setattr(
         "alira.modules.database.src.services.files.service.uuid4",
         lambda: SimpleNamespace(hex="fixedid"),
@@ -109,7 +109,7 @@ async def test_import_skill_packages_moves_valid_zip_and_extracts_metadata(
 
 @pytest.mark.asyncio
 async def test_import_skill_packages_uses_default_version(monkeypatch, tmp_path):
-    monkeypatch.setattr(file_module, "ALIRA_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path))
     source = make_skill_zip(
         tmp_path / "skill.zip",
         "---\nname: demo\ndescription: Demo skill\n---\nbody\n",
@@ -128,7 +128,7 @@ async def test_import_skill_packages_uses_default_version(monkeypatch, tmp_path)
 async def test_import_skill_packages_adds_incrementing_index_on_name_conflict(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(file_module, "ALIRA_BASE_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path / "data"))
     skills_dir = tmp_path / "data" / "user-1" / "alira_skills"
     skills_dir.mkdir(parents=True)
     existing = skills_dir / "skill.zip"
@@ -156,7 +156,7 @@ async def test_import_skill_packages_adds_incrementing_index_on_name_conflict(
 
 @pytest.mark.asyncio
 async def test_same_package_name_is_isolated_by_user(monkeypatch, tmp_path):
-    monkeypatch.setattr(file_module, "ALIRA_BASE_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path / "data"))
     frontmatter = "---\nname: demo\ndescription: Demo skill\n---\nbody\n"
     first = make_skill_zip(tmp_path / "first" / "skill.zip", frontmatter)
     second = make_skill_zip(tmp_path / "second" / "skill.zip", frontmatter)
@@ -189,7 +189,7 @@ async def test_same_package_name_is_isolated_by_user(monkeypatch, tmp_path):
     ],
 )
 async def test_invalid_skill_package_is_deleted(monkeypatch, tmp_path, frontmatter):
-    monkeypatch.setattr(file_module, "ALIRA_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path))
     skills_dir = tmp_path / "user-1" / "alira_skills"
     source = make_skill_zip(tmp_path / "invalid.zip", frontmatter)
 
@@ -208,7 +208,7 @@ async def test_invalid_skill_package_is_deleted(monkeypatch, tmp_path, frontmatt
 async def test_import_skill_packages_rejects_non_zip_without_moving_it(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(file_module, "ALIRA_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path))
     source = tmp_path / "skill.txt"
     source.write_text("not a zip", encoding="utf-8")
 
@@ -238,7 +238,7 @@ async def test_import_skill_packages_normalizes_missing_fields(payload, missing_
 
 @pytest.mark.asyncio
 async def test_import_skill_packages_deletes_corrupt_zip(monkeypatch, tmp_path):
-    monkeypatch.setattr(file_module, "ALIRA_BASE_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path / "data"))
     source = tmp_path / "invalid.zip"
     source.write_bytes(b"not a ZIP archive")
 
@@ -254,7 +254,7 @@ async def test_import_skill_packages_deletes_corrupt_zip(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_skill_inspection_keeps_event_loop_available(monkeypatch, tmp_path):
-    monkeypatch.setattr(file_module, "ALIRA_BASE_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path / "data"))
     source = make_skill_zip(
         tmp_path / "skill.zip",
         "---\nname: demo\ndescription: Demo skill\n---\nbody\n",

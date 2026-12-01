@@ -37,6 +37,7 @@ from alira.kernel.module.sources.archive import (
 )
 from alira.kernel.module.sources.package import read_package
 from alira.kernel.module.sources.scaffold import initialize_module
+from alira.shared.application import config
 
 
 class ModuleManager:
@@ -81,7 +82,7 @@ class ModuleManager:
                 ),
                 cwd / "src/alira/modules",
             ).resolve()
-        self._home = Path.home() / ".alira"
+        self._home = Path(config.ALIRA_HOME)
         self._registry = ModuleRegistry(root, "alira.modules")
         self._dependencies = ModuleDependencies(self._state_directory(root))
         self._runtime = ModuleRuntime(self._registry)
@@ -308,7 +309,7 @@ class ModuleManager:
     def _state_directory(self, root: Path) -> Path:
         """Return the state namespace for a canonical source root without writing it."""
         identity = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
-        return self._home / "projects" / identity
+        return Path(config.ALIRA_HOME_PROJECTS) / identity
 
     def _require_source_root(self) -> None:
         """Reject dependency operations outside a checkout before creating state."""

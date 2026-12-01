@@ -1,5 +1,6 @@
 """Management is independent of module imports, kernel lifecycle and signals."""
 
+import os
 import subprocess
 import sys
 from zipfile import ZipFile
@@ -150,6 +151,8 @@ assert "alira.cli.application" not in sys.modules
         [sys.executable, "-c", script],
         check=False,
         cwd=tmp_path,
+        env=os.environ
+        | {"HOME": str(tmp_path / "home"), "USERPROFILE": str(tmp_path / "home")},
         capture_output=True,
         text=True,
         timeout=10,

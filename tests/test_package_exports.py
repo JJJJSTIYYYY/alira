@@ -48,6 +48,8 @@ assert shared.ModuleNotLoaded is import_module("alira.shared.type").ModuleNotLoa
 assert shared.ModuleNotLoadedError is import_module("alira.shared.type").ModuleNotLoadedError
 assert utils.YamlConfig is import_module("alira.utils.config").YamlConfig
 assert shared.config is import_module("alira.shared.application.config")
+for name in ("ALIRA_HOME", "ALIRA_HOME_PROJECTS", "ALIRA_HOME_LOGS", "ALIRA_HOME_TMP"):
+    assert getattr(shared, name) == getattr(shared.config, name)
 assert kernel.module_manager is import_module("alira.kernel.module").module_manager
 assert kernel.lifespan is import_module("alira.kernel.initialize").lifespan
 assert kernel.bus is comlink.bus

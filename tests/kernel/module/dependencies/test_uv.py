@@ -58,6 +58,8 @@ class Service(BaseModule):
 def environment(tmp_path, monkeypatch):
     uv = shutil.which("uv")
     assert uv is not None, "uv is required for module dependency integration tests"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("UV_OFFLINE", "1")
     virtualenv = tmp_path / "environment"

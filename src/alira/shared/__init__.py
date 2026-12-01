@@ -2,7 +2,10 @@
 
 from alira.shared.application import config
 from alira.shared.application.config import (
-    ALIRA_BASE_DIR,
+    ALIRA_HOME,
+    ALIRA_HOME_LOGS,
+    ALIRA_HOME_PROJECTS,
+    ALIRA_HOME_TMP,
     CACHE_CLEAN_INTERVAL,
     DEBUG_LEVEL,
     LOG_BUFFER_SIZE,
@@ -21,7 +24,10 @@ from alira.shared.logger import (
 from alira.shared.type import ModuleNotLoaded, ModuleNotLoadedError
 
 __all__ = [
-    "ALIRA_BASE_DIR",
+    "ALIRA_HOME",
+    "ALIRA_HOME_LOGS",
+    "ALIRA_HOME_PROJECTS",
+    "ALIRA_HOME_TMP",
     "CACHE_CLEAN_INTERVAL",
     "DEBUG_LEVEL",
     "LOG_BUFFER_SIZE",

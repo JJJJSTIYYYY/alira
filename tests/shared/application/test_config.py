@@ -27,10 +27,11 @@ def test_application_configuration_reads_its_own_namespace(
     )
     monkeypatch.chdir(tmp_path)
     settings = runpy.run_path(config.__file__)
-    expected = (
-        Path(base_dir).resolve() if base_dir else (Path.home() / ".alira").resolve()
-    )
-    assert settings["ALIRA_BASE_DIR"] == str(expected)
+    expected = Path.home() / ".alira"
+    assert settings["ALIRA_HOME"] == str(expected)
+    assert settings["ALIRA_HOME_PROJECTS"] == str(expected / "projects")
+    assert settings["ALIRA_HOME_LOGS"] == str(expected / "logs")
+    assert settings["ALIRA_HOME_TMP"] == str(expected / "tmp")
     assert settings["DEBUG_LEVEL"] == "WARN"
     assert settings["TRACE"] is False
     assert settings["LOG_BUFFER_SIZE"] == 32
@@ -51,16 +52,18 @@ def test_application_configuration_reads_its_own_namespace(
 def test_application_defaults_without_configuration(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     settings = runpy.run_path(config.__file__)
-    assert settings["ALIRA_BASE_DIR"] == str((Path.home() / ".alira").resolve())
+    assert settings["ALIRA_HOME"] == str((Path.home() / ".alira").resolve())
     assert settings["DEBUG_LEVEL"] == "DEBUG"
     assert settings["TRACE"] is True
     assert settings["CACHE_CLEAN_INTERVAL"] == 300
 
 
 @pytest.mark.parametrize("base_dir", ["./.alira/", "custom-data", "~/custom-data"])
-def test_module_data_directory_setting_is_preserved(monkeypatch, tmp_path, base_dir):
+def test_application_home_ignores_directory_overrides(monkeypatch, tmp_path, base_dir):
     (tmp_path / "config.yaml").write_text(
         yaml.safe_dump({"SERVER": {"base_dir": base_dir}})
     )
     monkeypatch.chdir(tmp_path)
-    assert runpy.run_path(config.__file__)["ALIRA_BASE_DIR"] == base_dir
+    monkeypatch.setenv("ALIRA_HOME", str(tmp_path / "ignored-home"))
+    settings = runpy.run_path(config.__file__)
+    assert settings["ALIRA_HOME"] == str(Path.home() / ".alira")

@@ -170,7 +170,7 @@ async def test_create_skills_saves_archive_without_metadata_tables(
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(
-        "alira.modules.database.src.services.files.service.ALIRA_BASE_DIR",
+        "alira.modules.database.src.services.files.service.ALIRA_HOME",
         str(tmp_path / "files"),
     )
     source = make_skill_zip(tmp_path / "demo.zip")

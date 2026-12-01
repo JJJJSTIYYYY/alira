@@ -85,7 +85,7 @@ journal 是中断记录；恢复不会凭记录里的 PID 仍存活而拒绝，P
 ## 为什么修改公共配置后没有生效？
 
 公共配置从启动工作目录下的 `config.yaml` 读取，并在导入时固定。确认工作目录、YAML 映射结构和配置项拼写，再重启进程。
-`SERVER.base_dir` 是供模块使用的配置值，不改变框架状态与日志的 `~/.alira` 位置。
+`ALIRA_HOME` 固定为 `~/.alira`；应用目录不从配置文件或环境变量读取。
 
 实现依据：[依赖解析与安装](../../src/alira/kernel/module/dependencies/deployment.py)、
 [启动准备](../../src/alira/kernel/module/module_manager.py)、[源码删除](../../src/alira/kernel/module/sources/archive.py)。

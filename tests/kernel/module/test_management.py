@@ -355,16 +355,14 @@ async def test_migration_failure_preserves_old_files_and_existing_backups(
 
 
 def test_state_directory_is_fixed_under_home(tmp_path, monkeypatch):
-    from pathlib import Path
-
     from alira.kernel.module import ModuleManager
     from alira.shared.application import config
 
     home = tmp_path / "home"
     root = tmp_path / "modules"
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(config, "ALIRA_HOME", str(home / ".alira"))
+    monkeypatch.setattr(config, "ALIRA_HOME_PROJECTS", str(home / ".alira/projects"))
     monkeypatch.setenv("ALIRA_HOME", str(tmp_path / "ignored-home"))
-    monkeypatch.setattr(config, "ALIRA_BASE_DIR", str(tmp_path / "module-data"))
     manager = ModuleManager._new_for_tests()
     manager.modules_dir = root
     identity = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]

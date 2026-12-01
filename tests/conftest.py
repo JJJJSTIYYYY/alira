@@ -15,6 +15,7 @@ from alira.kernel.comlink import ApixisCore
 from alira.kernel.lifespan import AutoInit
 from alira.kernel.lifespan.resource_cleaner import ResourceCleaner
 from alira.kernel.module import ModuleManager
+from alira.shared.application import config
 from alira.shared.logger import logger
 
 
@@ -29,6 +30,22 @@ def runtime_log_directory(tmp_path_factory):
     finally:
         writer.stop()
         writer.root = original
+
+
+@pytest.fixture(scope="session", autouse=True)
+def runtime_temporary_directory(tmp_path_factory):
+    """Keep kernel temporary work out of the user's application directory."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            config, "ALIRA_HOME_TMP", str(tmp_path_factory.mktemp("runtime-tmp") / "tmp")
+        )
+        yield
+
+
+@pytest.fixture(autouse=True)
+def runtime_projects_directory(tmp_path, monkeypatch):
+    """Isolate state namespaces and publication receipts for each test."""
+    monkeypatch.setattr(config, "ALIRA_HOME_PROJECTS", str(tmp_path / "projects"))
 
 
 @pytest.fixture

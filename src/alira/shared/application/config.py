@@ -1,4 +1,4 @@
-"""Application-wide settings from the working directory's config.yaml."""
+"""Fixed application directories and settings from the working directory's config.yaml."""
 
 from pathlib import Path
 
@@ -6,8 +6,10 @@ from alira.utils.config import YamlConfig
 
 _config = YamlConfig("config.yaml")
 
-# Business modules own how they interpret this data-directory setting.
-ALIRA_BASE_DIR = _config.get("SERVER.base_dir", str(Path.home() / ".alira"))
+ALIRA_HOME = str(Path.home() / ".alira")
+ALIRA_HOME_PROJECTS = str(Path(ALIRA_HOME) / "projects")
+ALIRA_HOME_LOGS = str(Path(ALIRA_HOME) / "logs")
+ALIRA_HOME_TMP = str(Path(ALIRA_HOME) / "tmp")
 
 DEBUG_LEVEL = _config.get("LOG.debug_level", "DEBUG")
 TRACE = _config.get("LOG.trace", True)

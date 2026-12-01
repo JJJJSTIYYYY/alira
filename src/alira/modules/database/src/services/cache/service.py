@@ -19,7 +19,7 @@ from alira.modules.database.src.services.cache.keys import (
 )
 from alira.modules.database.src.utils.handlers import service_handler
 from alira.modules.database.src.utils.serialization import decode_message_row
-from alira.shared.application.config import ALIRA_BASE_DIR
+from alira.shared.application.config import ALIRA_HOME
 from alira.shared.logger import logger
 from alira.utils.serialization import json_default
 
@@ -36,7 +36,7 @@ class CacheService:
     def __init__(self, persistence_path: str | Path | None = None):
         self._persistence_path = Path(
             persistence_path
-            or (Path(ALIRA_BASE_DIR) / "builtin_cache_store.json")
+            or (Path(ALIRA_HOME) / "builtin_cache_store.json")
             .expanduser()
             .resolve()
         )

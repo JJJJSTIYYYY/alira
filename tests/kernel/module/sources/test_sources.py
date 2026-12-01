@@ -1,6 +1,7 @@
 """Project-local source publication, retry, isolation and archive boundaries."""
 
 import asyncio
+import errno
 import io
 import shutil
 import stat
@@ -63,9 +64,69 @@ async def test_publication_inspects_without_executing_source(
         "sha256": source_hash(modules_root / name),
     }
     assert published == ["plugin"]
-    staging = modules_root / ".alira-staging"
+    staging = Path(sources.config.ALIRA_HOME_PROJECTS) / ".alira-staging"
     assert len(list(staging.glob("receipt-*.json"))) == 1
     assert not list(staging.glob("source-*"))
+    assert not (modules_root / ".alira-staging").exists()
+
+
+@pytest.mark.parametrize("copy_fails", [False, True])
+async def test_cross_filesystem_publication_preserves_atomic_destination(
+    modules_root, tmp_path, monkeypatch, copy_fails
+):
+    archive = module_zip(tmp_path / "plugin.zip")
+    destination = modules_root / "plugin"
+    staging = Path(sources.config.ALIRA_HOME_PROJECTS) / ".alira-staging"
+    replace = sources.os.replace
+    copytree = sources.shutil.copytree
+    published = []
+
+    def cross_filesystem(source, target):
+        if Path(source).is_relative_to(staging) and Path(target) == destination:
+            raise OSError(errno.EXDEV, "Cross-device link")
+        return replace(source, target)
+
+    def copy(source, target, *args, **kwargs):
+        assert not destination.exists()
+        result = copytree(source, target, *args, **kwargs)
+        if copy_fails:
+            raise OSError("copy failed")
+        return result
+
+    monkeypatch.setattr(sources.os, "replace", cross_filesystem)
+    monkeypatch.setattr(sources.shutil, "copytree", copy)
+    if copy_fails:
+        with pytest.raises(OSError, match="copy failed"):
+            await publish_source(str(archive), modules_root, on_publish=published.append)
+        assert not destination.exists()
+        assert published == []
+    else:
+        await publish_source(str(archive), modules_root, on_publish=published.append)
+        assert (destination / "src/service.py").read_text() == "value = 42\n"
+        assert published == ["plugin"]
+    assert not list(modules_root.glob(".alira-publish-*"))
+    assert not list(staging.glob("source-*"))
+
+
+async def test_publication_receipts_are_scoped_to_source_root(
+    modules_root, tmp_path, monkeypatch
+):
+    archive = module_zip(tmp_path / "plugin.zip")
+    prepare = sources.prepare_source
+    prepared = []
+
+    def record_preparation(source, directory, ref):
+        prepared.append(directory)
+        return prepare(source, directory, ref)
+
+    monkeypatch.setattr(sources, "prepare_source", record_preparation)
+    await publish_source(str(archive), modules_root)
+    other_root = tmp_path / "other-modules"
+    shutil.copytree(modules_root, other_root)
+    await publish_source(str(archive), other_root)
+    assert len(prepared) == 2
+    await publish_source(str(archive), modules_root)
+    assert len(prepared) == 2
 
 
 async def test_identical_retry_leaves_files_and_bytecode_untouched(
@@ -116,7 +177,8 @@ async def test_locked_hash_mismatch_never_publishes(modules_root, tmp_path):
     with pytest.raises(DependencyError, match="hash does not match"):
         await publish_source(str(archive), modules_root, expected_hash="0" * 64)
     assert not (modules_root / "plugin").exists()
-    assert not list((modules_root / ".alira-staging").glob("source-*"))
+    staging = Path(sources.config.ALIRA_HOME_PROJECTS) / ".alira-staging"
+    assert not list(staging.glob("source-*"))
 
 
 async def test_directory_sources_are_copied_without_generated_files(
@@ -182,7 +244,8 @@ async def test_cancellation_joins_preparation_before_cleaning_staging(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not (modules_root / "plugin").exists()
-    assert not list((modules_root / ".alira-staging").glob("source-*"))
+    staging = Path(sources.config.ALIRA_HOME_PROJECTS) / ".alira-staging"
+    assert not list(staging.glob("source-*"))
 
 
 @pytest.mark.parametrize("ref", [None, "v1.0", "feature/modules"])
@@ -269,6 +332,10 @@ def test_source_trash_restores_partial_failure(
     calls = []
 
     def move(path):
+        backups = list(Path(sources.config.ALIRA_HOME_TMP).glob("alira-uninstall-*"))
+        assert len(backups) == 1
+        assert (backups[0] / "one/main.py").read_text() == "one"
+        assert (backups[0] / "two/main.py").read_text() == "two"
         path = Path(path)
         calls.append(path.name)
         if trash_fails and len(calls) == 2:
@@ -290,6 +357,7 @@ def test_source_trash_restores_partial_failure(
             pass
         assert list(modules_root.iterdir()) == []
     assert calls == ["one", "two"]
+    assert not list(Path(sources.config.ALIRA_HOME_TMP).glob("alira-uninstall-*"))
 
 
 @pytest.mark.parametrize("input_error", [EOFError, OSError])

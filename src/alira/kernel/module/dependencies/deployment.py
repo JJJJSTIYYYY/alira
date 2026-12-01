@@ -39,6 +39,7 @@ from alira.kernel.module.dependencies.uv import (
 )
 from alira.kernel.module.discovery.resolution import resolve_module_graph
 from alira.kernel.module.sources.archive import source_hash
+from alira.shared.application import config
 
 
 def _installed_distributions():
@@ -390,6 +391,10 @@ class ModuleDependencies:
         Raises:
             DependencyResolutionError: A graph, fingerprint or Python dependency cannot
                 be resolved. No persistent files or installed packages have changed.
+
+        Notes:
+            Resolution workspaces are created under ALIRA_HOME_TMP and removed
+            on completion, failure or cancellation.
         """
         try:
             if not SpecifierSet(declaration["requires-kernel"]).contains(
@@ -411,7 +416,10 @@ class ModuleDependencies:
             ):
                 return previous
             sources = {name: spec.requirements for name, spec in specifications.items()}
-            with TemporaryDirectory(prefix="alira-resolve-") as temporary:
+            Path(config.ALIRA_HOME_TMP).mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(
+                prefix="alira-resolve-", dir=config.ALIRA_HOME_TMP
+            ) as temporary:
                 directory = Path(temporary)
                 plans = await resolve_requirements(
                     sources, protected, directory, cwd, previous_lock=previous
@@ -570,8 +578,9 @@ class ModuleDependencies:
                 fail. Package changes may be partial; repeating sync repairs them.
             asyncio.CancelledError: The uv child is killed and reaped, then propagated.
 
-        PEP 751 is generated in a temporary directory and removed on exit. Kernel
-        packages and their installed files are protected independently of lock data.
+        PEP 751 is generated in a temporary subdirectory of ALIRA_HOME_TMP and
+        removed on exit. Kernel packages and their installed files are protected
+        independently of lock data.
         """
         try:
             protected = kernel_packages()
@@ -610,7 +619,10 @@ class ModuleDependencies:
                     for name in sorted(reinstall)
                     for argument in ("--reinstall-package", name)
                 ]
-                with TemporaryDirectory(prefix="alira-install-deps-") as temporary:
+                Path(config.ALIRA_HOME_TMP).mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(
+                    prefix="alira-install-deps-", dir=config.ALIRA_HOME_TMP
+                ) as temporary:
                     artifact = Path(temporary) / "pylock.toml"
                     artifact.write_bytes(installation_lock(lock, packages))
                     await run_uv(

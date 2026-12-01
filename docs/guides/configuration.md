@@ -7,7 +7,6 @@ Alira 的公共配置在进程当前工作目录的 `config.yaml` 中读取，�
 
 | 配置项 | 默认值 | 用途 |
 | --- | --- | --- |
-| `SERVER.base_dir` | 用户主目录下的 `.alira` | 提供给业务模块的 `ALIRA_BASE_DIR` 配置值，解释方式由模块决定 |
 | `LOG.debug_level` | `DEBUG` | 日志最低级别；内置级别为 `DEBUG`、`INFO`、`WARN`、`ERROR` |
 | `LOG.trace` | `true` | 是否启用 trace 输出 |
 | `LOG.max_log_file_size` | `5242880` | 单个日志文件的轮转大小，单位为字节，须为正值 |
@@ -24,13 +23,23 @@ RUNTIME:
   cache_clean_interval: 300
 ```
 
-`SERVER.base_dir` 不改变 Alira 自身的状态或日志目录；它不是状态根覆盖选项。
 模块的业务配置由模块自行拥有，不能通过根配置推断业务模块的部署契约。
 Apixis 的 `APIXIS` 配置由 Apixis 自行读取，不属于上述公共配置模型。
 
 ## 状态目录
 
-框架状态根固定为 `Path.home() / ".alira"`，不能通过 `ALIRA_BASE_DIR` 改变。
+应用目录常量统一定义在 `alira.shared.application.config`，均为字符串，不从配置文件或环境变量读取：
+
+| 常量 | 目录 |
+| --- | --- |
+| `ALIRA_HOME` | `~/.alira` |
+| `ALIRA_HOME_PROJECTS` | `~/.alira/projects` |
+| `ALIRA_HOME_LOGS` | `~/.alira/logs` |
+| `ALIRA_HOME_TMP` | `~/.alira/tmp` |
+
+内核和业务模块统一使用 `ALIRA_HOME`。
+依赖解析、安装和源码卸载备份在 `ALIRA_HOME_TMP` 下创建临时子目录，操作结束后清理。
+源码发布在 `ALIRA_HOME_PROJECTS/.alira-staging` 下准备；初始化的暂存目录位于源码根下。
 不同模块源码根使用独立命名空间：
 
 ```text

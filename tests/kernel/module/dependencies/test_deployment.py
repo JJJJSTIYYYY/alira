@@ -94,6 +94,7 @@ def deployment(tmp_path, monkeypatch):
     resolved_calls = []
 
     async def resolve(sources, pins, directory, cwd, *, previous_lock=None):
+        assert directory.parent == Path(code.config.ALIRA_HOME_TMP)
         resolved_calls.append((sources, pins, previous_lock))
         packages = {
             name: package(name)
@@ -132,6 +133,7 @@ async def test_resolution_does_not_write_or_install_and_tracks_shared_closures(
         AsyncMock(side_effect=AssertionError("resolution installed packages")),
     )
     lock = await env.dependency.resolve(env.declaration, env.specs, cwd=env.root)
+    assert not list(Path(code.config.ALIRA_HOME_TMP).iterdir())
     assert not env.dependency.ledger.directory.exists()
     assert lock["kernel"] == {
         "version": __version__,
@@ -299,6 +301,7 @@ async def test_install_consumes_only_exact_hashed_lock_and_temp_artifact(
         assert "--no-deps" in arguments
         path = Path(arguments[arguments.index("--requirements") + 1])
         paths.append(path)
+        assert path.parent.parent == Path(code.config.ALIRA_HOME_TMP)
         artifact = tomllib.loads(path.read_text())
         assert artifact["packages"] == [
             {
@@ -313,6 +316,7 @@ async def test_install_consumes_only_exact_hashed_lock_and_temp_artifact(
     monkeypatch.setattr(code, "_installed_distributions", lambda: ({}, set()))
     await env.dependency.install(lock, cwd=env.root, prune=False)
     assert paths and not paths[0].exists()
+    assert not paths[0].parent.exists()
     assert not env.dependency.ledger.directory.exists()
 
 

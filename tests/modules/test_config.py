@@ -42,7 +42,7 @@ def test_module_defaults_ignore_working_directory_configuration(tmp_path, monkey
     else:
         assert settings["WORKER_COUNT"] == 4
         assert settings["SQLITE_DATABASE"] == os.path.join(
-            application_config.ALIRA_BASE_DIR, "sqlite", "alira.sqlite3"
+            application_config.ALIRA_HOME, "sqlite", "alira.sqlite3"
         )
         assert settings["SQLITE_EMBEDDING_MODEL"] == ""
         assert settings["SQLITE_EMBEDDING_ENABLE"] is False

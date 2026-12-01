@@ -69,7 +69,8 @@
 当前全局配置从工作目录的 `config.yaml` 加载；模块自有配置的解释、默认值和生命周期由模块负责，
 框架没有承诺配置热更新。
 
-`ALIRA_BASE_DIR` 来自 `SERVER.base_dir`，供业务模块解释使用；它不改变内核 `~/.alira` 的状态或日志目录。
+`ALIRA_HOME` 固定为 `~/.alira`，供内核和业务模块使用，不从配置文件读取。
+项目状态、日志和临时目录分别由 `ALIRA_HOME_PROJECTS`、`ALIRA_HOME_LOGS`、`ALIRA_HOME_TMP` 定义。
 不要为了访问内置模块配置而导入其业务实现；未对齐模块的现有代码不能作为跨层访问的规范。
 
 `ModuleNotLoaded` 是一个布尔值为假的不可用标记，`ModuleNotLoadedError` 用于说明缺少已加载模块。

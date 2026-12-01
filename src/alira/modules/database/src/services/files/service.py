@@ -10,7 +10,7 @@ from alira.modules.database.src.services.files.packages import (
     next_available_package_path,
 )
 from alira.modules.database.src.utils.handlers import service_handler
-from alira.shared.application.config import ALIRA_BASE_DIR
+from alira.shared.application.config import ALIRA_HOME
 from alira.shared.logger import logger
 
 
@@ -78,7 +78,7 @@ class FileService:
         user_uid: str = payload["user_uid"]
         source_paths: list[str] = payload["file_path"]
         skills_dir = (
-            (Path(ALIRA_BASE_DIR) / user_uid / "alira_skills").expanduser().resolve()
+            (Path(ALIRA_HOME) / user_uid / "alira_skills").expanduser().resolve()
         )
         skills_dir.mkdir(parents=True, exist_ok=True)
 
