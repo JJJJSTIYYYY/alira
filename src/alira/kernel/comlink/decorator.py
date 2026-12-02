@@ -1,7 +1,6 @@
 """Decorator-based extension points for asynchronous module callables.
 
-The decorator is restricted to functions defined under ``alira.modules`` and
-prefixes extension events with the owning module directory name.
+Event ownership is explicit and independent of Python packages or source paths.
 """
 
 from collections.abc import Callable
@@ -15,9 +14,6 @@ from apixis import ApixEvent, EventType, post_and_wait
 from alira.shared import logger
 
 type ComlinkPoint = Literal["entry", "exit"]
-
-_MODULES_PACKAGE = "alira.modules"
-_MODULES_PACKAGE_PARTS = tuple(_MODULES_PACKAGE.split("."))
 
 
 @dataclass(slots=True)
@@ -54,9 +50,7 @@ def _completed_data(
         return fallback
     if event.has_error:
         logger.warning(
-            RuntimeError(
-                f"Comlink {point} extension point failed: {event.error_stack}"
-            )
+            RuntimeError(f"Comlink {point} extension point failed: {event.error_stack}")
         )
     else:
         logger.debug(f"Comlink {point} extension point completed by: {event.seen}")
@@ -66,7 +60,9 @@ def _completed_data(
 def method_comlink(
     extension_point: Literal["entry", "exit", "both"],
     extension_name: str | None = None,
-    time_out: float | None = None
+    time_out: float | None = None,
+    *,
+    module_name: str,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Run extension events before and after an asynchronous function.
 
@@ -79,14 +75,19 @@ def method_comlink(
             The decorator posts ``<module>.<extension_name>.entry`` and
             ``<module>.<extension_name>.exit``; ``None`` uses the decorated
             function's ``__name__`` as the base name.
+        time_out: Apixis deadline for each extension event, in seconds; None
+            waits indefinitely. Timeout or cancellation does not retract an
+            admitted event or cancel its handlers.
+        module_name: Owning BaseModule.name, supplied explicitly so event names
+            remain stable when the callable's package or source directory moves.
 
     Returns:
         A decorator wrapping the async function. Handlers mutate the event's
         :class:`ComlinkData` payload to replace arguments or the return value.
 
     Raises:
-        ValueError: If ``extension_point`` is unsupported or the decorated
-            function is not defined under ``alira.modules``.
+        ValueError: If ``extension_point`` is unsupported or module_name is not
+            a nonempty Python identifier.
         TypeError: If the decorated object is not an async function.
     """
     if extension_point not in ("entry", "exit", "both"):
@@ -94,23 +95,19 @@ def method_comlink(
             f"Invalid extension_point '{extension_point}'; "
             "must be 'entry', 'exit' or 'both'."
         )
+    if not module_name.isidentifier():
+        raise ValueError("module_name must be a nonempty Python identifier")
 
     dispatch_entry = extension_point in ("entry", "both")
     dispatch_exit = extension_point in ("exit", "both")
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         if not iscoroutinefunction(func):
-            raise TypeError(f"method_comlink can only decorate async functions, got {func!r}.")
-
-        module = func.__module__
-        module_parts = module.split(".")
-        if tuple(module_parts[:2]) != _MODULES_PACKAGE_PARTS or len(module_parts) < 3:
-            raise ValueError(
-                f"method_comlink can only decorate functions in a module under the "
-                f"'{_MODULES_PACKAGE}' package (src/alira/modules), got {module!r}."
+            raise TypeError(
+                f"method_comlink can only decorate async functions, got {func!r}."
             )
 
-        event_name = f"{module_parts[2]}.{extension_name or func.__name__}"
+        event_name = f"{module_name}.{extension_name or func.__name__}"
         entry_event = f"{event_name}.entry"
         exit_event = f"{event_name}.exit"
 
@@ -123,7 +120,7 @@ def method_comlink(
                         event_type=EventType.WORKFLOW,
                         event_name=entry_event,
                         context=payload,
-                        time_out=time_out
+                        time_out=time_out,
                     ),
                     "entry",
                     payload,
@@ -145,7 +142,7 @@ def method_comlink(
                         event_type=EventType.WORKFLOW,
                         event_name=exit_event,
                         context=payload,
-                        time_out=time_out
+                        time_out=time_out,
                     ),
                     "exit",
                     payload,

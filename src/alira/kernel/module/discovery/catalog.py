@@ -131,18 +131,15 @@ class ModuleSpec:
         *,
         name: str | None = None,
         default_name: str | None = None,
-        modules_dir: Path | None = None,
     ) -> "ModuleSpec":
         """Inspect main.py and requirements without importing or executing the entry.
 
         Args:
-            directory: Existing module directory with a UTF-8 main.py.
+            directory: Existing module directory with a UTF-8 main.py. Explicit
+                relative requirements paths are resolved against this directory.
             name: Required declared name; a mismatch is rejected. None skips that check.
             default_name: Fallback when no name is declared and name is not provided.
                 If both are absent, use directory.name.
-            modules_dir: Eventual installation root when validating an extracted archive.
-                Own-module requirements references are remapped into extracted sources.
-                None resolves explicit relative paths against directory.parent.
 
         Returns:
             ModuleSpec with prerequisite names and a resolved requirements path. A
@@ -238,9 +235,9 @@ class ModuleSpec:
         declared_name = metadata.get("name", name or default_name or directory.name)
         if name is not None and declared_name != name:
             raise DependencyError(
-                f"Module name {declared_name!r} does not match directory {name!r}"
+                f"Module name {declared_name!r} does not match registered name {name!r}"
             )
-        module_directory(directory.parent, declared_name)
+        validate_module_name(declared_name)
         required = metadata.get("required_modules")
         if required is None:
             required = []
@@ -256,15 +253,10 @@ class ModuleSpec:
                 f"requirements_txt must be a literal path string: {entry}"
             )
         requirements = (
-            (modules_dir or directory.parent) / declared
+            directory / declared
             if declared is not None
             else directory / "requirements.txt"
         ).resolve()
-        if modules_dir is not None:
-            installed = (modules_dir / declared_name).resolve()
-            if requirements.is_relative_to(installed):
-                requirements = directory / requirements.relative_to(installed)
-        requirements = requirements.resolve()
         if not requirements.is_file():
             if declared is not None:
                 raise DependencyError(
@@ -288,9 +280,10 @@ class ModuleCatalog:
         directory: Root containing module directories and their main.py entries.
     """
 
-    def __init__(self, directory: Path):
-        """Store the source root without scanning or reading deployment records."""
+    def __init__(self, directory: Path, locations: Mapping[str, Path] | None = None):
+        """Store the built-in root and optional registered source locations."""
         self.directory = directory
+        self.locations = locations
 
     def names(self) -> list[str]:
         """Return sorted visible directory names containing main.py.
@@ -335,7 +328,11 @@ class ModuleCatalog:
 
         def get_module(name):
             if name not in selected:
-                directory = module_directory(self.directory, name)
+                directory = (
+                    self.locations[name]
+                    if self.locations is not None and name in self.locations
+                    else module_directory(self.directory, name)
+                )
                 if not (directory / "main.py").is_file():
                     raise DependencyError(f"Module not found: {name}")
                 selected[name] = ModuleSpec.read(directory, name=name)

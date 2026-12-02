@@ -116,7 +116,7 @@ async def test_modules_without_requirements_skip_environment_verification(
         ("a = BaseModule('a', '1')\nb = BaseModule('b', '1')\n", "exactly one"),
         (
             "module = BaseModule('other', '1')\n",
-            "Module name 'other' does not match directory 'demo'",
+            "Module name 'other' does not match registered name 'demo'",
         ),
     ],
 )
@@ -619,7 +619,7 @@ async def test_startup_import_error_names_module_dependency_and_repair(
     assert isinstance(error, ModuleLoadError)
     assert error.module == "plugin"
     assert error.missing == "fastapi"
-    assert error.hint == "uv run alira sync"
+    assert error.hint == "alira sync"
     assert "fastapi" in str(error)
     module.shutdown.assert_awaited_once()
     assert not manager.loaded

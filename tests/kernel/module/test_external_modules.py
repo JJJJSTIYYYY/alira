@@ -1,0 +1,222 @@
+"""Independent repositories retain their locations across manager processes."""
+
+import importlib
+import sys
+from types import ModuleType
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+
+from alira.kernel.module import DependencyError
+
+
+@pytest.fixture
+def external_manager(tmp_path, monkeypatch, module_manager_factory):
+    package = f"external_{uuid4().hex}"
+    builtins = tmp_path / package
+    builtins.mkdir()
+    (builtins / "__init__.py").touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    manager = module_manager_factory(builtins, package=package)
+    monkeypatch.setattr(manager._dependencies, "install", AsyncMock())
+    finders = sys.meta_path[:]
+    yield manager
+    sys.meta_path[:] = finders
+    for name in list(sys.modules):
+        if name == package or name.startswith(package + "."):
+            del sys.modules[name]
+
+
+def repository(path, name, *, required=()):
+    (path / "src/shared").mkdir(parents=True)
+    (path / "src/shared/events.py").write_text(f'EVENT = "{name}.ready"\n')
+    (path / "main.py").write_text(
+        "from alira.kernel.module import BaseModule\n"
+        f"module = BaseModule({name!r}, '1.0', required_modules={list(required)!r})\n"
+    )
+    return path
+
+
+async def test_separate_repositories_load_relative_and_shared_imports_after_restart(
+    external_manager, tmp_path, monkeypatch, module_manager_factory
+):
+    manager = external_manager
+    base = repository(tmp_path / "repos/provider-checkout", "provider")
+    child = repository(
+        tmp_path / "another/consumer-repo", "consumer", required=["provider>=1"]
+    )
+    (base / "src/shared/events.py").write_text('EVENT = "provider.changed"\n')
+    (child / "src/worker.py").write_text(
+        f"from {manager.package}.provider.src.shared.events import EVENT\n"
+        "from .shared.events import EVENT as OWN_EVENT\n"
+    )
+    await manager.add(str(child), str(base), no_sync=True)
+    await manager.lock(check=True)
+    records = manager._dependencies.ledger.read()["modules"]
+    assert records["provider"]["source"]["path"] == str(base)
+    assert records["consumer"]["source"]["path"] == str(child)
+    assert not (manager.modules_dir / "provider").exists()
+    assert not (base / "__init__.py").exists()
+
+    monkeypatch.chdir(tmp_path / "repos")
+    restarted = module_manager_factory(manager.modules_dir, package=manager.package)
+    restarted._dependencies.ledger = manager._dependencies.ledger
+    restarted.discover()
+    await restarted.load("consumer", verify_dependencies=False)
+    assert restarted.loaded == {"provider", "consumer"}
+    worker = importlib.import_module(f"{manager.package}.consumer.src.worker")
+    assert worker.EVENT == "provider.changed"
+    assert worker.OWN_EVENT == "consumer.ready"
+    assert restarted._registry.requirements_path("consumer") is None
+    await restarted.stop()
+
+
+async def test_external_requirements_have_the_same_static_and_runtime_base(
+    external_manager, tmp_path
+):
+    manager = external_manager
+    root = repository(tmp_path / "different-repo-name", "example")
+    (root / "deps.txt").write_text("")
+    (root / "main.py").write_text(
+        "from alira.kernel.module import BaseModule\n"
+        "module = BaseModule('example', '1', requirements_txt='deps.txt')\n"
+    )
+    # Only path interpretation is under test; package installation is independent.
+    spec = manager._catalog(
+        {"example": {"source": {"type": "directory", "path": str(root)}}}
+    ).select(["example"])["example"]
+    manager._registry.discover({"example": root})
+    assert (
+        spec.requirements
+        == manager._registry.requirements_path("example")
+        == root / "deps.txt"
+    )
+
+
+async def test_remove_keeps_external_git_repository(external_manager, tmp_path):
+    manager = external_manager
+    root = await manager.init(tmp_path / "example")
+    # No Python requirements means no resolver subprocess is needed here.
+    (root / "requirements.txt").unlink()
+    await manager.add(str(root), no_sync=True)
+    await manager.remove("example", no_sync=True)
+    assert (root / ".git").is_dir()
+    assert (root / "main.py").is_file()
+    assert manager.list() == {}
+
+
+async def test_duplicate_names_and_missing_local_repositories_are_rejected(
+    external_manager, tmp_path
+):
+    manager = external_manager
+    first = repository(tmp_path / "first", "same")
+    second = repository(tmp_path / "second", "same")
+    await manager.add(str(first), no_sync=True)
+    before = manager._dependencies.ledger.snapshot()
+    with pytest.raises(DependencyError, match="another source"):
+        await manager.add(str(second), no_sync=True)
+    assert manager._dependencies.ledger.snapshot() == before
+    (first / "main.py").unlink()
+    with pytest.raises(DependencyError, match="not found"):
+        await manager.lock(check=True)
+    with pytest.raises(DependencyError, match="source is missing"):
+        manager.discover()
+
+
+async def test_local_source_with_builtin_name_cannot_shadow_builtin(
+    external_manager, tmp_path
+):
+    manager = external_manager
+    repository(manager.modules_dir / "same", "same")
+    external = repository(tmp_path / "other", "same")
+    with pytest.raises(DependencyError, match="Duplicate module name"):
+        await manager.add(str(external), no_sync=True)
+    assert not manager.deployments
+
+
+async def test_batch_rejects_repositories_declaring_the_same_name(
+    external_manager, tmp_path
+):
+    first = repository(tmp_path / "first", "same")
+    second = repository(tmp_path / "second", "same")
+    with pytest.raises(DependencyError, match="Duplicate module name"):
+        await external_manager.add(str(first), str(second), no_sync=True)
+    assert not external_manager.deployments
+
+
+async def test_adding_a_registered_name_is_independent_of_cwd(
+    external_manager, tmp_path, monkeypatch
+):
+    root = repository(tmp_path / "example", "example")
+    await external_manager.add(str(root), no_sync=True)
+    monkeypatch.chdir(tmp_path)
+
+    await external_manager.add("example", no_sync=True)
+
+    assert external_manager.list() == {"example": "1.0"}
+
+
+async def test_existing_builtin_can_be_readded_by_its_absolute_location(
+    external_manager,
+):
+    manager = external_manager
+    root = repository(manager.modules_dir / "example", "example")
+    await manager.add("example", no_sync=True)
+
+    await manager.add(str(root), no_sync=True)
+
+    assert manager.list() == {"example": "1.0"}
+    assert manager._registry.discover({"example": root})["example"].name == "example"
+
+
+def test_failed_discovery_retries_release_import_hooks(external_manager, tmp_path):
+    root = repository(tmp_path / "example", "example")
+    (root / "main.py").write_text("raise RuntimeError('entry failed')\n")
+    before = list(sys.meta_path)
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="entry failed"):
+            external_manager._registry.discover({"example": root})
+        assert sys.meta_path == before
+
+
+def test_existing_nonpackage_import_is_reported_as_a_module_conflict(
+    external_manager, tmp_path, monkeypatch
+):
+    root = repository(tmp_path / "example", "example")
+    fullname = f"{external_manager.package}.example"
+    monkeypatch.setitem(sys.modules, fullname, ModuleType(fullname))
+
+    with pytest.raises(DependencyError, match="already imported"):
+        external_manager._registry.discover({"example": root})
+
+
+@pytest.mark.parametrize("no_sync", [False, True])
+async def test_frozen_discovery_uses_locked_repository_locations(
+    external_manager, tmp_path, monkeypatch, no_sync
+):
+    from alira.cli import entrypoint
+
+    manager = external_manager
+    first = repository(tmp_path / "first", "example")
+    second = repository(tmp_path / "second", "example")
+    (first / "main.py").write_text(
+        (first / "main.py").read_text() + "module.description = 'first'\n"
+    )
+    (second / "main.py").write_text(
+        (second / "main.py").read_text() + "module.description = 'second'\n"
+    )
+    await manager.add(str(first), no_sync=True)
+    ledger = manager._dependencies.ledger
+    declaration = ledger.read()
+    declaration["modules"]["example"]["source"]["path"] = str(second)
+    ledger.write_declaration(declaration)
+
+    monkeypatch.setattr(entrypoint, "module_manager", manager)
+    monkeypatch.setattr("alira.cli.application.run_application", AsyncMock())
+    arguments = ["run", "example", "--frozen"]
+    if no_sync:
+        arguments.append("--no-sync")
+    await entrypoint.run(arguments)
+
+    assert manager.modules["example"].description == "first"

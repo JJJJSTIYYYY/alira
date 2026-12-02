@@ -41,7 +41,7 @@ def test_requirements_path_and_top_level_constants(tmp_path):
     folder = entry(
         tmp_path,
         "demo",
-        "NAME='demo'\nDEPENDENCIES=['base']\nmodule=BaseModule(NAME, '1', required_modules=DEPENDENCIES, requirements_txt='demo/custom.txt')",
+        "NAME='demo'\nDEPENDENCIES=['base']\nmodule=BaseModule(NAME, '1', required_modules=DEPENDENCIES, requirements_txt='custom.txt')",
     )
     requirements = folder / "custom.txt"
     requirements.write_text("package>=1\n")
@@ -115,17 +115,15 @@ def test_unrelated_super_calls_are_not_module_declarations(tmp_path):
     assert ModuleSpec.read(folder).required_modules == ("base",)
 
 
-def test_archive_references_to_other_modules_use_installation_root(tmp_path):
-    modules = tmp_path / "modules"
-    requirements = modules / "base/deps.txt"
-    requirements.parent.mkdir(parents=True)
-    requirements.write_text("package==1\n")
+def test_requirements_are_relative_to_the_module_repository(tmp_path):
     folder = entry(
         tmp_path,
         "extracted",
-        "module=BaseModule('demo','1', requirements_txt='demo/../base/deps.txt')",
+        "module=BaseModule('demo','1', requirements_txt='deps.txt')",
     )
-    assert ModuleSpec.read(folder, modules_dir=modules).requirements == requirements
+    requirements = folder / "deps.txt"
+    requirements.write_text("package==1\n")
+    assert ModuleSpec.read(folder).requirements == requirements
 
 
 @pytest.mark.parametrize(

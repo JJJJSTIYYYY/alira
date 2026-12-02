@@ -1,4 +1,4 @@
-"""List declaration versions without starting modules or reading deployment records."""
+"""List installed module names and versions without importing their sources."""
 
 from argparse import ArgumentParser, Namespace
 
@@ -10,11 +10,8 @@ def configure(parser: ArgumentParser) -> None:
 
 
 async def run(arguments: Namespace, manager: ModuleManager) -> None:
-    modules = manager.discover()
-    names = manager.list()
-    width = max(len("NAME"), max(map(len, names), default=0)) + 2
+    modules = manager.list()
+    width = max(len("NAME"), max(map(len, modules), default=0)) + 2
     print(f"{'NAME':<{width}}VERSION")
-    for name in names:
-        module = modules.get(name)
-        version = module.version if module is not None else "-"
+    for name, version in modules.items():
         print(f"{name:<{width}}{version}")

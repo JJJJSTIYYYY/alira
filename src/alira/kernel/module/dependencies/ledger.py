@@ -44,10 +44,17 @@ def _is_sha256(value: object) -> bool:
 def _validate_source(source: dict) -> None:
     """Validate persisted source metadata before restoring module files from it."""
     kind = source["type"]
-    if kind not in {"path", "git", "registry", "builtin"}:
+    if kind not in {"path", "git", "builtin", "directory"}:
         raise ValueError("unknown module source type")
-    if kind == "path" and (not isinstance(source["path"], str) or not source["path"]):
-        raise ValueError("invalid local module source")
+    if kind in {"path", "directory"} and (
+        not isinstance(source["path"], str) or not Path(source["path"]).is_absolute()
+    ):
+        raise ValueError("local module source must be an absolute path")
+    if "directory" in source and (
+        not isinstance(source["directory"], str)
+        or not Path(source["directory"]).is_absolute()
+    ):
+        raise ValueError("installed module directory must be an absolute path")
     if kind == "git" and (
         not isinstance(source["url"], str)
         or not source["url"]

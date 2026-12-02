@@ -1,4 +1,4 @@
-"""Migrate the legacy global deployment state into this checkout's namespace."""
+"""Migrate legacy global deployment state into this installation's namespace."""
 
 from argparse import ArgumentParser, Namespace
 

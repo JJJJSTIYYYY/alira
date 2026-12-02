@@ -301,9 +301,9 @@ class ModuleDependencies:
         """
         if path is None:
             return
-        if name not in self.claims or self.requirement_hashes[name] != requirements_hash(
-            path
-        ):
+        if name not in self.claims or self.requirement_hashes[
+            name
+        ] != requirements_hash(path):
             raise DependencyError(
                 "dependencies are not deployed or requirements changed",
                 module=name,
@@ -355,6 +355,7 @@ class ModuleDependencies:
             locked = lock["modules"][name]
             if (
                 record["version"] != locked["version"]
+                or record["source"] != locked["source"]
                 or record["required-modules"] != locked["required-modules"]
                 or record.get("requirements-hash") != locked.get("requirements-hash")
             ):
@@ -365,7 +366,8 @@ class ModuleDependencies:
             if (
                 record["version"] != spec.version
                 or record["required-modules"] != list(spec.required_modules)
-                or record.get("requirements-hash") != requirements_hash(spec.requirements)
+                or record.get("requirements-hash")
+                != requirements_hash(spec.requirements)
                 or not spec.directory.is_dir()
                 or source_hash(spec.directory) != locked["source-sha256"]
             ):

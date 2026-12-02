@@ -4,7 +4,9 @@
 
 ## 源码、声明和环境分开管理
 
-模块源码根优先使用 `ALIRA_MODULES_DIR`；否则从当前目录向上寻找 `src/alira/modules`。状态固定存于 `~/.alira/projects/<sha256(realpath(modules_root))[:16]>/`。不同源码根有不同状态，但 Python 包始终安装到执行命令的 `sys.executable`，所以状态隔离不等于解释器隔离。
+内置模块根优先使用 `ALIRA_MODULES_DIR`；否则由已安装 Alira 包的位置确定，不搜索当前目录。状态固定存于 `~/.alira/projects/<sha256(realpath(modules_root))[:16]>/`。外部仓库的位置记录在 source 中：`directory` 来源原地使用绝对 `path`，其他来源记录发布后的绝对 `directory`。Python 包始终安装到执行命令的 `sys.executable`，所以状态隔离不等于解释器隔离。
+
+静态目录和运行发现共用这些位置。运行阶段的 [ModuleFinder](../../src/alira/kernel/module/runtime/imports.py) 只映射注册包名 `alira.modules.<name>` 到仓库目录，其子包由 Python 标准导入机制查找，支持相对导入和跨模块公共契约导入。已从其他路径导入的同名包会被拒绝，不清除或替换正在使用的实例。
 
 | 文件 | 内容与作用 |
 | --- | --- |
@@ -22,7 +24,7 @@ requirements 指纹计算遍历本地 `-r` / `-c` 包含，每个文件只处理
 
 [ModuleCatalog](../../src/alira/kernel/module/discovery/catalog.py)读取选中模块闭包，公共图解析器验证模块名、每个消费者的 PEP 440 约束、内核版本和环。静态管理与运行注册表共用该图算法；它使用迭代遍历，不枚举所有依赖路径。
 
-[requirements.py](../../src/alira/kernel/module/dependencies/requirements.py)对 requirements 的字节、相对路径及本地 `-r` / `-c` 包含文件计算指纹。重复或循环包含只访问一次；远端 URL 作为父文件文本参与指纹，不在检查新鲜度时下载远端内容。深层本地包含仍存在递归限制，见[审查结论](review-notes.md)。
+[requirements.py](../../src/alira/kernel/module/dependencies/requirements.py)对 requirements 的字节、相对路径及本地 `-r` / `-c` 包含文件计算指纹。重复或循环包含只访问一次；远端 URL 作为父文件文本参与指纹，不在检查新鲜度时下载远端内容。深度上限及处理建议见[审查结论](review-notes.md#requirements-文件嵌套包含最多-100-层)。
 
 [ModuleDependencies.resolve](../../src/alira/kernel/module/dependencies/deployment.py)先固定已安装内核运行依赖版本，再调用 uv 联合求解。随后用联合结果作为约束，计算每个 requirements 文件的完整包闭包和模块拥有关系。多个独立文件的闭包解析可在 TaskGroup 内并发；相同文件复用一次求解结果。
 
@@ -47,3 +49,5 @@ ModuleManager 的 asyncio 锁串行化同实例操作，DependencyLedger 的 fil
 失败或取消时，声明和锁在 shield 保护下恢复；源码发布和 Python 包变更不做完整事务回滚。已发布源码保留供重试，包变更通过后续同步收敛。来源发布在 `ALIRA_HOME_PROJECTS/.alira-staging` 中准备并用原子替换发布；跨文件系统时先复制到源码根下的临时目录，再原子替换目标。临时源码目录在退出时清理；收据按源码根和输入标识隔离，支持同一项目内容相同的重试。源码不同则拒绝覆盖现有目录。
 
 `remove --purge` / `uninstall` 备份所选源码并先处理回收站；回收站失败后仅精确的 `y` / `Y` 接受永久删除，其余输入或无可读 stdin 取消。确认完成前不更改 Python 包。后续失败会尝试从备份恢复源码；源码恢复也失败时使用异常组保留两类错误。普通 `remove` 不进入源码删除路径。
+
+外部仓库可相互嵌套。源码删除前会拒绝包含未选中模块的目录；同时选中内外模块时，只处理最外层目录。删除后才生成剩余模块的锁，确保保留外层、删除内层时，外层源码指纹反映实际保留的文件。解析或安装失败仍通过同一备份和文件快照恢复。

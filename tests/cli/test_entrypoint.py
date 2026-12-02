@@ -1,6 +1,5 @@
 import asyncio
 import importlib
-import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -187,7 +186,7 @@ async def test_cli_rejects_unknown_or_abbreviated_flags_without_starting_kernel(
 
 
 @pytest.mark.parametrize(
-    "arguments", [[], ["run", "unknown", "--no-sync"], ["run", "chi", "--no-sync"]]
+    "arguments", [["run", "unknown", "--no-sync"], ["run", "chi", "--no-sync"]]
 )
 async def test_cli_rejects_missing_command_or_unknown_modules(
     application, capsys, arguments
@@ -317,7 +316,7 @@ async def test_cli_package_install_uses_batch_operation(application, monkeypatch
 async def test_cli_init_creates_sources_without_starting_services(application, capsys):
     manager, calls, _ = application
     registered = dict(manager.modules)
-    await cli.run(["init", "example"])
+    await cli.run(["init", str(manager.modules_dir / "example")])
     directory = manager.modules_dir / "example"
     assert (directory / "main.py").is_file()
     assert (directory / "src/shared/events.py").is_file()
@@ -333,7 +332,7 @@ def test_cli_init_reports_existing_sources_without_a_traceback(application, caps
     directory.mkdir(parents=True)
     (directory / "main.py").write_text("existing source")
     with pytest.raises(SystemExit) as caught:
-        cli.main(["init", "example"])
+        cli.main(["init", str(directory)])
     assert caught.value.code == 1
     assert "already exists" in capsys.readouterr().err
     assert (directory / "main.py").read_text() == "existing source"
@@ -347,7 +346,7 @@ def test_cli_init_reports_existing_sources_without_a_traceback(application, caps
         ["init", "one", "two"],
         ["remove"],
         ["sync", "--unknown"],
-        ["list", "child"],
+        ["list", "/absolute/path/modules"],
         ["add", "child", "--no-install"],
         ["sync", "--no-install"],
         ["run", "--sync", "--no-sync"],
@@ -401,7 +400,7 @@ async def test_run_prepares_environment_before_discovery_and_startup(
     monkeypatch.setattr(manager, "prepare_run", prepare)
     discover = manager.discover
 
-    def discover_after_preparation():
+    def discover_after_preparation(**_):
         prepare.assert_awaited_once_with(
             "child",
             no_sync="--no-sync" in options,
@@ -507,7 +506,7 @@ def test_discovery_load_error_has_clean_nonzero_cli_exit(
     assert caught.value.code == 1
     output = capsys.readouterr()
     assert output.out == ""
-    assert output.err == "Module name 'other' does not match directory 'demo'\n"
+    assert output.err == "Module name 'other' does not match registered name 'demo'\n"
 
 
 def test_grouped_dependency_errors_keep_actionable_cli_output(monkeypatch, capsys):
@@ -532,53 +531,52 @@ def test_grouped_dependency_errors_keep_actionable_cli_output(monkeypatch, capsy
     assert "Traceback" not in error
 
 
-async def test_list_imports_declarations_and_versions_without_lifecycle_or_dependency_checks(
+async def test_list_reads_installed_versions_without_sources_or_dependency_checks(
     tmp_path, monkeypatch, module_manager_factory, capsys
 ):
-    package = f"listing_{uuid4().hex}"
-    root = tmp_path / package
-    root.mkdir()
-    (root / "__init__.py").touch()
-    for name in ("demo", "pending"):
-        folder = root / name
-        folder.mkdir()
-        (folder / "__init__.py").touch()
-        (folder / "main.py").write_text("")
-    (root / "demo/main.py").write_text(
-        "from alira.kernel.module import BaseModule\n"
-        'def declared_version(): return "1.2.3"\n'
-        "class Demo(BaseModule):\n"
-        "    async def startup(self): import missing_startup_dependency\n"
-        "    async def shutdown(self): import missing_shutdown_dependency\n"
-        "    async def health(self): import missing_health_dependency\n"
-        'module=Demo("demo", declared_version(), required_modules=["absent>=9"], '
-        'required_kernel=">=99", requirements_txt="missing.txt")\n'
+    root = tmp_path / "modules"
+    (root / "unregistered").mkdir(parents=True)
+    (root / "unregistered/main.py").write_text("raise RuntimeError('must not import')")
+    manager = module_manager_factory(root)
+    ledger = manager._dependencies.ledger
+    ledger.write_declaration(
+        {
+            "format": 2,
+            "requires-kernel": "",
+            "modules": {
+                name: {
+                    "version": version,
+                    "source": {"type": "directory", "path": str(tmp_path / name)},
+                    "required-modules": [],
+                    "requirements": None,
+                    "requirements-hash": None,
+                }
+                for name, version in (("beta", "2.0"), ("alpha", "1.2.3"))
+            },
+        }
     )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    manager = module_manager_factory(root, package=package)
-    manager._dependencies.ledger.path.parent.mkdir(parents=True)
-    manager._dependencies.ledger.path.write_text("{broken record")
+    ledger.lockfile.write_text("broken dependency lock")
+    before = ledger.snapshot()
     monkeypatch.setattr(cli, "module_manager", manager)
     for method in ("start", "stop", "load", "check_health"):
         monkeypatch.setattr(
             manager, method, AsyncMock(side_effect=AssertionError("Lifecycle invoked"))
         )
     monkeypatch.setattr(
-        manager._registry,
-        "graph",
-        Mock(side_effect=AssertionError("Dependency resolution invoked")),
+        manager,
+        "discover",
+        Mock(side_effect=AssertionError("Module discovery invoked")),
     )
     monkeypatch.setattr(
-        manager._dependencies.ledger,
-        "read",
-        Mock(side_effect=AssertionError("Ledger read")),
+        "alira.kernel.module.discovery.catalog.ModuleCatalog.names",
+        Mock(side_effect=AssertionError("Source scan invoked")),
     )
     await cli.run(["list"])
     assert capsys.readouterr().out.splitlines() == [
-        "NAME     VERSION",
-        "demo     1.2.3",
-        "pending  -",
+        "NAME   VERSION",
+        "alpha  1.2.3",
+        "beta   2.0",
     ]
-    assert f"{package}.demo.main" in sys.modules
+    assert ledger.snapshot() == before
     assert not manager.loaded
     assert not manager._runtime.active

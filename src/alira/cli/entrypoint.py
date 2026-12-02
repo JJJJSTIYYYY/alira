@@ -11,6 +11,13 @@ from alira.kernel.module.dependencies import DependencyError
 
 async def run(argv: Sequence[str] | None = None) -> None:
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        from alira.cli.bootstrap import offer_command_install
+
+        offer_command_install()
+        parser.print_help()
+        return
     arguments = parser.parse_args(argv)
     if arguments.command_handler is not None:
         await arguments.command_handler(arguments, module_manager)
@@ -23,7 +30,10 @@ async def run(argv: Sequence[str] | None = None) -> None:
         frozen=arguments.frozen,
         force_sync=arguments.sync,
     )
-    module_manager.discover()
+    if arguments.frozen:
+        module_manager.discover(frozen=True)
+    else:
+        module_manager.discover()
     unknown = set(arguments.modules) - module_manager.modules.keys()
     if unknown:
         parser.error(f"Unknown or unavailable modules: {', '.join(sorted(unknown))}")

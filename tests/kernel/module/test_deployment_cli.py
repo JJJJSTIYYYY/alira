@@ -66,7 +66,8 @@ def deployment_cli(environment):
         f"    for dist in distributions(path=[{str(site)!r}])\n"
         "}\n"
         "from alira import main\n"
-        "main.main(sys.argv[1:])\n"
+        "if __name__ == '__main__':\n"
+        "    main.main(sys.argv[1:])\n"
     )
     return root, site, script
 
@@ -171,7 +172,7 @@ async def test_cli_repairs_missing_locked_packages_without_changing_records(
     assert ledger.read_bytes() == original_ledger
 
 
-async def test_sync_uses_declared_modules_and_list_never_reads_deployments(
+async def test_sync_and_list_use_only_registered_modules(
     deployment_cli,
 ):
     root, site, script = deployment_cli
@@ -185,11 +186,7 @@ async def test_sync_uses_declared_modules_and_list_never_reads_deployments(
     no_installer = os.environ | {"PATH": str(root / "no-executables")}
     listed = run_cli(root, script, "list", env=no_installer)
     assert listed.returncode == 0, listed.stderr
-    assert listed.stdout.splitlines() == [
-        "NAME     VERSION",
-        "demo     1.0",
-        "pending  -",
-    ]
+    assert listed.stdout.splitlines() == ["NAME  VERSION"]
     synced = run_cli(root, script, "sync")
     assert synced.returncode == 0, synced.stderr
     assert installed(site) == {}
@@ -201,6 +198,13 @@ async def test_sync_uses_declared_modules_and_list_never_reads_deployments(
         "shared-pkg": "2.0",
         "leaf-pkg": "1.0",
     }
+    listed = run_cli(root, script, "list", env=no_installer)
+    assert listed.returncode == 0, listed.stderr
+    assert listed.stdout.splitlines() == [
+        "NAME     VERSION",
+        "demo     1.0",
+        "pending  0.0.0",
+    ]
     assert not (root / "ready").exists()
 
 
@@ -215,6 +219,7 @@ async def test_install_adds_dependencies_and_remove_preserves_sources(deployment
     shutil.rmtree(directory)
     installed_module = run_cli(root, script, "install", str(archive))
     assert installed_module.returncode == 0, installed_module.stderr
+    directory = root / "state/sources/demo"
     assert (directory / "main.py").is_file()
     assert installed(site) == {"left-pkg": "1.0", "shared-pkg": "2.0"}
     removed = run_cli(root, script, "remove", "demo")

@@ -113,4 +113,4 @@ class ModuleRequirements:
 
 def sync_hint() -> str:
     """Return the standard command for syncing declared module dependencies."""
-    return "uv run alira sync"
+    return "alira sync"

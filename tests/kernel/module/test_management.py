@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import shutil
 from unittest.mock import AsyncMock
 from zipfile import ZipFile
 
@@ -85,7 +86,7 @@ async def test_partial_batch_keeps_published_source_and_retries_without_extracti
     before = ledger.snapshot()
     with pytest.raises(DependencyError):
         await manager.add(str(archive), str(tmp_path / "missing.zip"), no_sync=True)
-    assert (manager.modules_dir / "first/main.py").is_file()
+    assert (ledger.directory / "sources/first/main.py").is_file()
     assert ledger.snapshot() == before
     monkeypatch.setattr(
         "alira.kernel.module.sources.archive.prepare_module_source",
@@ -126,6 +127,27 @@ async def test_declared_version_mismatch_requires_explicit_add(managed):
     assert managed._dependencies.ledger.read_lock()["modules"]["demo"]["version"] == "2"
 
 
+async def test_locked_operations_reject_a_lock_pointing_to_a_different_repository(
+    managed, tmp_path
+):
+    source = declare(tmp_path / "external", "demo")
+    await managed.add(str(source), no_sync=True)
+    ledger = managed._dependencies.ledger
+    lock = ledger.read_lock()
+    lock["modules"]["demo"]["source"]["path"] = str(tmp_path / "other-repository")
+    ledger.write_lock(lock)
+    before = ledger.snapshot()
+
+    with pytest.raises(DependencyError, match="outdated"):
+        await managed.lock(check=True)
+    with pytest.raises(DependencyError, match="outdated"):
+        await managed.sync(locked=True)
+
+    assert ledger.snapshot() == before
+    assert not (tmp_path / "other-repository").exists()
+    managed._dependencies.install.assert_not_awaited()
+
+
 async def test_migration_reuses_old_artifacts_without_resolving(
     managed, tmp_path, monkeypatch
 ):
@@ -156,20 +178,15 @@ async def test_migration_reuses_old_artifacts_without_resolving(
     await manager.lock(check=True)
 
 
-async def test_source_root_is_required_before_state_creation(
+async def test_external_module_does_not_require_a_builtin_source_root(
     tmp_path, module_manager_factory
 ):
     manager = module_manager_factory(tmp_path / "absent")
-    for method, args in (
-        ("add", ("demo",)),
-        ("sync", ()),
-        ("lock", ()),
-        ("remove", ("demo",)),
-        ("prepare_run", ()),
-    ):
-        with pytest.raises(DependencyError, match="source checkout"):
-            await getattr(manager, method)(*args)
-    assert not manager._dependencies.ledger.directory.exists()
+    source = declare(tmp_path / "repositories", "demo")
+    await manager.add(str(source), no_sync=True)
+    await manager.lock(check=True)
+    assert manager.deployments == {"demo"}
+    assert not manager.modules_dir.exists()
 
 
 async def test_remove_rejects_required_module_without_state_or_source_changes(managed):
@@ -181,6 +198,74 @@ async def test_remove_rejects_required_module_without_state_or_source_changes(ma
         await managed.remove("base", purge=True)
     assert managed._dependencies.ledger.snapshot() == snapshot
     assert (managed.modules_dir / "base/main.py").is_file()
+
+
+async def test_purge_cannot_delete_a_retained_nested_repository(
+    managed, tmp_path, monkeypatch
+):
+    outer = declare(tmp_path, "outer")
+    inner = declare(outer, "inner")
+    await managed.add(str(outer), str(inner), no_sync=True)
+    snapshot = managed._dependencies.ledger.snapshot()
+    monkeypatch.setattr("send2trash.send2trash", shutil.rmtree)
+
+    with pytest.raises(DependencyError, match="retained module inner"):
+        await managed.remove("outer", purge=True)
+
+    assert managed._dependencies.ledger.snapshot() == snapshot
+    assert (outer / "main.py").is_file()
+    assert (inner / "main.py").is_file()
+    managed._dependencies.install.assert_not_awaited()
+
+
+@pytest.mark.parametrize("names", [("outer", "inner"), ("inner", "outer")])
+@pytest.mark.parametrize("failure_stage", [None, "resolve", "install"])
+async def test_purge_nested_repositories_removes_the_outer_tree_once(
+    managed, tmp_path, monkeypatch, names, failure_stage
+):
+    outer = declare(tmp_path, "outer")
+    inner = declare(outer, "inner")
+    await managed.add(str(outer), str(inner), no_sync=True)
+    snapshot = managed._dependencies.ledger.snapshot()
+    removed = []
+
+    def trash(path):
+        removed.append(path)
+        shutil.rmtree(path)
+
+    monkeypatch.setattr("send2trash.send2trash", trash)
+    if failure_stage:
+        failing = AsyncMock(side_effect=OSError("operation failed"))
+        if failure_stage == "resolve":
+            monkeypatch.setattr(managed, "_resolve", failing)
+        else:
+            monkeypatch.setattr(managed._dependencies, "install", failing)
+        with pytest.raises(OSError, match="operation failed"):
+            await managed.remove(*names, purge=True)
+        assert managed._dependencies.ledger.snapshot() == snapshot
+        assert (outer / "main.py").is_file()
+        assert (inner / "main.py").is_file()
+    else:
+        await managed.remove(*names, purge=True)
+        assert not outer.exists()
+        assert managed.list() == {}
+
+    assert removed == [str(outer)]
+
+
+async def test_purging_a_nested_source_keeps_the_retained_parent_lock_current(
+    managed, tmp_path, monkeypatch
+):
+    outer = declare(tmp_path, "outer")
+    inner = declare(outer, "inner")
+    await managed.add(str(outer), str(inner), no_sync=True)
+    monkeypatch.setattr("send2trash.send2trash", shutil.rmtree)
+
+    await managed.remove("inner", purge=True, no_sync=True)
+
+    assert managed.list() == {"outer": "1"}
+    assert not inner.exists()
+    await managed.lock(check=True)
 
 
 @pytest.mark.parametrize("operation", ["remove", "uninstall"])
@@ -244,20 +329,26 @@ async def test_purge_restores_permanently_deleted_sources_when_package_removal_f
     assert (directory / "data.txt").read_text() == "original"
 
 
+@pytest.mark.parametrize("remove_parent", [False, True])
 async def test_locked_sync_restores_missing_source_before_loading_and_checks_selection(
-    managed, tmp_path
+    managed, tmp_path, remove_parent
 ):
     source = declare(tmp_path / "external", "demo")
-    await managed.add(str(source), no_sync=True)
+    archive = tmp_path / "demo.zip"
+    with ZipFile(archive, "w") as stream:
+        stream.write(source / "main.py", "main.py")
+        stream.writestr("src/__init__.py", "")
+    await managed.add(str(archive), no_sync=True)
     import shutil
 
-    shutil.rmtree(managed.modules_dir / "demo")
+    installed = managed._dependencies.ledger.directory / "sources/demo"
+    shutil.rmtree(installed.parent if remove_parent else installed)
     declare(managed.modules_dir, "rogue")
     with pytest.raises(DependencyError, match="not declared"):
         await managed.prepare_run("rogue", locked=True)
-    assert not (managed.modules_dir / "demo/main.py").exists()
+    assert not (installed / "main.py").exists()
     await managed.prepare_run("demo", locked=True)
-    assert (managed.modules_dir / "demo/main.py").is_file()
+    assert (installed / "main.py").is_file()
     await managed.lock(check=True)
 
 

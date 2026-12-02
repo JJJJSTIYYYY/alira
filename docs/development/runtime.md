@@ -28,7 +28,7 @@
 
 `expect_event` 先注册再进入上下文，截止时间从注册开始；`wait_event` 在协程真正运行时才注册。上下文退出、超时、完成或取消释放监听器。订阅 handler 的捕获链可在注销后继续完成，不能把注销理解为强制终止在途业务。接口参数与可运行的等待方式见[模块开发指南](../modules/README.md)。
 
-[`method_comlink`](../../src/alira/kernel/comlink/decorator.py)针对 `alira.modules` 下的 async callable 发布 entry/exit WORKFLOW 事件，`ComlinkData` 承载 args、kwargs、returns 和拒绝执行标志。entry 可替换调用参数或跳过函数，exit 可替换结果；异常事件记录日志，业务结果仍按返回载荷处理。`None` 事件会退回原载荷；真正抛出的 TimeoutError 不在 `_completed_data` 中捕获。不能把这些扩展点视为自动回滚的事务。
+[`method_comlink`](../../src/alira/kernel/comlink/decorator.py)根据显式 `module_name` 为 async callable 发布 entry/exit WORKFLOW 事件，不依赖源码路径或 Python 包名。`ComlinkData` 承载 args、kwargs、returns 和拒绝执行标志。entry 可替换调用参数或跳过函数，exit 可替换结果；异常事件记录日志，业务结果仍按返回载荷处理。`None` 事件会退回原载荷；真正抛出的 TimeoutError 不在 `_completed_data` 中捕获。不能把这些扩展点视为自动回滚的事务。
 
 ## 定时清理
 

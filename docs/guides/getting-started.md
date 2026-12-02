@@ -5,30 +5,49 @@
 Alira 要求 Python 3.12+；模块依赖解析与安装需要 `uv` 命令可用。
 发行包名是 `alira-harness`，Python 包名和命令名均为 `alira`。
 
-当前使用方式以源码 checkout 为基础：
+可以安装发行包，也可以从源码准备独立环境：
+
+```bash
+uv venv
+uv pip install alira-harness
+```
 
 ```bash
 git clone https://github.com/JJJJSTIYYYY/alira.git
 cd alira
 uv sync --locked
-uv run alira --help
+uv run alira
 ```
 
 初次 `uv sync --locked` 安装项目及默认 dev 组。每个 checkout 使用独立虚拟环境，避免不同项目的模块依赖互相覆盖。
 已有通过 Alira 安装的模块包时，后续补齐项目环境使用 `uv sync --locked --inexact`，保留项目锁之外的模块包。
 
-## 确定模块源码根
+## 安装用户全局命令
 
-默认从当前工作目录向父目录查找 `src/alira/modules/`。依赖管理命令要求该目录存在，
-或通过 `ALIRA_MODULES_DIR` 指定实际模块源码根。该变量改变源码发现位置，不会自动把任意目录加入 Python 导入路径。
-自定义部署仍须保证模块可通过配置的 Python 包路径导入。
+首次在终端执行无参数的 `uv run alira` 会询问是否安装用户全局命令。仅 `y` / `Y` 接受；
+拒绝后仍可使用 `uv run alira ...`。非交互执行只显示帮助，留待后续终端执行时询问。
+通过发行包安装时，可先激活对应环境，再执行 `alira`，触发同一安装流程。
+
+全局命令直接调用当前环境的 Python，无需激活环境或经过 `uv run`；该环境必须保留在原位置。
+安装器在 POSIX 系统使用 `~/.local/bin`，Windows 使用 `~/bin`。需要新增 PATH 时会写入 shell 启动配置，
+并打印当前终端需要执行的 PATH 设置；新终端直接生效。Bash 同时配置交互和登录终端，Zsh 遵循 `ZDOTDIR`，Fish 遵循 `XDG_CONFIG_HOME`；Windows 更新用户 PATH 并通知桌面环境。
+
+## 安装独立模块仓库
+
+内置模块仍位于已安装 Python 包的 `alira/modules/`。外部模块可以放在任意绝对路径，
+无需复制到内置目录，也无需手工设置 `PYTHONPATH`：
 
 ```bash
-uv run alira list
+alira init /absolute/path/my_module
+alira add /absolute/path/my_module
+alira list
+alira run my_module
 ```
 
-`list` 列出源码名称和入口实例的版本；不可用的入口显示 `-`。它会导入声明入口，但不启动模块、不安装依赖，也不读取模块部署记录。
-列出的源码与已通过 `add` 声明的模块是两回事，详见[命令与依赖管理](commands.md)。
+`init` 创建独立 Git 仓库；已有仓库可直接 `add`。内核持久记录绝对路径，从其他工作目录执行也能找到这些模块。
+`list` 只列出已通过 `add` / `install` 登记的模块及其记录版本，不扫描或导入源码、不启动服务或安装依赖。
+尚未登记的内置模块或外部源码不会列出；`--no-sync` 登记的模块也会列出，这不代表其 Python 依赖已经安装。
+`ALIRA_MODULES_DIR` 可覆盖内置模块根，独立外部仓库无需设置此变量。详见[命令与依赖管理](commands.md)。
 
 ## 启动和退出内核
 

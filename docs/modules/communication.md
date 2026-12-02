@@ -100,9 +100,18 @@ async with bus.expect_event(event_name, point="processed", time_out=30) as waite
 
 ## 方法扩展点
 
-`method_comlink(extension_point, extension_name=None, time_out=None)` 仅用于定义在
-`alira.modules` 包下的异步函数，`extension_point` 为 `"entry"`、`"exit"` 或 `"both"`。
+`method_comlink(extension_point, extension_name=None, time_out=None, *, module_name)` 用于异步函数，
+`extension_point` 为 `"entry"`、`"exit"` 或 `"both"`。`module_name` 显式填写所属 `BaseModule.name`，
+事件名前缀独立于 Python 包名和文件目录，移动仓库或重组包结构不会改变事件名。
 它发布 `<module>.<extension_name>.entry` / `.exit`，未指定扩展名时使用被装饰函数名。
+
+```python
+from alira.kernel.comlink import method_comlink
+
+@method_comlink("both", module_name="example")
+async def compute(value: int) -> int:
+    return value * 2
+```
 
 处理器接收 `ComlinkData`。入口可替换 `args`、`kwargs`；设置 `refuse=True` 时跳过被装饰函数，
 直接返回 `returns`。出口可替换 `returns`。这是明确允许处理器修改调用行为的扩展契约。

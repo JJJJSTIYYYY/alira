@@ -25,6 +25,7 @@ from alira.kernel.module.dependencies.ledger import DependencyLedger
         ["lock", "--check"],
         ["tree"],
         ["tree", "--frozen"],
+        ["list"],
         ["add", "demo"],
         ["add", "demo", "--no-sync"],
         ["remove", "demo"],
@@ -54,6 +55,8 @@ from alira.kernel.module.dependencies.ledger import DependencyLedger
 def test_management_never_imports_entries_or_enters_kernel_lifecycle(
     tmp_path, arguments
 ):
+    if arguments == ["init", "example"]:
+        arguments = ["init", str(tmp_path / "example")]
     modules = tmp_path / "cli_modules"
     for name in ("demo", "pending"):
         folder = modules / name

@@ -1,5 +1,6 @@
 """Generated modules follow the documented structure and declaration contract."""
 
+import subprocess
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -28,12 +29,13 @@ async def test_init_creates_importable_minimal_module_without_deployment(manager
     ledger.path.parent.mkdir(parents=True)
     ledger.path.write_text("{broken records")
 
-    directory = await manager.init(name)
+    directory = await manager.init(manager.modules_dir / name)
 
     assert directory == manager.modules_dir / name
     assert {
         path.relative_to(directory).as_posix()
-        for path in directory.rglob("*") if path.is_file()
+        for path in directory.rglob("*")
+        if path.is_file() and ".git" not in path.parts
     } == {
         "__init__.py",
         "main.py",
@@ -43,17 +45,20 @@ async def test_init_creates_importable_minimal_module_without_deployment(manager
         "src/shared/__init__.py",
         "src/shared/events.py",
         "src/shared/model/__init__.py",
+        ".gitignore",
     }
     assert (directory / "requirements.txt").read_text() == ""
     assert ledger.path.read_text() == "{broken records"
     assert not ledger.lockfile.exists()
-    assert manager.list() == [name]
+    assert (directory / ".git").is_dir()
     assert not manager.modules and not manager.loaded
     assert f"{manager.package}.{name}.main" not in sys.modules
 
     spec = ModuleSpec.read(directory, name=name)
     assert spec.name == name
     assert spec.required_modules == ()
+    ledger.path.unlink()
+    assert manager.list() == {}
     module = manager.discover()[name]
     assert isinstance(module, BaseModule)
     assert module.name == name and module.version == "0.1.0"
@@ -62,13 +67,14 @@ async def test_init_creates_importable_minimal_module_without_deployment(manager
     assert "health" in type(module).__dict__
     assert get_type_hints(module.health)["return"] is ModuleStatus
     assert (await manager.check_health(name))[name] == {
-        "health": False, "message": "Health check is not implemented."
+        "health": False,
+        "message": "Health check is not implemented.",
     }
     await module.shutdown()
 
 
 async def test_scaffold_shared_reexports_events_from_the_configured_package(manager):
-    directory = await manager.init("demo")
+    directory = await manager.init(manager.modules_dir / "demo")
     (directory / "src/shared/events.py").write_text('EVENT_NAME = "demo_received"\n')
 
     shared = import_module(f"{manager.package}.demo.src.shared")
@@ -77,10 +83,17 @@ async def test_scaffold_shared_reexports_events_from_the_configured_package(mana
     assert shared.EVENT_NAME == events.EVENT_NAME == "demo_received"
 
 
-@pytest.mark.parametrize("name", ["../outside", "/absolute", "bad-name", "class", "__hidden"])
+@pytest.mark.parametrize("name", ["bad-name", "class", "__hidden"])
 async def test_init_rejects_invalid_names_without_creating_sources(manager, name):
     with pytest.raises(DependencyError):
-        await manager.init(name)
+        await manager.init(manager.modules_dir / name)
+    assert list(manager.modules_dir.iterdir()) == [manager.modules_dir / "__init__.py"]
+
+
+@pytest.mark.parametrize("path", ["relative", "../outside"])
+async def test_init_requires_an_absolute_destination(manager, path):
+    with pytest.raises(DependencyError, match="absolute"):
+        await manager.init(path)
     assert list(manager.modules_dir.iterdir()) == [manager.modules_dir / "__init__.py"]
 
 
@@ -99,7 +112,7 @@ async def test_init_preserves_existing_sources(manager, tmp_path, kind):
         destination.symlink_to(target, target_is_directory=True)
 
     with pytest.raises(DependencyError):
-        await manager.init("demo")
+        await manager.init(destination)
     sentinel = destination if kind == "file" else destination / "local.txt"
     assert sentinel.read_text() == "Keep this file"
     assert not (destination / "main.py").exists()
@@ -115,11 +128,42 @@ async def test_init_write_failure_does_not_publish_partial_module(manager, monke
 
     monkeypatch.setattr(Path, "write_text", fail_events)
     with pytest.raises(OSError, match="No space left"):
-        await manager.init("demo")
+        await manager.init(manager.modules_dir / "demo")
     assert list(manager.modules_dir.iterdir()) == [manager.modules_dir / "__init__.py"]
 
 
 async def test_init_creates_a_missing_module_root(manager):
     manager.modules_dir = manager.modules_dir / "new_root"
-    directory = await manager.init("demo")
+    directory = await manager.init(manager.modules_dir / "demo")
     assert (directory / "src/shared/events.py").is_file()
+
+
+async def test_init_rejects_a_dangling_destination_symlink(manager, tmp_path):
+    target = tmp_path / "outside"
+    destination = manager.modules_dir / "example"
+    destination.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(DependencyError):
+        await manager.init(destination)
+
+    assert destination.is_symlink()
+    assert not target.exists()
+
+
+async def test_init_does_not_reuse_git_environment_paths(
+    manager, tmp_path, monkeypatch
+):
+    outside = tmp_path / "outside.git"
+    monkeypatch.setenv("GIT_DIR", str(outside))
+    directory = await manager.init(manager.modules_dir / "example")
+
+    assert (directory / ".git").is_dir()
+    assert not outside.exists()
+    monkeypatch.delenv("GIT_DIR")
+    result = subprocess.run(
+        ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert Path(result.stdout.strip()).resolve() == directory.resolve()

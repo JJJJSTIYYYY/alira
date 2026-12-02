@@ -44,8 +44,8 @@ Apixis 的 `APIXIS` 配置由 Apixis 自行读取，不属于上述公共配置�
 
 内核和业务模块统一使用 `ALIRA_HOME`。
 依赖解析、安装和源码卸载备份在 `ALIRA_HOME_TMP` 下创建临时子目录，操作结束后清理。
-源码发布在 `ALIRA_HOME_PROJECTS/.alira-staging` 下准备；初始化的暂存目录位于源码根下。
-不同模块源码根使用独立命名空间：
+源码发布在 `ALIRA_HOME_PROJECTS/.alira-staging` 下准备；`init` 的暂存目录位于目标目录的父目录下。
+安装的 Alira 包内置模块根确定状态命名空间，与当前工作目录无关；`ALIRA_MODULES_DIR` 可显式覆盖该根：
 
 ```text
 ~/.alira/projects/<sha256(realpath(modules_root))[:16]>/
@@ -53,13 +53,15 @@ Apixis 的 `APIXIS` 配置由 Apixis 自行读取，不属于上述公共配置�
 
 | 文件 | 内容 |
 | --- | --- |
-| `modules.json` | 模块声明，记录版本、来源、前置模块和 requirements 指纹 |
+| `modules.json` | 模块声明，记录绝对源码位置、版本、来源、前置模块和 requirements 指纹 |
 | `modules.lock.json` | 模块锁，记录内核/Python 身份、源码指纹、受管包版本和归档哈希 |
 | `.lock` | 跨进程修改互斥文件；文件存在不代表仍被占用 |
 | `lock.info` | 当前操作的 PID、主机名、时间和操作名，供锁冲突诊断 |
 | `journal.json` | 中断恢复所需的原始声明、锁快照及发布记录 |
+| `sources/<name>/` | 从 ZIP 或 GitHub 快照安装的源码；本地仓库保留在其原位置 |
 
-移动源码根会改变状态命名空间。不同 checkout 的状态隔离并不隔离 Python 包；包仍安装到当前解释器。
+移动 Alira 包的内置源码根会改变状态命名空间。不同安装根的状态隔离并不隔离 Python 包；包仍安装到当前解释器。
+首次无参数命令的安装询问结果保存在 `~/.alira/command-install.json`。
 框架不支持跨主机共享 `.alira`。PID 和主机名保留为诊断信息，恢复不依靠它们判断 journal 是否仍有活跃所有者。
 
 ## 日志

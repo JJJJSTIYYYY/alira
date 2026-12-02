@@ -4,11 +4,14 @@
 
 ## 源码组织
 
-`alira init <module>` 创建最小源码骨架，不声明部署、不安装依赖、不启动模块。
-`<module>` 表示实际模块名，不是完整示例模块。
+`alira init /absolute/path/module` 创建独立 Git 仓库和最小源码骨架，不声明部署、不安装依赖、不启动模块。
+通过 `alira add /absolute/path/module` 原地登记；模块无需位于 Alira 源码仓库内。初始化需要 Git 命令可用。
+目标路径已存在或是符号链接时初始化失败，不创建替代目标；Git 初始化使用模块自己的仓库路径，不继承 `GIT_DIR`、`GIT_WORK_TREE` 等仓库路径覆盖。
 
 ```text
 <module>/
+├── .git/
+├── .gitignore
 ├── __init__.py
 ├── main.py
 ├── README.md
@@ -25,6 +28,8 @@
 `main.py` 负责声明与生命周期；业务实现按模块自身职责组织到 `src`，骨架不强制为每个模块建立无用服务层。
 `src/shared/events.py` 定义模块拥有的公开事件名称和 payload 契约，`src/shared/model` 放可复用的公共模型。
 生成的 `src/shared/__init__.py` 只重导出事件定义；新增公共模型时由作者明确决定导出面。
+运行时的包名为 `alira.modules.<BaseModule.name>`，与仓库目录名无关；内部优先使用相对导入。
+其他模块可通过此包名导入 `src/shared` 的公共契约，路径挂接由内核完成。
 
 共享内容放在所有消费者可访问的最低所属层：只供一个模块复用的类型与方法留在该模块 `src/shared`；
 应用全局配置、日志、版本支持属于 `alira.shared`；与业务无关的通用工具属于 `alira.utils`。

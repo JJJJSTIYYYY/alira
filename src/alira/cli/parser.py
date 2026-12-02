@@ -57,11 +57,11 @@ def build_parser() -> ArgumentParser:
     )
     for name, description, command in (
         ("init", "Create a new module source skeleton", init),
-        ("list", "List module names and versions without starting them", list_modules),
+        ("list", "List installed module names and versions", list_modules),
         ("lock", "Resolve module dependencies without installing", lock),
         ("sync", "Synchronize sources and Python packages from the lock", sync),
         ("tree", "Show module and Python package dependencies", tree),
-        ("migrate", "Migrate legacy global state into this source checkout", migrate),
+        ("migrate", "Migrate legacy global state into this installation", migrate),
         ("add", "Declare modules and install their dependencies", add),
         ("remove", "Release dependencies, preserving module sources", remove),
         ("install", "Install a module or a package.yml source set", install),

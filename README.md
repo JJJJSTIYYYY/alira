@@ -24,11 +24,14 @@ Alira 是一个面向 AI Agent 应用的 Python 模块化框架，提供模块�
 git clone https://github.com/JJJJSTIYYYY/alira.git
 cd alira
 uv sync --locked
-uv run --no-sync alira --help
-uv run --no-sync alira list
+uv run alira
+# 输入 y/Y 安装用户全局命令后：
+alira list
 ```
 
-`list` 列出可发现源码的名称和版本。
+`list` 列出已通过 `add` / `install` 登记的模块及其安装版本。
+外部模块可作为独立 Git 仓库，通过 `alira add /absolute/path/module` 原地登记，运行不依赖当前目录。
+全局命令复用安装时的 Python 环境；未安装全局命令时仍可使用 `uv run alira ...`。
 运行自有模块前，先按[用户指南](docs/guides/README.md)声明和同步依赖；不带模块名的 `alira run` 只启动内核。
 PyPI 发行包名为 `alira-harness`，Python 导入名和命令均为 `alira`。
 

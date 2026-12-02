@@ -21,7 +21,7 @@ class BaseModule:
     """Declarative module metadata and asynchronous runtime hooks.
 
     Create exactly one initialized instance in a module's ``main.py``. Its name
-    must match the containing directory. Constructors declare metadata only;
+    identifies its registered Python package. Constructors declare metadata only;
     defer business imports, event subscriptions and resource allocation to
     ``startup``. Override ``health`` to report the module's runtime health.
     ModuleManager owns source and Python dependency installation.
@@ -52,7 +52,7 @@ class BaseModule:
         """Store metadata and mark the declaration initialized.
 
         Args:
-            name: Module name matching its directory and a valid Python identifier.
+            name: Module name, a valid Python identifier independent of the repository name.
             version: Module version string.
             description: Optional human-readable description.
             required_kernel: PEP 440 kernel version constraint, default ">=3.0.0".
@@ -60,7 +60,7 @@ class BaseModule:
             required_modules: Module names with optional PEP 440 version constraints.
                 None or an empty list means no prerequisites. A nonempty list is stored
                 by reference; callers should not mutate it while modules are running.
-            requirements_txt: Absolute path or path relative to ``alira/modules``.
+            requirements_txt: Absolute path or path relative to this module's directory.
                 None selects ``requirements.txt`` beside ``main.py``; absence of that
                 default file means no Python requirements. An explicit missing file
                 fails when the manager resolves or loads the module.

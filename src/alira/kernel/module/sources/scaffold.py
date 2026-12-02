@@ -1,5 +1,7 @@
 """Create source skeletons for new Alira modules without importing them."""
 
+import os
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -35,7 +37,7 @@ module = Module(
 
 
 def initialize_module(modules_dir: Path, name: str) -> Path:
-    """Create a minimal module beneath modules_dir and return its directory.
+    """Create an independent Git repository beneath modules_dir.
 
     Args:
         modules_dir: Destination containing module source packages, created if absent.
@@ -45,13 +47,14 @@ def initialize_module(modules_dir: Path, name: str) -> Path:
         The new module directory with main.py, README.md, an empty requirements.txt,
         src/shared/events.py and an empty src/shared/model package, with package
         markers throughout. The shared package re-exports event definitions.
+        Includes .gitignore and an initialized Git repository without commits.
         Lifecycle hooks are editable no-ops; the health hook delegates to the
         base implementation until customized.
 
     Raises:
         DependencyError: The name is invalid, the destination is a symlink or escapes
-            modules_dir, or any file or directory already occupies the destination.
-        OSError: Writing or publishing the scaffold failed.
+            modules_dir, any entry occupies the destination, or Git init fails.
+        OSError: Writing the scaffold or launching Git failed.
 
     Notes:
         Files are prepared in temporary storage beneath modules_dir and published
@@ -76,8 +79,31 @@ def initialize_module(modules_dir: Path, name: str) -> Path:
             "src/shared/__init__.py": "from .events import *\n",
             "src/shared/events.py": '"""Public event names and payload types for this module."""\n',
             "src/shared/model/__init__.py": "",
+            ".gitignore": "__pycache__/\n*.py[cod]\n.venv/\n",
         }
         for relative, content in files.items():
             (staged / relative).write_text(content, encoding="utf-8")
+        result = subprocess.run(
+            ["git", "init", "--quiet", str(staged)],
+            capture_output=True,
+            text=True,
+            env={
+                key: value
+                for key, value in os.environ.items()
+                if key
+                not in {
+                    "GIT_DIR",
+                    "GIT_WORK_TREE",
+                    "GIT_COMMON_DIR",
+                    "GIT_INDEX_FILE",
+                    "GIT_OBJECT_DIRECTORY",
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                }
+            },
+        )
+        if result.returncode:
+            raise DependencyError(
+                f"Cannot initialize module repository: {result.stderr.strip()}"
+            )
         staged.rename(destination)
     return destination

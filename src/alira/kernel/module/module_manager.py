@@ -26,7 +26,6 @@ from alira.kernel.module.dependencies.types import (
 from alira.kernel.module.discovery.catalog import (
     ModuleCatalog,
     ModuleSpec,
-    module_directory,
 )
 from alira.kernel.module.discovery.resolution import parse_module_requirement
 from alira.kernel.module.runtime.lifecycle import ModuleRuntime
@@ -43,9 +42,9 @@ from alira.shared.application import config
 class ModuleManager:
     """Own module discovery, dependency management and application lifecycle.
 
-    Sources belong to the checkout (or ALIRA_MODULES_DIR); declarations and the
-    reproducible lock live in a ~/.alira project namespace. Mutations use both
-    an event-loop lock and a process lock. Runtime hooks never hold a process lock.
+    Built-in sources stay with the installed package. External source locations,
+    declarations and the reproducible lock live in a ~/.alira namespace. Mutations
+    use an event-loop lock and a process lock. Runtime hooks never hold a process lock.
     Constructing the singleton performs no filesystem writes or business imports.
     """
 
@@ -60,7 +59,7 @@ class ModuleManager:
     def __init__(self):
         """Initialize registry, dependency state and runtime bookkeeping once.
 
-        ALIRA_MODULES_DIR may override checkout source discovery. Dependency
+        ALIRA_MODULES_DIR may override built-in source discovery. Dependency
         state always belongs to ~/.alira/projects/<source-root-hash>.
 
         Notes:
@@ -73,15 +72,7 @@ class ModuleManager:
         if override:
             root = Path(override).expanduser().resolve()
         else:
-            cwd = Path.cwd()
-            root = next(
-                (
-                    candidate / "src/alira/modules"
-                    for candidate in (cwd, *cwd.parents)
-                    if (candidate / "src/alira/modules").is_dir()
-                ),
-                cwd / "src/alira/modules",
-            ).resolve()
+            root = Path(__file__).resolve().parents[2] / "modules"
         self._home = Path(config.ALIRA_HOME)
         self._registry = ModuleRegistry(root, "alira.modules")
         self._dependencies = ModuleDependencies(self._state_directory(root))
@@ -98,7 +89,7 @@ class ModuleManager:
 
     @property
     def modules_dir(self) -> Path:
-        """Return the root directory used for source inspection and runtime discovery.
+        """Return the built-in module root, independent of the working directory.
 
         Changing this root does not clear existing registry or loaded-module state.
         """
@@ -178,8 +169,12 @@ class ModuleManager:
         """
         self._registry.register(module)
 
-    def discover(self) -> Mapping[str, BaseModule]:
+    def discover(self, *, frozen: bool = False) -> Mapping[str, BaseModule]:
         """Import main entries once and register their initialized module instances.
+
+        Args:
+            frozen: Read external source locations from the existing lock instead
+                of the declaration; used after a frozen launch preflight.
 
         Returns:
             Live, read-only mapping of registered modules. Entries without valid
@@ -196,7 +191,16 @@ class ModuleManager:
             Does not start services, resolve dependency graphs or install packages.
             Entry imports must restrict themselves to metadata declarations.
         """
-        self._registry.discover()
+        if self._registry.discovered:
+            return self.modules
+        if frozen:
+            lock = self._dependencies.ledger.read_lock()
+            if lock is None:
+                raise DependencyError("Module lock is missing", hint="alira lock")
+            locations = self._locations(lock["modules"])
+        else:
+            locations = self._locations()
+        self._registry.discover(locations)
         return self.modules
 
     async def start(self) -> None:
@@ -260,14 +264,69 @@ class ModuleManager:
                     }
             return statuses
 
-    def list(self) -> list[str]:
-        """List source module directory names without executing their entries.
+    def list(self) -> dict[str, str]:
+        """Return installed module names and their recorded versions.
 
         Returns:
-            Sorted names of visible directories containing main.py. A missing source
-            root produces an empty list. No records or dependency graphs are read.
+            A new name-to-version mapping sorted by name, read from installation
+            declarations. Includes modules registered through add/install, including
+            no_sync registrations; an empty installation returns an empty mapping.
+            Source-only modules are excluded, including undeclared built-ins.
+
+        Raises:
+            DependencyError: Installation declarations are unreadable or invalid.
+
+        Notes:
+            Does not scan source directories, import entries, read the dependency
+            lock, check installed Python packages or invoke lifecycle hooks. Versions
+            describe installation records rather than unregistered source edits.
         """
-        return ModuleCatalog(self.modules_dir).names()
+        records = self._dependencies.ledger.read()["modules"]
+        return {name: record["version"] for name, record in sorted(records.items())}
+
+    @staticmethod
+    def _absolute_path(path: Path | str) -> Path:
+        """Require an explicit absolute location at command/API boundaries."""
+        directory = Path(path).expanduser()
+        if not directory.is_absolute():
+            raise DependencyError(f"Use an absolute module path: {path}")
+        return directory.resolve()
+
+    @property
+    def _working_directory(self) -> Path:
+        """Keep uv's project context even when the optional built-in root is absent."""
+        return next(
+            directory
+            for directory in (self.modules_dir, *self.modules_dir.parents)
+            if directory.is_dir()
+        )
+
+    def _source_directory(self, name: str, source: dict) -> Path:
+        """Resolve one installed location independently of source provenance."""
+        return Path(
+            source["path"]
+            if source["type"] == "directory"
+            else source.get("directory", self.modules_dir / name)
+        ).resolve()
+
+    def _locations(self, records: dict | None = None) -> dict[str, Path]:
+        """Combine built-ins with persisted external locations, without imports."""
+        locations = {
+            name: (self.modules_dir / name).resolve()
+            for name in ModuleCatalog(self.modules_dir).names()
+        }
+        if records is None:
+            records = self._dependencies.ledger.read()["modules"]
+        for name, record in records.items():
+            directory = self._source_directory(name, record["source"])
+            if name in locations and directory != locations[name]:
+                raise DependencyError(f"Duplicate module name: {name}")
+            locations[name] = directory
+        return locations
+
+    def _catalog(self, records: dict | None = None) -> ModuleCatalog:
+        """Inspect registered locations through the common static graph resolver."""
+        return ModuleCatalog(self.modules_dir, self._locations(records))
 
     def _check_idle(self) -> None:
         """Reject dependency changes while module resources are active."""
@@ -276,24 +335,24 @@ class ModuleManager:
                 "Stop running modules before modifying their Python environment."
             )
 
-    async def init(self, name: str) -> Path:
-        """Create a new module skeleton in the current module source directory.
+    async def init(self, path: Path | str) -> Path:
+        """Create a standalone module repository at an absolute path.
 
         Args:
-            name: Python module identifier, excluding keywords and __-prefixed names.
+            path: Absolute destination whose final component is a Python identifier.
                 The generated declaration uses this name and version "0.1.0".
 
         Returns:
-            Path to modules_dir / name containing main.py, README.md, an empty
+            Path to a Git repository containing main.py, README.md, an empty
             requirements.txt, src/shared/events.py and an empty src/shared/model
             package, with package markers throughout. The shared package re-exports
             event definitions. The declaration includes editable startup, shutdown
             and health hooks.
 
         Raises:
-            DependencyError: The name is invalid, points outside modules_dir, is a
-                symlink, or already has an existing source file or directory.
-            OSError: Creating, writing or publishing the source skeleton failed.
+            DependencyError: The path is relative, its final component is not a
+                module identifier, the destination exists, or Git initialization fails.
+            OSError: Writing the skeleton or launching Git failed.
 
         Notes:
             Serializes with manager operations but does not require services to stop.
@@ -303,27 +362,24 @@ class ModuleManager:
             Existing sources are preserved. Failed staging writes leave no partial
             module in the destination; no overwrite or merge mode is provided.
         """
+        destination = Path(path).expanduser()
+        directory = self._absolute_path(destination.parent) / destination.name
         async with self._lock:
-            return initialize_module(self.modules_dir, name)
+            return initialize_module(directory.parent, directory.name)
 
     def _state_directory(self, root: Path) -> Path:
         """Return the state namespace for a canonical source root without writing it."""
         identity = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
         return Path(config.ALIRA_HOME_PROJECTS) / identity
 
-    def _require_source_root(self) -> None:
-        """Reject dependency operations outside a checkout before creating state."""
-        if not self.modules_dir.is_dir():
-            raise DependencyError(
-                "alira must run from a source checkout or set ALIRA_MODULES_DIR"
-            )
-
     @staticmethod
     def _record(spec, source: dict) -> dict:
         """Build a declaration from static metadata, keeping packages out of it."""
         return {
             "version": spec.version,
-            "source": source,
+            "source": source
+            if source["type"] == "directory"
+            else source | {"directory": str(spec.directory.resolve())},
             "required-modules": list(spec.required_modules),
             "requirements": os.path.relpath(spec.requirements, spec.directory)
             if spec.requirements is not None
@@ -340,13 +396,13 @@ class ModuleManager:
         ones from the unchanged lock. Full graph validation follows recovery.
         """
         if allow_missing:
-            specifications = {
-                name: ModuleSpec.read(self.modules_dir / name, name=name)
-                for name in declaration["modules"]
-                if (self.modules_dir / name / "main.py").is_file()
-            }
+            specifications = {}
+            for name, record in declaration["modules"].items():
+                directory = self._source_directory(name, record["source"])
+                if (directory / "main.py").is_file():
+                    specifications[name] = ModuleSpec.read(directory, name=name)
         else:
-            specifications = ModuleCatalog(self.modules_dir).select(
+            specifications = self._catalog(declaration["modules"]).select(
                 tuple(declaration["modules"])
             )
         for name, spec in specifications.items():
@@ -367,11 +423,11 @@ class ModuleManager:
     ) -> None:
         """Restore missing locked sources; refuse to overwrite differing user files."""
         for name, record in records.items():
-            target = module_directory(self.modules_dir, name)
+            source = record["source"]
+            target = self._source_directory(name, source)
             expected = record.get("source-sha256")
             if target.is_dir():
                 continue
-            source = record.get("source", {})
             if expected is None and previous is not None and name in previous:
                 locked = previous[name]
                 if (
@@ -379,14 +435,13 @@ class ModuleManager:
                     and locked["version"] == record["version"]
                 ):
                     expected = locked["source-sha256"]
-            if source.get("type") not in {"path", "git"}:
+            if source["type"] not in {"path", "git"}:
                 raise DependencyError(f"Module source is missing: {name}")
-            location = source.get("path") or source["url"]
-            if source["type"] == "path" and not Path(location).is_absolute():
-                location = str(self.modules_dir / location)
+            location = source["path"] if source["type"] == "path" else source["url"]
+            target.parent.mkdir(parents=True, exist_ok=True)
             restored, _ = await publish_source(
                 location,
-                self.modules_dir,
+                target.parent,
                 source.get("ref"),
                 expected_hash=expected or source.get("sha256"),
                 on_publish=self._dependencies.ledger.record_source,
@@ -403,7 +458,7 @@ class ModuleManager:
             records[name] = self._record(spec, declaration["modules"][name]["source"])
         declaration = declaration | {"modules": records}
         lock = await self._dependencies.resolve(
-            declaration, specifications, cwd=self.modules_dir
+            declaration, specifications, cwd=self._working_directory
         )
         self._dependencies.ledger.write_declaration(declaration)
         self._dependencies.ledger.write_lock(lock)
@@ -416,7 +471,6 @@ class ModuleManager:
         lock. ``repair`` restores an interrupted transaction's persisted snapshot
         before resolving. Declared versions must match main.py exactly.
         """
-        self._require_source_root()
         async with self._lock:
             self._check_idle()
             ledger = self._dependencies.ledger
@@ -457,7 +511,6 @@ class ModuleManager:
         File snapshots are restored on errors/cancellation; installed sources and
         partial package changes remain available for an idempotent retry.
         """
-        self._require_source_root()
         async with self._lock:
             self._check_idle()
             ledger = self._dependencies.ledger
@@ -498,7 +551,10 @@ class ModuleManager:
                         ):
                             lock = await self._resolve(declaration, specs)
                 await self._dependencies.install(
-                    lock, cwd=self.modules_dir, background=background, prune=prune
+                    lock,
+                    cwd=self._working_directory,
+                    background=background,
+                    prune=prune,
                 )
 
     async def add(
@@ -510,14 +566,22 @@ class ModuleManager:
         background: bool = False,
         repair: bool = False,
     ) -> None:
-        """Declare local modules, ZIP/directory sources or GitHub repositories.
+        """Register modules by name, absolute repository path, ZIP or GitHub URL.
 
-        Module prerequisites are included automatically. A manifest's local sources
-        resolve relative to that manifest. Sources publish atomically and survive
-        later failures; rerunning the same operation reuses identical content.
+        Local directories stay in place, including their Git history; their declared
+        name need not match the checkout directory. ZIPs and GitHub snapshots publish
+        under this installation's state directory, preserving the Alira package.
+        Prerequisites are included automatically. Manifest paths resolve relative to
+        the manifest. Published sources survive later failures for idempotent retry.
         ``no_sync`` writes declarations and the lock without changing packages.
+
+        Raises:
+            DependencyError: Sources or declarations are invalid, names conflict,
+                or an installed name is reassigned to another source without removal.
+            OSError: Source or state I/O failed.
+            asyncio.CancelledError: The operation was cancelled; declaration and lock
+                snapshots are restored, while published sources remain for retry.
         """
-        self._require_source_root()
         incoming = [(str(source), ref) for source in sources]
         if manifest is not None:
             if sources or ref is not None:
@@ -536,26 +600,60 @@ class ModuleManager:
                 declaration = ledger.read()
                 names = []
                 origins = {}
+                prepared = {}
                 for source, revision in incoming:
-                    if source.isidentifier() and not Path(source).is_dir():
+                    origin = None
+                    if source.isidentifier():
                         if revision is not None:
                             raise DependencyError(
                                 "--ref requires a GitHub repository source"
                             )
                         name = source
+                    elif Path(source).expanduser().is_dir():
+                        if revision is not None:
+                            raise DependencyError(
+                                "--ref requires a GitHub repository source"
+                            )
+                        directory = self._absolute_path(source)
+                        spec = ModuleSpec.read(directory)
+                        name = spec.name
+                        if not (directory / "src").is_dir():
+                            raise DependencyError(
+                                "Module source must contain main.py and src/"
+                            )
+                        origin = {"type": "directory", "path": str(directory)}
+                        prepared[name] = spec
                     else:
+                        destination = ledger.directory / "sources"
+                        destination.mkdir(parents=True, exist_ok=True)
                         name, origin = await publish_source(
                             source,
-                            self.modules_dir,
+                            destination,
                             revision,
                             on_publish=ledger.record_source,
                         )
+                        origin["directory"] = str(destination / name)
+                    if origin is not None:
+                        if name in origins and self._source_directory(
+                            name, origins[name]
+                        ) != self._source_directory(name, origin):
+                            raise DependencyError(f"Duplicate module name: {name}")
                         origins[name] = origin
                     names.append(name)
-                specs = ModuleCatalog(self.modules_dir).select(
-                    tuple(dict.fromkeys((*declaration["modules"], *names)))
-                )
                 records = dict(declaration["modules"])
+                for name, origin in origins.items():
+                    existing = records.get(name)
+                    if existing is not None and self._source_directory(
+                        name, existing["source"]
+                    ) != self._source_directory(name, origin):
+                        raise DependencyError(
+                            f"Module {name} is already installed from another source; remove it first"
+                        )
+                    records[name] = {"source": origin}
+                specs = self._catalog(records).select(
+                    tuple(dict.fromkeys((*declaration["modules"], *names))),
+                    prepared=prepared,
+                )
                 requested = set(names)
                 for name, spec in specs.items():
                     if (
@@ -568,15 +666,18 @@ class ModuleManager:
                             hint=f"alira add {name}",
                         )
                     origin = (
-                        origins.get(name)
-                        or records.get(name, {}).get("source")
-                        or {"type": "builtin"}
+                        records[name]["source"]
+                        if name in records
+                        else {"type": "builtin"}
                     )
                     records[name] = {"source": origin}
                 lock = await self._resolve(declaration | {"modules": records}, specs)
                 if not no_sync:
                     await self._dependencies.install(
-                        lock, cwd=self.modules_dir, background=background, prune=False
+                        lock,
+                        cwd=self._working_directory,
+                        background=background,
+                        prune=False,
                     )
 
     async def install(
@@ -623,20 +724,30 @@ class ModuleManager:
         permanent deletion requires an exact y/Y confirmation; other input or
         unavailable stdin cancels without changing packages. Errors restore
         sources and declaration/lock snapshots; package recovery after a package
-        operation fails is an explicit sync.
+        operation fails is an explicit sync. Purging a repository containing an
+        unselected module is rejected before changing state or packages.
         """
-        self._require_source_root()
         async with self._lock:
             self._check_idle()
             ledger = self._dependencies.ledger
             async with ledger.transaction("remove", repair=repair):
                 declaration = ledger.read()
+                locations = self._locations(declaration["modules"])
                 selected = set(names)
                 unknown = selected - declaration["modules"].keys()
                 if unknown:
                     raise DependencyError(
                         f"Modules are not declared: {', '.join(sorted(unknown))}"
                     )
+                if purge:
+                    directories = {locations[name] for name in selected}
+                    for name, directory in locations.items():
+                        if name not in selected and any(
+                            parent in directories for parent in directory.parents
+                        ):
+                            raise DependencyError(
+                                f"Cannot purge a source containing retained module {name}"
+                            )
                 retained = {
                     name: record
                     for name, record in declaration["modules"].items()
@@ -653,16 +764,16 @@ class ModuleManager:
                 declaration = declaration | {"modules": retained}
                 specs = self._specifications(declaration)
                 previous = ledger.read_lock()
-                lock = await self._resolve(declaration, specs)
                 with (
-                    uninstall_sources(self.modules_dir, names)
+                    uninstall_sources([locations[name] for name in names])
                     if purge
                     else nullcontext()
                 ):
+                    lock = await self._resolve(declaration, specs)
                     if not no_sync:
                         await self._dependencies.install(
                             lock,
-                            cwd=self.modules_dir,
+                            cwd=self._working_directory,
                             background=background,
                             prune=False,
                         )
@@ -671,7 +782,7 @@ class ModuleManager:
                         )
                         await self._dependencies.uninstall_packages(
                             old - lock["packages"].keys(),
-                            cwd=self.modules_dir,
+                            cwd=self._working_directory,
                             background=background,
                         )
 
@@ -700,7 +811,6 @@ class ModuleManager:
         locked packages. ``no_sync`` skips all dependency reads and mutations.
         A stale journal left by an interrupted operation is restored before launch.
         """
-        self._require_source_root()
         if no_sync:
             return
         ledger = self._dependencies.ledger
@@ -790,13 +900,12 @@ class ModuleManager:
             installed.get(name) != item["version"]
             for name, item in lock["packages"].items()
         ) or any(
-            not (self.modules_dir / name / "main.py").is_file()
-            for name in lock["modules"]
+            not (self._source_directory(name, record["source"]) / "main.py").is_file()
+            for name, record in lock["modules"].items()
         )
 
     def tree(self, *, frozen: bool = False) -> str:
         """Render the current lock's module and package ownership without importing entries."""
-        self._require_source_root()
         lock = self._dependencies.ledger.read_lock()
         if lock is None:
             raise DependencyError("Module lock is missing", hint="alira lock")
@@ -825,7 +934,6 @@ class ModuleManager:
         Existing backups are preserved. Failure restores new state and removes
         backups created by this operation; the original legacy files remain intact.
         """
-        self._require_source_root()
         legacy = self._home / "modules.json"
         old_lock = self._home / "pylock.toml"
         ledger = self._dependencies.ledger
@@ -851,7 +959,7 @@ class ModuleManager:
                         raise DependencyError(
                             "Project state already exists; migration is unnecessary"
                         )
-                    specs = ModuleCatalog(self.modules_dir).select(tuple(records))
+                    specs = self._catalog().select(tuple(records))
                     declaration = {
                         "format": 2,
                         "requires-kernel": f">={__version__},<4",

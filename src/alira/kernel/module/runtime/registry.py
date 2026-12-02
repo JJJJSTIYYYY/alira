@@ -8,6 +8,7 @@ from types import ModuleType
 from alira.kernel.module.base_module import BaseModule
 from alira.kernel.module.dependencies.types import DependencyError, ModuleLoadError
 from alira.kernel.module.discovery.resolution import resolve_module_graph
+from alira.kernel.module.runtime.imports import ModuleFinder
 
 
 class ModuleRegistry:
@@ -33,7 +34,7 @@ class ModuleRegistry:
         self.modules: dict[str, BaseModule] = {}
         self.directories: dict[str, Path] = {}
         self.unavailable: set[str] = set()
-        self._discovered = False
+        self.discovered = False
 
     def register(self, module: BaseModule) -> None:
         """Register a valid initialized instance without invoking its lifecycle.
@@ -56,8 +57,13 @@ class ModuleRegistry:
         self.modules[module.name] = module
         self.directories[module.name] = self.directory / module.name
 
-    def discover(self) -> Mapping[str, BaseModule]:
-        """Import main entries once in directory order and retain valid instances.
+    def discover(self, locations: Mapping[str, Path]) -> Mapping[str, BaseModule]:
+        """Import registered main entries once in name order and retain instances.
+
+        Args:
+            locations: Module names mapped to absolute source directories. All
+                packages are exposed before importing entries, so shared contracts
+                can be imported across independently located repositories.
 
         Returns:
             Mutable registry mapping. Entries without instances populate unavailable.
@@ -73,30 +79,37 @@ class ModuleRegistry:
             can be retried; earlier registrations are retained. Configure the source
             directory and package before the first successful discovery.
         """
-        if self._discovered:
+        if self.discovered:
             return self.modules
         self.unavailable.clear()
-        entries = sorted(self.directory.glob("*/main.py"))
-        if entries:
-            package = importlib.import_module(self.package)
-            package.__path__ = [str(self.directory)]
+        if locations:
+            importlib.import_module(self.package)
+            finder = ModuleFinder(self.package, locations)
+            finder.install()
             importlib.invalidate_caches()
-        for path in entries:
-            declaration = importlib.import_module(
-                f"{self.package}.{path.parent.name}.main"
-            )
-            module = self.module_instance(declaration, path)
-            if module is None:
-                self.unavailable.add(path.parent.name)
-                continue
-            if module.name != path.parent.name:
-                raise ModuleLoadError(
-                    f"Module name {module.name!r} does not match "
-                    f"directory {path.parent.name!r}"
-                )
-            self.register(module)
-            self.directories[module.name] = path.parent
-        self._discovered = True
+            try:
+                for name, directory in sorted(locations.items()):
+                    path = directory / "main.py"
+                    if not path.is_file():
+                        raise ModuleLoadError(
+                            f"Module source is missing: {name}: {directory}"
+                        )
+                    declaration = importlib.import_module(f"{self.package}.{name}.main")
+                    module = self.module_instance(declaration, path)
+                    if module is None:
+                        self.unavailable.add(name)
+                        continue
+                    if module.name != name:
+                        raise ModuleLoadError(
+                            f"Module name {module.name!r} does not match "
+                            f"registered name {name!r}"
+                        )
+                    self.register(module)
+                    self.directories[module.name] = path.parent
+            except BaseException:
+                finder.uninstall()
+                raise
+        self.discovered = True
         return self.modules
 
     @staticmethod
@@ -162,7 +175,7 @@ class ModuleRegistry:
 
         Returns:
             Resolved existing file path, or None if the default requirements.txt is absent.
-            Explicit relative paths are based on the module source root.
+            Explicit relative paths are based on the owning module's directory.
 
         Raises:
             FileNotFoundError: An explicit requirements path is not an existing file.
@@ -170,7 +183,7 @@ class ModuleRegistry:
         """
         declared = self.modules[name].requirements_txt
         path = (
-            self.directory / declared
+            self.directories[name] / declared
             if declared is not None
             else self.directories[name] / "requirements.txt"
         ).resolve()

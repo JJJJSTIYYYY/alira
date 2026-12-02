@@ -140,7 +140,7 @@ async def test_commands_reject_invalid_graphs_before_state_or_package_mutation(
     assert manager._dependencies.ledger.snapshot() == before
     assert not marker.exists()
     # Successfully published sources survive later graph/dependency failures.
-    assert (root / "incoming").exists() == (
+    assert (manager._dependencies.ledger.directory / "sources/incoming").exists() == (
         command in {"install", "manifest", "manifest-unrelated"}
     )
     assert (root / "victim/main.py").is_file()

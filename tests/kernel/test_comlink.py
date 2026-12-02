@@ -15,11 +15,10 @@ from alira.kernel.comlink import (
 
 
 def module_comlink(extension_point, extension_name=None):
-    """Apply method_comlink to a test function as if it were defined in a business module."""
+    """Declare a stable event namespace independently of the test package."""
 
     def decorator(func):
-        func.__module__ = "alira.modules.test.src.foo"
-        return method_comlink(extension_point, extension_name)(func)
+        return method_comlink(extension_point, extension_name, module_name="test")(func)
 
     return decorator
 
@@ -29,7 +28,12 @@ async def test_lifecycle_delegates_to_apixis(monkeypatch):
 
     lifecycle = Mock()
     create, start, stop, close = Mock(), AsyncMock(), AsyncMock(), AsyncMock()
-    for name, method in (("create", create), ("start", start), ("stop", stop), ("close", close)):
+    for name, method in (
+        ("create", create),
+        ("start", start),
+        ("stop", stop),
+        ("close", close),
+    ):
         lifecycle.attach_mock(method, name)
     monkeypatch.setattr(apixis, "create_core", create)
     monkeypatch.setattr(apixis, "close_core", close)
@@ -38,7 +42,12 @@ async def test_lifecycle_delegates_to_apixis(monkeypatch):
     core = ApixisCore()
     await core.start()
     await core.stop()
-    assert lifecycle.mock_calls == [call.create(), call.start(), call.stop(), call.close()]
+    assert lifecycle.mock_calls == [
+        call.create(),
+        call.start(),
+        call.stop(),
+        call.close(),
+    ]
     start.assert_awaited_once_with()
     stop.assert_awaited_once_with()
     close.assert_awaited_once_with()
@@ -69,7 +78,9 @@ async def test_stop_closes_even_when_consumption_stop_fails(monkeypatch):
     import apixis
 
     close = AsyncMock()
-    monkeypatch.setattr(apixis, "stop_core", AsyncMock(side_effect=RuntimeError("stop failed")))
+    monkeypatch.setattr(
+        apixis, "stop_core", AsyncMock(side_effect=RuntimeError("stop failed"))
+    )
     monkeypatch.setattr(apixis, "close_core", close)
     with pytest.raises(RuntimeError, match="stop failed"):
         await ApixisCore().stop()
@@ -213,25 +224,18 @@ async def test_comlink_rejects_replaced_event_context():
 
 def test_comlink_validates_extension_point_and_async_function():
     with pytest.raises(ValueError, match="extension_point"):
-        method_comlink("before")
+        method_comlink("before", module_name="test")
     with pytest.raises(TypeError, match="async"):
-        method_comlink("both")(lambda: None)
+        method_comlink("both", module_name="test")(lambda: None)
 
 
-def test_comlink_rejects_functions_outside_modules():
+@pytest.mark.parametrize("name", ["", "a.b", "bad-name"])
+def test_comlink_rejects_invalid_module_names(name):
     async def operation():
         return None
 
-    with pytest.raises(ValueError, match="alira.modules"):
-        method_comlink("both")(operation)
-
-    operation.__module__ = "alira.modules_extra"
-    with pytest.raises(ValueError, match="alira.modules"):
-        method_comlink("both")(operation)
-
-    operation.__module__ = "alira.modules"
-    with pytest.raises(ValueError, match="alira.modules"):
-        method_comlink("both")(operation)
+    with pytest.raises(ValueError, match="module_name"):
+        method_comlink("both", module_name=name)(operation)
 
 
 async def test_comlink_logs_extension_handler_failure(monkeypatch):
@@ -276,7 +280,9 @@ async def test_comlink_keeps_original_data_when_event_is_cancelled(monkeypatch):
     assert await compute(1) == 2
     assert exception.call_count == 2
     messages = [str(logged.args[0]) for logged in exception.call_args_list]
-    assert all(isinstance(logged.args[0], RuntimeError) for logged in exception.call_args_list)
+    assert all(
+        isinstance(logged.args[0], RuntimeError) for logged in exception.call_args_list
+    )
     assert all("cancelled" in message for message in messages)
     assert any("entry" in message for message in messages)
     assert any("exit" in message for message in messages)

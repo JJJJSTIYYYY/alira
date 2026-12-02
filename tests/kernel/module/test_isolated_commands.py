@@ -28,10 +28,9 @@ def isolated_wheel(tmp_path_factory):
     shutil.copytree(
         project / "src/alira",
         staging / "src/alira",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "config.yaml"),
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "config.yaml", "modules"),
     )
     modules = staging / "src/alira/modules"
-    shutil.rmtree(modules)
     modules.mkdir()
     (modules / "__init__.py").touch()
     result = subprocess.run(
@@ -154,6 +153,8 @@ def installation(tmp_path, isolated_wheel):
             "PYTHONHOME",
             "UV_PUBLISH_TOKEN",
             "ALIRA_MODULES_DIR",
+            "ZDOTDIR",
+            "XDG_CONFIG_HOME",
         }
     } | {
         "HOME": str(home),
@@ -181,9 +182,11 @@ def installation(tmp_path, isolated_wheel):
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    modules = tmp_path / "src/alira/modules"
-    modules.mkdir(parents=True)
-    (modules / "__init__.py").touch()
+    modules = (
+        environment / "Lib/site-packages/alira/modules"
+        if sys.platform == "win32"
+        else next((environment / "lib").glob("python*/site-packages/alira/modules"))
+    )
     return Installation(
         tmp_path,
         python,
@@ -264,9 +267,9 @@ def test_manifest_add_locks_then_installs_and_reuses_sources(
     assert set(lock["packages"]) == {"left-pkg", "shared-pkg"}
     assert all(item["sha256"] and item["wheels"] for item in lock["packages"].values())
     assert not (app.state / "pylock.toml").exists()
-    before = tree_snapshot(app.modules)
+    before = tree_snapshot(app.state / "sources")
     app.run("install", "--manifest", manifest)
-    assert tree_snapshot(app.modules) == before
+    assert tree_snapshot(app.state / "sources") == before
     assert app.packages() == core | {"left-pkg": "1.0", "shared-pkg": "1.0"}
     assert app.run("list").stdout.splitlines() == [
         "NAME   VERSION",
@@ -297,8 +300,8 @@ def test_failed_install_retains_sources_and_packages_but_restores_state(
     failure = app.run("add", "--manifest", manifest, env=fault, success=False)
     assert failure.returncode == 3
     assert app.records() == records
-    assert (app.modules / "base/main.py").exists()
-    assert (app.modules / "child/main.py").exists()
+    assert (app.state / "sources/base/main.py").exists()
+    assert (app.state / "sources/child/main.py").exists()
     assert app.packages() == core | {"left-pkg": "1.0", "shared-pkg": "1.0"}
     snapshot = tree_snapshot(app.modules)
     app.run("add", "--manifest", manifest)
@@ -328,7 +331,7 @@ def test_resolution_failure_restores_state_and_keeps_published_source(
     shutil.rmtree(folder)
     failure = app.run("add", archive, success=False)
     assert failure.returncode == 1
-    assert folder.exists()
+    assert (app.state / "sources/bad").exists()
     assert app.packages() == before
     assert app.records() == records
     app.run("sync", "--locked")
@@ -397,18 +400,12 @@ def test_sync_repairs_incomplete_distribution_metadata(
     assert app.packages() == core | {"left-pkg": "1.0", "shared-pkg": "1.0"}
 
 
-def test_installed_cli_requires_a_source_checkout_and_creates_no_state(
+def test_installed_cli_manages_modules_outside_a_source_checkout(
     installation, tmp_path_factory
 ):
     app = installation
     unrelated = tmp_path_factory.mktemp("without-source")
-    for arguments in [
-        ("sync",),
-        ("lock",),
-        ("add", "missing"),
-        ("remove", "missing"),
-        ("run",),
-    ]:
+    for arguments in [("lock",), ("sync",), ("list",)]:
         result = subprocess.run(
             [str(app.cli), *arguments],
             check=False,
@@ -418,12 +415,8 @@ def test_installed_cli_requires_a_source_checkout_and_creates_no_state(
             text=True,
             timeout=10,
         )
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert (
-            "alira must run from a source checkout or set ALIRA_MODULES_DIR"
-            in result.stderr
-        )
-    assert not (Path(app.env["HOME"]) / ".alira").exists()
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert app.records()
 
 
 def test_checkouts_with_shared_home_keep_independent_declarations(installation):
@@ -444,7 +437,7 @@ def test_checkouts_with_shared_home_keep_independent_declarations(installation):
         [str(app.cli), "add", "same", "--no-sync"],
         check=False,
         cwd=second_root,
-        env=app.env,
+        env=app.env | {"ALIRA_MODULES_DIR": str(second_modules)},
         capture_output=True,
         text=True,
         timeout=30,
@@ -476,7 +469,7 @@ def test_force_kill_requires_repair_and_resumes_source_receipts(
             "import os, time\nfrom pathlib import Path\noriginal=os.replace\n"
             "def replace(source, target):\n"
             "    result=original(source,target)\n"
-            f"    if Path(target) == Path({str(app.modules / 'child')!r}):\n"
+            f"    if Path(target) == Path({str(app.state / 'sources/child')!r}):\n"
             f"        Path({str(marker)!r}).touch()\n"
             "        time.sleep(60)\n"
             "    return result\nos.replace=replace\n"
@@ -726,8 +719,8 @@ def test_uv_run_sync_preserves_kernel_files_shared_with_removed_distribution(
 def test_installed_cli_init_creates_a_deployable_module(installation):
     app = installation
     packages, records = app.packages(), app.records()
-    initialized = app.run("init", "sample_module")
-    directory = app.modules / "sample_module"
+    directory = app.root / "repositories/sample_module"
+    initialized = app.run("init", directory)
     assert initialized.stdout.strip() == f"Initialized module: {directory}"
     assert (directory / "src/shared/events.py").is_file()
     assert (directory / "src/shared/model/__init__.py").is_file()
@@ -735,11 +728,11 @@ def test_installed_cli_init_creates_a_deployable_module(installation):
     assert app.packages() == packages
     assert app.records() == records
     original = tree_snapshot(directory)
-    duplicate = app.run("init", "sample_module", success=False)
+    duplicate = app.run("init", directory, success=False)
     assert "already exists" in duplicate.stderr
     assert tree_snapshot(directory) == original
 
-    app.run("add", "sample_module")
+    app.run("add", directory)
     app.python_run(
         "import asyncio\n"
         "from alira.kernel.module import module_manager\n"
@@ -752,6 +745,63 @@ def test_installed_cli_init_creates_a_deployable_module(installation):
         "    assert not module_manager.loaded\n"
         "asyncio.run(verify())\n"
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX launcher and SIGTERM")
+def test_global_command_loads_external_repository_from_any_directory_without_uv(
+    installation, tmp_path_factory
+):
+    app = installation
+    repository = app.root / "independent_repository"
+    app.run("init", repository)
+    ready, stopped = app.root / "ready", app.root / "stopped"
+    (repository / "src/worker.py").write_text('VALUE = "external module"\n')
+    (repository / "main.py").write_text(
+        "from pathlib import Path\nfrom alira.kernel.module import BaseModule\n"
+        "class Module(BaseModule):\n"
+        "    async def startup(self):\n"
+        "        from .src.worker import VALUE\n"
+        f"        Path({str(ready)!r}).write_text(VALUE)\n"
+        "    async def shutdown(self):\n"
+        f"        Path({str(stopped)!r}).touch()\n"
+        "module = Module('external', '1')\n"
+    )
+    app.run("add", repository)
+    app.python_run(
+        "import builtins, sys\n"
+        "sys.stdin.isatty = lambda: True\n"
+        "builtins.input = lambda _: 'Y'\n"
+        "from alira.main import main\nmain([])\n"
+    )
+    launcher = Path(app.env["HOME"]) / ".local/bin/alira"
+    assert launcher.is_file()
+    unrelated = tmp_path_factory.mktemp("global-command-cwd")
+    process = subprocess.Popen(
+        [str(launcher), "run", "external"],
+        cwd=unrelated,
+        env=app.env | {"PATH": str(launcher.parent)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while (
+            not ready.exists()
+            and process.poll() is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert ready.exists()
+        assert ready.read_text() == "external module"
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 0, stdout + stderr
+    assert stopped.exists()
+    assert (repository / ".git").is_dir()
+    assert not (app.modules / "external").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process contention")

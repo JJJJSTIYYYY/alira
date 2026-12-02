@@ -20,6 +20,14 @@ from alira.kernel.module.dependencies.types import DependencyError
 from alira.kernel.module.discovery.catalog import ModuleSpec, module_directory
 from alira.shared.application import config
 
+_GENERATED_DIRECTORIES = {
+    ".git",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+}
+
 
 def prepare_source(source: str, directory: Path, ref: str | None = None) -> Path:
     """Download or extract an archive into caller-owned staging without executing code.
@@ -134,7 +142,7 @@ def _ignored_source_entries(directory: str, names: list[str]) -> set[str]:
     return {
         name
         for name in names
-        if name in {".git", "__pycache__"} or name.endswith(".pyc")
+        if name in _GENERATED_DIRECTORIES or name.endswith(".pyc")
     }
 
 
@@ -158,7 +166,7 @@ def source_hash(directory: Path) -> str:
     files = []
     for current, directories, names in os.walk(directory):
         directories[:] = sorted(
-            name for name in directories if name not in {".git", "__pycache__"}
+            name for name in directories if name not in _GENERATED_DIRECTORIES
         )
         for name in directories:
             if (Path(current) / name).is_symlink():
@@ -268,7 +276,7 @@ async def publish_source(
             return name, metadata
     staging.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="source-", dir=staging) as temporary:
-        spec = await prepare_module_source(source, Path(temporary), modules_root, ref)
+        spec = await prepare_module_source(source, Path(temporary), ref)
         digest = source_hash(spec.directory)
         if expected is not None and digest != expected:
             raise DependencyError(
@@ -315,19 +323,20 @@ async def publish_source(
 
 
 @contextmanager
-def uninstall_sources(modules_dir: Path, names: Collection[str]) -> Iterator[None]:
+def uninstall_sources(directories: Collection[Path]) -> Iterator[None]:
     """Back up and remove selected sources before yielding to dependency removal.
 
     Args:
-        modules_dir: Source root containing the selected module directories.
-        names: Existing module names; duplicates identify the same directory once.
+        directories: Registered source directories to remove. Repeated paths are
+            processed once; nested selections are covered by their outer source.
+            Callers resolve paths and protect unselected nested modules beforehand.
 
     Yields:
         None after source removal. The caller removes dependency
         claims inside the body and owns the surrounding dependency transaction.
 
     Raises:
-        DependencyError: A name is invalid, a source entry is absent or permanent
+        DependencyError: A source entry is absent or permanent
             deletion was declined after the system trash failed.
         OSError: Backup, permanent deletion or restoration failed.
         BaseExceptionGroup: The original failure and incomplete source restoration.
@@ -343,7 +352,12 @@ def uninstall_sources(modules_dir: Path, names: Collection[str]) -> Iterator[Non
     """
     from send2trash import send2trash
 
-    directories = [module_directory(modules_dir, name) for name in dict.fromkeys(names)]
+    selected = dict.fromkeys(directories)
+    directories = [
+        directory
+        for directory in selected
+        if not any(parent in selected for parent in directory.parents)
+    ]
     for directory in directories:
         if not (directory / "main.py").is_file():
             raise DependencyError(f"Module not found: {directory.name}")
@@ -352,8 +366,8 @@ def uninstall_sources(modules_dir: Path, names: Collection[str]) -> Iterator[Non
         prefix="alira-uninstall-", dir=config.ALIRA_HOME_TMP
     ) as temporary:
         backup = Path(temporary)
-        for directory in directories:
-            shutil.copytree(directory, backup / directory.name, symlinks=True)
+        for index, directory in enumerate(directories):
+            shutil.copytree(directory, backup / str(index), symlinks=True)
         permanent = set()
         confirmed = False
         try:
@@ -365,7 +379,7 @@ def uninstall_sources(modules_dir: Path, names: Collection[str]) -> Iterator[Non
                         try:
                             response = input(
                                 f"System trash unavailable: {exc}\n"
-                                f"Permanently delete remaining module sources in {modules_dir}? "
+                                "Permanently delete the remaining selected module sources? "
                                 "This cannot be undone. [y/N]: "
                             )
                         except (EOFError, OSError):
@@ -378,11 +392,11 @@ def uninstall_sources(modules_dir: Path, names: Collection[str]) -> Iterator[Non
             yield
         except BaseException as failure:
             errors = []
-            for directory in directories:
+            for index, directory in enumerate(directories):
                 if not directory.exists() or directory in permanent:
                     try:
                         shutil.copytree(
-                            backup / directory.name,
+                            backup / str(index),
                             directory,
                             symlinks=True,
                             dirs_exist_ok=True,
@@ -398,14 +412,13 @@ def uninstall_sources(modules_dir: Path, names: Collection[str]) -> Iterator[Non
 
 
 async def prepare_module_source(
-    source: str, directory: Path, modules_dir: Path, ref: str | None = None
+    source: str, directory: Path, ref: str | None = None
 ) -> ModuleSpec:
     """Prepare a source asynchronously and inspect its static module specification.
 
     Args:
         source: Local ZIP/directory path or GitHub repository URL.
         directory: Existing extraction workspace owned by the caller.
-        modules_dir: Eventual module root for resolving explicit requirements paths.
         ref: Optional GitHub revision, rejected for local archives.
 
     Returns:
@@ -433,4 +446,4 @@ async def prepare_module_source(
     fallback = Path(urlsplit(source).path).stem
     if root.name != "contents" and root.name.isidentifier():
         fallback = root.name
-    return ModuleSpec.read(root, default_name=fallback, modules_dir=modules_dir)
+    return ModuleSpec.read(root, default_name=fallback)

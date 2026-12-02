@@ -97,7 +97,9 @@ async def test_cross_filesystem_publication_preserves_atomic_destination(
     monkeypatch.setattr(sources.shutil, "copytree", copy)
     if copy_fails:
         with pytest.raises(OSError, match="copy failed"):
-            await publish_source(str(archive), modules_root, on_publish=published.append)
+            await publish_source(
+                str(archive), modules_root, on_publish=published.append
+            )
         assert not destination.exists()
         assert published == []
     else:
@@ -334,8 +336,10 @@ def test_source_trash_restores_partial_failure(
     def move(path):
         backups = list(Path(sources.config.ALIRA_HOME_TMP).glob("alira-uninstall-*"))
         assert len(backups) == 1
-        assert (backups[0] / "one/main.py").read_text() == "one"
-        assert (backups[0] / "two/main.py").read_text() == "two"
+        assert {file.read_text() for file in backups[0].glob("*/main.py")} == {
+            "one",
+            "two",
+        }
         path = Path(path)
         calls.append(path.name)
         if trash_fails and len(calls) == 2:
@@ -347,13 +351,13 @@ def test_source_trash_restores_partial_failure(
     if trash_fails:
         with (
             pytest.raises(DependencyError, match="cancelled"),
-            uninstall_sources(modules_root, ("one", "two", "one")),
+            uninstall_sources([modules_root / name for name in ("one", "two", "one")]),
         ):
             pass
         assert (modules_root / "one/main.py").read_text() == "one"
         assert (modules_root / "two/main.py").read_text() == "two"
     else:
-        with uninstall_sources(modules_root, ("one", "two", "one")):
+        with uninstall_sources([modules_root / name for name in ("one", "two", "one")]):
             pass
         assert list(modules_root.iterdir()) == []
     assert calls == ["one", "two"]
@@ -376,7 +380,7 @@ def test_source_removal_without_input_cancels(modules_root, monkeypatch, input_e
     monkeypatch.setattr("builtins.input", no_input)
     with (
         pytest.raises(DependencyError, match="cancelled"),
-        uninstall_sources(modules_root, ["one"]),
+        uninstall_sources([modules_root / "one"]),
     ):
         pytest.fail("Cancellation must precede dependency changes")
     assert (directory / "main.py").read_text() == "original"
@@ -403,7 +407,7 @@ def test_partial_permanent_deletion_failure_restores_source(modules_root, monkey
     monkeypatch.setattr(sources.shutil, "rmtree", partial_delete)
     with (
         pytest.raises(OSError, match="deletion failed"),
-        uninstall_sources(modules_root, ["one"]),
+        uninstall_sources([modules_root / "one"]),
     ):
         pytest.fail("Incomplete source deletion must not change dependencies")
     assert (directory / "main.py").read_text() == "original"
