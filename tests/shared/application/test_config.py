@@ -20,6 +20,7 @@ def test_application_configuration_reads_its_own_namespace(
                 "SERVER": {"base_dir": base_dir},
                 "LOG": {"debug_level": "WARN", "trace": False, "log_buffer_size": 32},
                 "RUNTIME": {"cache_clean_interval": 41},
+                "COMPUTER": {"pool_size": 3, "keep_alive_ms": 250},
                 "APIXIS": {"LOG": {"debug_level": "ERROR"}},
                 "DATABASE": {"worker_count": 99},
             }
@@ -37,6 +38,8 @@ def test_application_configuration_reads_its_own_namespace(
     assert settings["LOG_BUFFER_SIZE"] == 32
     assert settings["MAX_LOG_FILE_SIZE"] == 5242880
     assert settings["CACHE_CLEAN_INTERVAL"] == 41
+    assert settings["COMPUTER_POOL_SIZE"] == 3
+    assert settings["COMPUTER_KEEP_ALIVE_MS"] == 250
     assert {
         "BASE_URL",
         "WORKER_COUNT",
@@ -56,6 +59,8 @@ def test_application_defaults_without_configuration(monkeypatch, tmp_path):
     assert settings["DEBUG_LEVEL"] == "DEBUG"
     assert settings["TRACE"] is True
     assert settings["CACHE_CLEAN_INTERVAL"] == 300
+    assert settings["COMPUTER_POOL_SIZE"] == 4
+    assert settings["COMPUTER_KEEP_ALIVE_MS"] == 60000
 
 
 @pytest.mark.parametrize("base_dir", ["./.alira/", "custom-data", "~/custom-data"])

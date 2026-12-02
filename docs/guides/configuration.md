@@ -12,6 +12,8 @@ Alira 的公共配置在进程当前工作目录的 `config.yaml` 中读取，�
 | `LOG.max_log_file_size` | `5242880` | 单个日志文件的轮转大小，单位为字节，须为正值 |
 | `LOG.log_buffer_size` | `1024` | 日志记录缓冲容量，须为正值 |
 | `RUNTIME.cache_clean_interval` | `300` | 内核资源清理器的周期，单位为秒 |
+| `COMPUTER.pool_size` | `4` | 全局 `computer` 的最大计算子进程数，须为正整数；启动时预热一个，其余按任务需求创建 |
+| `COMPUTER.keep_alive_ms` | `60000` | 额外计算子进程的空闲保活时间，单位为毫秒，须为非负整数；`0` 表示空闲即回收，最后一个可用进程持续保活 |
 
 ```yaml
 LOG:
@@ -21,6 +23,9 @@ LOG:
   log_buffer_size: 1024
 RUNTIME:
   cache_clean_interval: 300
+COMPUTER:
+  pool_size: 4
+  keep_alive_ms: 60000
 ```
 
 模块的业务配置由模块自行拥有，不能通过根配置推断业务模块的部署契约。

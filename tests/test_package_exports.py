@@ -10,7 +10,7 @@ import pytest
 
 @pytest.mark.parametrize("first_import", [
     "alira.utils.config", "alira.utils.yaml", "alira.shared.application.config",
-    "alira.shared.logger", "alira.shared.type", "alira.kernel.module",
+    "alira.shared.logger", "alira.shared.type", "alira.shared.computer", "alira.kernel.module",
     "alira.kernel.comlink", "alira.kernel.comlink.bus",
     "alira.kernel.module.discovery.catalog", "alira.kernel.module.discovery.resolution",
     "alira.kernel.module.runtime.registry", "alira.kernel.module.runtime.lifecycle",
@@ -46,9 +46,14 @@ assert shared.logger is import_module("alira.shared.logger").logger
 assert shared.Logger is import_module("alira.shared.logger").Logger
 assert shared.ModuleNotLoaded is import_module("alira.shared.type").ModuleNotLoaded
 assert shared.ModuleNotLoadedError is import_module("alira.shared.type").ModuleNotLoadedError
+assert shared.Computer is import_module("alira.shared.computer").Computer
+assert shared.computer is import_module("alira.shared.computer").computer
+assert shared.Computer() is shared.computer
 assert utils.YamlConfig is import_module("alira.utils.config").YamlConfig
 assert shared.config is import_module("alira.shared.application.config")
 for name in ("ALIRA_HOME", "ALIRA_HOME_PROJECTS", "ALIRA_HOME_LOGS", "ALIRA_HOME_TMP"):
+    assert getattr(shared, name) == getattr(shared.config, name)
+for name in ("COMPUTER_POOL_SIZE", "COMPUTER_KEEP_ALIVE_MS"):
     assert getattr(shared, name) == getattr(shared.config, name)
 assert kernel.module_manager is import_module("alira.kernel.module").module_manager
 assert kernel.lifespan is import_module("alira.kernel.initialize").lifespan

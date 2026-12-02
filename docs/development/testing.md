@@ -56,3 +56,21 @@ uv build
 
 脚本使用临时目录；参数须为正数，records 须能被 batch 整除。快速验证可用 `--records 1000 --rounds 2 --batch 100`。
 比较时同时查看生产与排空耗时及各轮范围；结果不代表 fsync 持久化速度。
+
+## 计算进程基准
+
+```bash
+.venv/bin/python benchmarks/computer.py --jobs 1200 --rounds 4 --pool-size 4
+```
+
+基准先预热全部 worker，排除启动时间，再测量串行同步/异步调用、稀疏调用、并发调用、64 KiB 数据和 CPU 计算；每个返回值都会核对。输出每个任务的耗时、主进程 CPU 时间，以及单独统计的 Future、定时器分配数和任务记录本身的大小，后者不包含业务数据或进程 RSS。稀疏调用的延迟排除主动 sleep，其主进程 CPU 时间包含该阶段的后台开销。
+
+比较前后版本时使用相同参数，交替运行多个独立进程，并同时查看中位数和范围。可将旧版 `computer.py` 保存为可导入模块，通过 `PYTHONPATH` 和 `--module` 指定该快照。进程通信、系统负载和节能调度会影响耗时；分配次数减少不等于端到端耗时按相同比例下降。
+
+单次图片压缩对照使用 agent 的图片处理依赖，可在安装全量测试依赖后运行：
+
+```bash
+.venv/bin/python benchmarks/image_normalization.py --image docs/image/alira-icon.png --normalize-to-px 512
+```
+
+该脚本先直接压缩一次，再通过 `computer.compute` 调度相同压缩函数一次，两次写入独立临时文件，避免规范化缓存命中。只输出图片元数据及耗时，校验两份压缩结果相同，不输出图片内容。进程和 Pillow 插件预热单独计时；调度与 IPC 开销取调度总耗时减去子进程内实际压缩耗时，避免将两次压缩本身的运行波动全部计入调度。

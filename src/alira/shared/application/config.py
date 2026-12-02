@@ -17,3 +17,6 @@ MAX_LOG_FILE_SIZE = _config.get("LOG.max_log_file_size", 5242880)
 LOG_BUFFER_SIZE = _config.get("LOG.log_buffer_size", 1024)
 
 CACHE_CLEAN_INTERVAL = _config.get("RUNTIME.cache_clean_interval", 300)
+
+COMPUTER_POOL_SIZE = _config.get("COMPUTER.pool_size", 4)
+COMPUTER_KEEP_ALIVE_MS = _config.get("COMPUTER.keep_alive_ms", 60000)

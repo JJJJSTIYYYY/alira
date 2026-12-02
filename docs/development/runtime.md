@@ -4,7 +4,7 @@
 
 ## 内核服务顺序
 
-[`initialize.py`](../../src/alira/kernel/initialize.py)按 Logger、ApixisCore、ResourceCleaner、ModuleManager 的顺序登记服务。注册按对象身份去重；`lifespan()` 启动后在 `finally` 中逆序关闭。
+[`initialize.py`](../../src/alira/kernel/initialize.py)按 Logger、Computer、ApixisCore、ResourceCleaner、ModuleManager 的顺序登记服务。注册按对象身份去重；`lifespan()` 启动后在 `finally` 中逆序关闭。计算进程在模块与事件总线关闭期间保持可用，随后由 Computer.stop 等待已提交计算并回收全部子进程，最后停止日志。
 
 [AutoInit](../../src/alira/kernel/lifespan/auto_init.py)按注册顺序等待每个服务就绪，启动错误立即记录并传播。退出会消费注册列表，包括启动失败或尚未尝试启动的服务；普通清理错误记录后继续关闭剩余服务。服务被移出列表后不自动重试，整个 registry 只支持一次启动。
 

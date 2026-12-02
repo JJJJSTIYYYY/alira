@@ -7,12 +7,15 @@ from alira.shared.application.config import (
     ALIRA_HOME_PROJECTS,
     ALIRA_HOME_TMP,
     CACHE_CLEAN_INTERVAL,
+    COMPUTER_KEEP_ALIVE_MS,
+    COMPUTER_POOL_SIZE,
     DEBUG_LEVEL,
     LOG_BUFFER_SIZE,
     MAX_LOG_FILE_SIZE,
     TRACE,
 )
 from alira.shared.application.version import compare_version, print_logo
+from alira.shared.computer import Computer, computer
 from alira.shared.logger import (
     AliraLogHandler,
     Logger,
@@ -29,6 +32,10 @@ __all__ = [
     "ALIRA_HOME_PROJECTS",
     "ALIRA_HOME_TMP",
     "CACHE_CLEAN_INTERVAL",
+    "COMPUTER_KEEP_ALIVE_MS",
+    "COMPUTER_POOL_SIZE",
+    "Computer",
+    "computer",
     "DEBUG_LEVEL",
     "LOG_BUFFER_SIZE",
     "MAX_LOG_FILE_SIZE",

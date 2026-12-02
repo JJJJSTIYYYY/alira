@@ -5,18 +5,20 @@ from contextlib import asynccontextmanager
 from alira.kernel.comlink import bus
 from alira.kernel.lifespan import auto_init, resource_cleaner
 from alira.kernel.module import module_manager
+from alira.shared.computer import computer
 from alira.shared.logger import logger
 
 
 def initialize() -> None:
     """Register kernel-owned singletons in their required startup order.
 
-    Registers Logger, ApixisCore, ResourceCleaner and ModuleManager. Registration
-    is idempotent by service identity and does not invoke their start hooks.
+    Registers Logger, Computer, ApixisCore, ResourceCleaner and ModuleManager.
+    Registration is idempotent by service identity and does not invoke start hooks.
     Applications normally enter lifespan instead of calling hooks individually.
     """
     for service in (
         logger,
+        computer,
         bus,
         resource_cleaner,
         module_manager,

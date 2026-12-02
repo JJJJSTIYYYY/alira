@@ -309,3 +309,39 @@ async def test_lifespan_preserves_body_failure_when_shutdown_also_fails(
         async with initialization.lifespan():
             raise ValueError("body failed")
     assert lifecycle_errors == [("Error stopping SimpleNamespace", cleanup_failure)]
+
+
+async def test_lifespan_keeps_computer_running_until_modules_and_bus_stop(registry, monkeypatch):
+    import multiprocessing
+    import os
+
+    from alira.shared.computer import Computer
+
+    initialization = importlib.import_module("alira.kernel.initialize")
+    instance = Computer._new_for_tests()
+    calls = []
+    monkeypatch.setattr(initialization, "auto_init", registry)
+    monkeypatch.setattr(initialization, "computer", instance)
+    services = {}
+    for name in ("logger", "bus", "resource_cleaner", "module_manager"):
+        services[name] = service(name, calls)
+        monkeypatch.setattr(initialization, name, services[name])
+
+    async def compute_during_stop():
+        assert await instance.compute(os.getpid) != os.getpid()
+        calls.append("compute-during-stop")
+
+    async def verify_stopped_before_logger():
+        with pytest.raises(RuntimeError, match="not running"):
+            await instance.compute(os.getpid)
+        calls.append("logger-last")
+
+    services["bus"].stop.side_effect = compute_during_stop
+    services["module_manager"].stop.side_effect = compute_during_stop
+    services["logger"].stop.side_effect = verify_stopped_before_logger
+    async with initialization.lifespan():
+        pid = await instance.compute(os.getpid)
+        assert pid != os.getpid()
+    assert calls.count("compute-during-stop") == 2
+    assert calls[-1] == "logger-last"
+    assert pid not in {process.pid for process in multiprocessing.active_children()}
