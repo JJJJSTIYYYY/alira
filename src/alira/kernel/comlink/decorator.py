@@ -1,16 +1,18 @@
 """Decorator-based extension points for asynchronous module callables.
 
-Event ownership is explicit and independent of Python packages or source paths.
+Event ownership follows source locations recorded by runtime module discovery.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import wraps
-from inspect import iscoroutinefunction
+from inspect import getfile, iscoroutinefunction, unwrap
+from pathlib import Path
 from typing import Any, Literal
 
 from apixis import ApixEvent, EventType, post_and_wait
 
+from alira.kernel.module import module_manager
 from alira.shared import logger
 
 type ComlinkPoint = Literal["entry", "exit"]
@@ -61,8 +63,6 @@ def method_comlink(
     extension_point: Literal["entry", "exit", "both"],
     extension_name: str | None = None,
     time_out: float | None = None,
-    *,
-    module_name: str,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Run extension events before and after an asynchronous function.
 
@@ -78,26 +78,31 @@ def method_comlink(
         time_out: Apixis deadline for each extension event, in seconds; None
             waits indefinitely. Timeout or cancellation does not retract an
             admitted event or cancel its handlers.
-        module_name: Owning BaseModule.name, supplied explicitly so event names
-            remain stable when the callable's package or source directory moves.
 
     Returns:
         A decorator wrapping the async function. Handlers mutate the event's
         :class:`ComlinkData` payload to replace arguments or the return value.
 
     Raises:
-        ValueError: If ``extension_point`` is unsupported or module_name is not
-            a nonempty Python identifier.
+        ValueError: If ``extension_point`` is unsupported.
         TypeError: If the decorated object is not an async function.
+        ModuleLoadError: On invocation, the function's source is not owned by a
+            registered module. Discovery must complete before calling the function.
+
+    Notes:
+        The first invocation binds event names to the module owning the original
+        function's source file, using runtime-registered repository locations.
+        Nested repositories use the innermost owner; cross-module callers do not
+        change ownership. Decorators preserving __wrapped__ are unwrapped for this
+        lookup. No fixed source directory or Python package prefix is required.
+        Binding is deferred so functions may be decorated in main.py before their
+        module instance is registered and invoked during startup or shutdown.
     """
     if extension_point not in ("entry", "exit", "both"):
         raise ValueError(
             f"Invalid extension_point '{extension_point}'; "
             "must be 'entry', 'exit' or 'both'."
         )
-    if not module_name.isidentifier():
-        raise ValueError("module_name must be a nonempty Python identifier")
-
     dispatch_entry = extension_point in ("entry", "both")
     dispatch_exit = extension_point in ("exit", "both")
 
@@ -107,12 +112,17 @@ def method_comlink(
                 f"method_comlink can only decorate async functions, got {func!r}."
             )
 
-        event_name = f"{module_name}.{extension_name or func.__name__}"
-        entry_event = f"{event_name}.entry"
-        exit_event = f"{event_name}.exit"
+        source = Path(getfile(unwrap(func))).resolve()
+        events: tuple[str, str] | None = None
 
         @wraps(func)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
+            nonlocal events
+            if events is None:
+                module_name = module_manager.module_name_for_path(source)
+                event_name = f"{module_name}.{extension_name or func.__name__}"
+                events = f"{event_name}.entry", f"{event_name}.exit"
+            entry_event, exit_event = events
             if dispatch_entry:
                 payload = ComlinkData("entry", args, kwargs)
                 data = _completed_data(

@@ -1,5 +1,6 @@
 """Plugins communicate through the kernel using the real Apixis event runtime."""
 
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -12,15 +13,17 @@ from alira.kernel.comlink import (
     bus,
     method_comlink,
 )
+from alira.kernel.module import BaseModule, ModuleLoadError
 
 
-def module_comlink(extension_point, extension_name=None):
-    """Declare a stable event namespace independently of the test package."""
-
-    def decorator(func):
-        return method_comlink(extension_point, extension_name, module_name="test")(func)
-
-    return decorator
+@pytest.fixture(autouse=True)
+def comlink_manager(module_manager_factory, monkeypatch):
+    """Register this test's source directory as a runtime module."""
+    directory = Path(__file__).resolve().parent
+    manager = module_manager_factory(directory.parent)
+    manager.register(BaseModule(directory.name, "1"))
+    monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
+    return manager
 
 
 async def test_lifecycle_delegates_to_apixis(monkeypatch):
@@ -92,7 +95,7 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
     debug = Mock()
     monkeypatch.setattr("alira.kernel.comlink.decorator.logger.debug", debug)
 
-    @bus.subscribe("test.compute.entry", group="comlink-decorator")
+    @bus.subscribe("kernel.compute.entry", group="comlink-decorator")
     async def modify_entry(event: ApixEvent):
         assert isinstance(event.context, ComlinkData)
         assert event.context.point == "entry"
@@ -100,13 +103,13 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
         event.context.args = (event.context.args[0] + 1,)
         event.context.kwargs["factor"] = 3
 
-    @bus.subscribe("test.compute.exit", group="comlink-decorator")
+    @bus.subscribe("kernel.compute.exit", group="comlink-decorator")
     async def modify_exit(event: ApixEvent):
         assert event.context.point == "exit"
         calls.append(("exit", event.context.returns))
         event.context.returns *= 2
 
-    @module_comlink("both")
+    @method_comlink("both")
     async def compute(value, *, factor=1):
         return value * factor
 
@@ -125,17 +128,17 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
 async def test_comlink_entry_refuse_returns_without_calling_function():
     calls = []
 
-    @bus.subscribe("test.refused.entry", group="comlink-decorator")
+    @bus.subscribe("kernel.refused.entry", group="comlink-decorator")
     async def refuse_entry(event: ApixEvent):
         calls.append("entry")
         event.context.refuse = True
         event.context.returns = "refused"
 
-    @bus.subscribe("test.refused.exit", group="comlink-decorator")
+    @bus.subscribe("kernel.refused.exit", group="comlink-decorator")
     async def record_exit(event: ApixEvent):
         calls.append("exit")
 
-    @module_comlink("both")
+    @method_comlink("both")
     async def refused():
         calls.append("function")
         return "called"
@@ -151,19 +154,19 @@ async def test_comlink_entry_refuse_returns_without_calling_function():
 async def test_comlink_extension_points_run_only_where_selected():
     calls = []
 
-    @bus.subscribe("test.entry_only.entry", group="comlink-decorator")
+    @bus.subscribe("kernel.entry_only.entry", group="comlink-decorator")
     async def record_entry(event: ApixEvent):
         calls.append(("entry", event.context.args))
 
-    @bus.subscribe("test.exit_only.exit", group="comlink-decorator")
+    @bus.subscribe("kernel.exit_only.exit", group="comlink-decorator")
     async def record_exit(event: ApixEvent):
         calls.append(("exit", event.context.returns))
 
-    @module_comlink("entry")
+    @method_comlink("entry")
     async def entry_only(value):
         return value
 
-    @module_comlink("exit")
+    @method_comlink("exit")
     async def exit_only(value):
         return value
 
@@ -177,15 +180,15 @@ async def test_comlink_extension_points_run_only_where_selected():
 
 
 async def test_comlink_uses_named_extension_events():
-    @bus.subscribe("test.named.entry", group="comlink-decorator")
+    @bus.subscribe("kernel.named.entry", group="comlink-decorator")
     async def modify_entry(event: ApixEvent):
         event.context.args = (event.context.args[0] + 1,)
 
-    @bus.subscribe("test.named.exit", group="comlink-decorator")
+    @bus.subscribe("kernel.named.exit", group="comlink-decorator")
     async def modify_exit(event: ApixEvent):
         event.context.returns *= 2
 
-    @module_comlink("both", extension_name="named")
+    @method_comlink("both", extension_name="named")
     async def calculate(value):
         return value
 
@@ -196,7 +199,7 @@ async def test_comlink_uses_named_extension_events():
 
 
 async def test_comlink_preserves_function_metadata():
-    @module_comlink("exit")
+    @method_comlink("exit")
     async def named(value: int) -> int:
         """Return the supplied value."""
         return value
@@ -207,11 +210,11 @@ async def test_comlink_preserves_function_metadata():
 
 
 async def test_comlink_rejects_replaced_event_context():
-    @bus.subscribe("test.replaced.entry", group="comlink-decorator")
+    @bus.subscribe("kernel.replaced.entry", group="comlink-decorator")
     async def replace_context(event: ApixEvent):
         event.context = None
 
-    @module_comlink("entry")
+    @method_comlink("entry")
     async def replaced():
         return "called"
 
@@ -224,18 +227,79 @@ async def test_comlink_rejects_replaced_event_context():
 
 def test_comlink_validates_extension_point_and_async_function():
     with pytest.raises(ValueError, match="extension_point"):
-        method_comlink("before", module_name="test")
+        method_comlink("before")
     with pytest.raises(TypeError, match="async"):
-        method_comlink("both", module_name="test")(lambda: None)
+        method_comlink("both")(lambda: None)
 
 
-@pytest.mark.parametrize("name", ["", "a.b", "bad-name"])
-def test_comlink_rejects_invalid_module_names(name):
+async def test_comlink_can_bind_after_registration(module_manager_factory, monkeypatch):
+    directory = Path(__file__).resolve().parent
+    manager = module_manager_factory(directory.parent)
+    monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
+
+    @method_comlink("both")
     async def operation():
-        return None
+        return "ready"
 
-    with pytest.raises(ValueError, match="module_name"):
-        method_comlink("both", module_name=name)(operation)
+    with pytest.raises(ModuleLoadError, match="No registered module owns"):
+        await operation()
+    manager.register(BaseModule(directory.name, "1"))
+    assert await operation() == "ready"
+
+
+async def test_comlink_rejects_unowned_source_before_dispatch(tmp_path, monkeypatch):
+    namespace = {"__name__": "alira.modules.kernel.fake"}
+    exec(
+        compile(
+            "from alira.kernel.comlink import method_comlink\n"
+            "@method_comlink('entry')\n"
+            "async def operation():\n"
+            "    raise AssertionError('unowned function was called')\n",
+            str(tmp_path / "outside.py"),
+            "exec",
+        ),
+        namespace,
+    )
+    dispatch = AsyncMock()
+    monkeypatch.setattr("alira.kernel.comlink.decorator.post_and_wait", dispatch)
+    with pytest.raises(ModuleLoadError, match="No registered module owns"):
+        await namespace["operation"]()
+    dispatch.assert_not_awaited()
+
+
+async def test_comlink_unwraps_decorators_from_outside_the_owning_repository(
+    tmp_path,
+):
+    namespace = {}
+    exec(
+        compile(
+            "from functools import wraps\n"
+            "def traced(func):\n"
+            "    @wraps(func)\n"
+            "    async def wrapper(*args, **kwargs):\n"
+            "        return await func(*args, **kwargs)\n"
+            "    return wrapper\n",
+            str(tmp_path / "tracing.py"),
+            "exec",
+        ),
+        namespace,
+    )
+    events = []
+
+    @bus.subscribe("kernel.operation.entry", group="comlink-decorator")
+    async def record(event: ApixEvent):
+        events.append(event.event_name)
+
+    @method_comlink("entry")
+    @namespace["traced"]
+    async def operation():
+        return "ready"
+
+    try:
+        assert await operation() == "ready"
+    finally:
+        bus.unsubscribe(group="comlink-decorator")
+    assert events == ["kernel.operation.entry"]
 
 
 async def test_comlink_logs_extension_handler_failure(monkeypatch):
@@ -244,11 +308,11 @@ async def test_comlink_logs_extension_handler_failure(monkeypatch):
     monkeypatch.setattr("alira.kernel.comlink.decorator.logger.warning", warning)
     monkeypatch.setattr("alira.kernel.comlink.decorator.logger.debug", debug)
 
-    @bus.subscribe("test.operation.entry", group="comlink-decorator")
+    @bus.subscribe("kernel.operation.entry", group="comlink-decorator")
     async def broken_entry(event: ApixEvent):
         raise ValueError("broken extension")
 
-    @module_comlink("entry")
+    @method_comlink("entry")
     async def operation():
         return "unused"
 
@@ -273,7 +337,7 @@ async def test_comlink_keeps_original_data_when_event_is_cancelled(monkeypatch):
         "alira.kernel.comlink.decorator.post_and_wait", AsyncMock(return_value=None)
     )
 
-    @module_comlink("both")
+    @method_comlink("both")
     async def compute(value):
         return value + 1
 

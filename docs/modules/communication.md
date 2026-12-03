@@ -100,18 +100,24 @@ async with bus.expect_event(event_name, point="processed", time_out=30) as waite
 
 ## 方法扩展点
 
-`method_comlink(extension_point, extension_name=None, time_out=None, *, module_name)` 用于异步函数，
-`extension_point` 为 `"entry"`、`"exit"` 或 `"both"`。`module_name` 显式填写所属 `BaseModule.name`，
-事件名前缀独立于 Python 包名和文件目录，移动仓库或重组包结构不会改变事件名。
+`method_comlink(extension_point, extension_name=None, time_out=None)` 用于异步函数，
+`extension_point` 为 `"entry"`、`"exit"` 或 `"both"`。内核将函数源码位置与本次运行已注册模块的真实仓库目录匹配，
+自动使用所属 `BaseModule.name` 作为事件名前缀，无需传入模块名，也不依赖固定源码目录或 Python 包名前缀。
 它发布 `<module>.<extension_name>.entry` / `.exit`，未指定扩展名时使用被装饰函数名。
 
 ```python
 from alira.kernel.comlink import method_comlink
 
-@method_comlink("both", module_name="example")
+@method_comlink("both")
 async def compute(value: int) -> int:
     return value * 2
 ```
+
+归属在首次调用时确定并固定，后续调用复用事件名。可以在 `main.py` 中提前装饰函数，
+完成模块发现后即可在 `startup()` 中调用，不必等待模块被标记为已加载。
+嵌套仓库取最内层已注册模块；其他模块调用或重导出此函数不会改变其归属。
+叠加使用 `functools.wraps` 的装饰器时，以 `__wrapped__` 指向的原函数源码确定归属。
+源码不属于任何已注册模块时，首次调用抛出 `ModuleLoadError`，不会发布事件或执行函数。
 
 处理器接收 `ComlinkData`。入口可替换 `args`、`kwargs`；设置 `refuse=True` 时跳过被装饰函数，
 直接返回 `returns`。出口可替换 `returns`。这是明确允许处理器修改调用行为的扩展契约。

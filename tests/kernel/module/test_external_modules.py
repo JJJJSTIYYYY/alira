@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from alira.kernel.comlink import ApixEvent, bus
 from alira.kernel.module import DependencyError
 
 
@@ -92,6 +93,72 @@ async def test_external_requirements_have_the_same_static_and_runtime_base(
         == manager._registry.requirements_path("example")
         == root / "deps.txt"
     )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_comlink_uses_discovered_source_ownership_during_startup(
+    external_manager, tmp_path, monkeypatch, nested
+):
+    manager = external_manager
+    provider = repository(tmp_path / "provider-checkout", "provider")
+    consumer = repository(
+        (provider if nested else tmp_path) / "consumer-checkout",
+        "consumer",
+        required=["provider"],
+    )
+    (provider / "main.py").write_text(
+        "from alira.kernel.module import BaseModule\n"
+        "from alira.kernel.comlink import method_comlink\n"
+        "@method_comlink('both')\n"
+        "async def compute(value):\n"
+        "    return value * 2\n"
+        "class Module(BaseModule):\n"
+        "    async def startup(self):\n"
+        "        self.result = await compute(2)\n"
+        "module = Module('provider', '1.0')\n"
+    )
+    (consumer / "src/worker.py").write_text(
+        "from alira.kernel.comlink import method_comlink\n"
+        "@method_comlink('both')\n"
+        "async def compute(value):\n"
+        "    return value + 1\n"
+    )
+    (consumer / "main.py").write_text(
+        "from alira.kernel.module import BaseModule\n"
+        "class Module(BaseModule):\n"
+        "    async def startup(self):\n"
+        f"        from {manager.package}.provider.main import compute as provider_compute\n"
+        "        from .src.worker import compute\n"
+        "        self.result = (await provider_compute(3), await compute(4))\n"
+        "module = Module('consumer', '1.0', required_modules=['provider'])\n"
+    )
+    await manager.add(str(provider), str(consumer), no_sync=True)
+    monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
+    events = []
+
+    @bus.subscribe("*.compute.*", group="external-comlink")
+    async def record(event: ApixEvent):
+        events.append(event.event_name)
+
+    try:
+        manager.discover()
+        assert events == []
+        monkeypatch.chdir(tmp_path)
+        await manager.load("consumer", verify_dependencies=False)
+        assert manager.loaded == {"provider", "consumer"}
+        assert manager.modules["provider"].result == 4
+        assert manager.modules["consumer"].result == (6, 5)
+        assert events == [
+            "provider.compute.entry",
+            "provider.compute.exit",
+            "provider.compute.entry",
+            "provider.compute.exit",
+            "consumer.compute.entry",
+            "consumer.compute.exit",
+        ]
+    finally:
+        await manager.stop()
+        bus.unsubscribe(group="external-comlink")
 
 
 async def test_remove_keeps_external_git_repository(external_manager, tmp_path):

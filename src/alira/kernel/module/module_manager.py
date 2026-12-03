@@ -169,6 +169,39 @@ class ModuleManager:
         """
         self._registry.register(module)
 
+    def module_name_for_path(self, path: Path | str) -> str:
+        """Return the registered module owning a source file.
+
+        Args:
+            path: Source file path, resolved against the current working directory
+                if relative. Symlinks are resolved before matching registered roots.
+
+        Returns:
+            The owning BaseModule.name. For nested repositories, the innermost
+            registered source directory owns the file, regardless of Python import
+            names or the caller. Modules are eligible as soon as they are registered,
+            including while their startup hook is running.
+
+        Raises:
+            ModuleLoadError: The file is outside every registered source directory,
+                or no modules have been registered yet.
+
+        Notes:
+            Does not discover modules, read deployment records, import entries or
+            start services. Runtime discovery records each repository's real location;
+            manually registered modules use modules_dir / module.name.
+        """
+        source = Path(path).resolve()
+        owner: tuple[str, Path] | None = None
+        for name, directory in self._registry.directories.items():
+            if source.is_relative_to(directory) and (
+                owner is None or directory.is_relative_to(owner[1])
+            ):
+                owner = name, directory
+        if owner is None:
+            raise ModuleLoadError(f"No registered module owns source file: {source}")
+        return owner[0]
+
     def discover(self, *, frozen: bool = False) -> Mapping[str, BaseModule]:
         """Import main entries once and register their initialized module instances.
 

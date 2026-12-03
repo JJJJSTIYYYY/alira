@@ -755,14 +755,27 @@ def test_global_command_loads_external_repository_from_any_directory_without_uv(
     repository = app.root / "independent_repository"
     app.run("init", repository)
     ready, stopped = app.root / "ready", app.root / "stopped"
-    (repository / "src/worker.py").write_text('VALUE = "external module"\n')
+    (repository / "src/worker.py").write_text(
+        "from alira.kernel.comlink import method_comlink\n"
+        "@method_comlink('both')\n"
+        "async def render():\n"
+        "    return 'external module'\n"
+    )
     (repository / "main.py").write_text(
         "from pathlib import Path\nfrom alira.kernel.module import BaseModule\n"
+        "from alira.kernel.comlink import bus\n"
         "class Module(BaseModule):\n"
         "    async def startup(self):\n"
-        "        from .src.worker import VALUE\n"
-        f"        Path({str(ready)!r}).write_text(VALUE)\n"
+        "        from .src.worker import render\n"
+        "        events = []\n"
+        "        @bus.subscribe('external.render.*', group='external-comlink')\n"
+        "        async def record(event):\n"
+        "            events.append(event.event_name)\n"
+        "        value = await render()\n"
+        "        assert events == ['external.render.entry', 'external.render.exit']\n"
+        f"        Path({str(ready)!r}).write_text(value)\n"
         "    async def shutdown(self):\n"
+        "        bus.unsubscribe(group='external-comlink')\n"
         f"        Path({str(stopped)!r}).touch()\n"
         "module = Module('external', '1')\n"
     )

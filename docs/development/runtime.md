@@ -28,7 +28,9 @@
 
 `expect_event` 先注册再进入上下文，截止时间从注册开始；`wait_event` 在协程真正运行时才注册。上下文退出、超时、完成或取消释放监听器。订阅 handler 的捕获链可在注销后继续完成，不能把注销理解为强制终止在途业务。接口参数与可运行的等待方式见[模块开发指南](../modules/README.md)。
 
-[`method_comlink`](../../src/alira/kernel/comlink/decorator.py)根据显式 `module_name` 为 async callable 发布 entry/exit WORKFLOW 事件，不依赖源码路径或 Python 包名。`ComlinkData` 承载 args、kwargs、returns 和拒绝执行标志。entry 可替换调用参数或跳过函数，exit 可替换结果；异常事件记录日志，业务结果仍按返回载荷处理。`None` 事件会退回原载荷；真正抛出的 TimeoutError 不在 `_completed_data` 中捕获。不能把这些扩展点视为自动回滚的事务。
+[`method_comlink`](../../src/alira/kernel/comlink/decorator.py)首次调用时通过 `ModuleManager.module_name_for_path` 将原函数源码匹配到已注册模块的真实目录，自动绑定 `<BaseModule.name>.<extension_name>` 事件名。嵌套目录取最内层模块，跨模块调用不改变归属；通过 `__wrapped__` 还原其他装饰器包裹的原函数。绑定只执行一次，不扫描模块目录或读取安装状态，也不依赖固定目录和 Python 包名前缀。延迟到首次调用使声明入口可以提前装饰函数，启动钩子执行时即可完成绑定；未注册的源码调用会抛 `ModuleLoadError`。
+
+装饰器发布 entry/exit WORKFLOW 事件，`ComlinkData` 承载 args、kwargs、returns 和拒绝执行标志。entry 可替换调用参数或跳过函数，exit 可替换结果；异常事件记录日志，业务结果仍按返回载荷处理。`None` 事件会退回原载荷；真正抛出的 TimeoutError 不在 `_completed_data` 中捕获。不能把这些扩展点视为自动回滚的事务。
 
 ## 定时清理
 
