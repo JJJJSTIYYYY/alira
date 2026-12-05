@@ -1,6 +1,7 @@
 """Actual SDK transport tests through the library; no Alira codec or client injection."""
 
 import json
+from copy import deepcopy
 
 import httpx
 import pytest
@@ -9,15 +10,27 @@ from my_llm import (
     Attribute,
     Config,
     InputParameter,
+    ImageContent,
+    ImageSource,
     MessageEvent,
     ModelProfile,
     ProviderProfile,
     TextContent,
+    ToolCall,
 )
 from openai import AsyncOpenAI
 
 from alira.modules.tool.src import ToolNode
-from alira.modules.agent.src.shared.model.message import AliraUserMessage
+from alira.modules.agent.src.shared.model.message import (
+    AliraAssistantMessage,
+    AliraCompressedMessage,
+    AliraToolMessage,
+    AliraUserMessage,
+)
+from alira.modules.agent.src.shared.prompt.compressor import (
+    SYSTEM_COMPRESS_NO_STRUCTURE,
+    USER_COMPRESS_PROMPT,
+)
 from tests.modules.agent.src.sdk.test_bot import make_profile_bot, weather
 
 
@@ -114,6 +127,66 @@ def install_sdk(monkeypatch, protocol, handler):
         "anthropic": ("anthropic", "AsyncAnthropic", anthropic_factory),
     }[protocol]
     monkeypatch.setattr(f"my_llm.codec.{module}.transport.{name}", factory)
+
+
+@pytest.mark.parametrize("protocol", ["openai_chat", "openai_responses", "anthropic"])
+async def test_compress_sends_native_context_and_uid_markers_through_the_sdk(monkeypatch, protocol):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200, text=wire(protocol), headers={"content-type": "text/event-stream"}
+        )
+
+    install_sdk(monkeypatch, protocol, handler)
+    token_path = {
+        "openai_chat": "$.max_completion_tokens",
+        "openai_responses": "$.max_output_tokens",
+        "anthropic": "$.max_tokens",
+    }[protocol]
+    bot = make_profile_bot(
+        provider=ProviderProfile(
+            protocol=Config(default_value=protocol),
+            api_key=InputParameter(path="$.api_key", default_value="test"),
+        ),
+        model=ModelProfile(
+            model=Attribute(default_value="test"),
+            max_tokens=InputParameter(path=token_path, default_value=100),
+            supports_function_calling=Config(default_value=True),
+            supports_vision=Config(default_value=True),
+        ),
+        role_schema={"name": "Business role", "definition": "Answer weather questions"},
+    )
+    bot.bind_tools([weather.get_schema()])
+    history = [
+        AliraUserMessage(content=[TextContent("original question"), ImageContent(
+            ImageSource(type="base64", data="aW1hZ2U=", media_type="image/png")
+        )]),
+        AliraCompressedMessage(content=[TextContent("earlier summary")]),
+        AliraUserMessage(content=[TextContent("middle question")]),
+        AliraCompressedMessage(content=[TextContent("latest summary")]),
+        AliraAssistantMessage(content=[ToolCall("original-call", "weather", {"city": "Tokyo"})]),
+        AliraToolMessage(call_id="original-call", content=[TextContent("sunny")]),
+        AliraAssistantMessage(content=[TextContent("last answer")]),
+    ]
+    before = deepcopy(history)
+
+    result = await bot.compress(history)
+
+    assert "hello" in result.content[0].text
+    assert history == before
+    request, = requests
+    serialized = json.dumps(request, ensure_ascii=False)
+    assert SYSTEM_COMPRESS_NO_STRUCTURE.strip() in serialized.replace("\\n", "\n")
+    assert USER_COMPRESS_PROMPT.strip() in serialized.replace("\\n", "\n")
+    assert "Business role" not in serialized
+    assert not request.get("tools")
+    for message in history:
+        assert f"[message_uid={message.message_uid}]" in serialized
+    for value in ("original question", "earlier summary", "middle question", "latest summary",
+                  "original-call", "Tokyo", "sunny", "last answer", "aW1hZ2U="):
+        assert value in serialized
 
 
 @pytest.mark.parametrize("protocol", ["openai_chat", "openai_responses", "anthropic"])

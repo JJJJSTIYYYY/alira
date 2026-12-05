@@ -2,8 +2,8 @@
 
 Run: .venv/bin/python benchmarks/image_normalization.py
 Only image metadata and timings are printed. Both calls resize and encode from
-the source, using separate new output files. Pool startup and Pillow plugin
-initialization are excluded. No image preview or Base64 payload is emitted.
+the source, using separate new output files. Pool startup and preparation of
+common image formats are excluded. No image preview or Base64 payload is emitted.
 """
 
 import argparse
@@ -18,20 +18,20 @@ from pathlib import Path
 
 from PIL import Image
 
-from alira.modules.agent.src.core.helper.message_helper import _normalize_image
+from alira.modules.agent.src.helper.image_helper import normalize_image
 from alira.shared import computer
 
 
 def prepare_backend() -> int:
-    """Initialize Pillow plugins without decoding or compressing any image."""
-    Image.init()
+    """Prepare common formats without importing every Pillow format plugin."""
+    Image.preinit()
     return os.getpid()
 
 
 def normalize_timed(path: Path, output: Path, normalize_to_px: int) -> tuple[bytes, int, int]:
     """Measure the existing compression inside whichever process executes it."""
     start = time.perf_counter_ns()
-    data = _normalize_image(path, output, normalize_to_px)
+    data, _ = normalize_image(path, output, normalize_to_px)
     elapsed = time.perf_counter_ns() - start
     return data, elapsed, os.getpid()
 

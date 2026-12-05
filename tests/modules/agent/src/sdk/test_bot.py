@@ -37,6 +37,12 @@ from alira.modules.agent.src.shared.model.message import (
     AliraUserMessage,
     CompressedContext,
 )
+from alira.modules.agent.src.shared.prompt.compressor import (
+    SYSTEM_COMPRESS_NO_STRUCTURE,
+    SYSTEM_COMPRESS_WITH_TOOL,
+    SYSTEM_COMPRESS_WITHOUT_TOOL,
+    USER_COMPRESS_PROMPT,
+)
 
 
 @tool
@@ -59,7 +65,7 @@ def make_profile_bot(*, provider, model, **kwargs):
         BaseProvider.unregister(name)
 
 
-def make_bot(**kwargs):
+def make_bot(*, supports_function_calling=True, **kwargs):
     return make_profile_bot(
         provider=ProviderProfile(
             protocol=Config(default_value="openai_chat"),
@@ -70,7 +76,7 @@ def make_bot(**kwargs):
         ),
         model=ModelProfile(
             model=Attribute(default_value="test"),
-            supports_function_calling=Config(default_value=True),
+            supports_function_calling=Config(default_value=supports_function_calling),
         ),
         **kwargs,
     )
@@ -167,7 +173,10 @@ async def test_unspecified_token_limit_is_left_to_library(monkeypatch, method):
 async def test_generate_json_orders_context_and_returns_library_result(monkeypatch):
     bot = make_bot(role_schema={"name": "Alice", "definition": "Be concise"})
     bot.bind_tools([weather.get_schema()]).set_tool_permission({"weather"})
-    result = AssistantMessage("assistant", [TextContent('{"answer":"ok"}')])
+    result = AssistantMessage("assistant", [
+        TextContent("response preamble"), ReasoningContent("thinking"),
+        TextContent('{"answer":"ok"}'),
+    ])
     generate_json = AsyncMock(return_value=result)
     monkeypatch.setattr(bot.llm, "generate_json", generate_json)
     history = [AliraUserMessage(content=[TextContent("question")])]
@@ -176,7 +185,9 @@ async def test_generate_json_orders_context_and_returns_library_result(monkeypat
 
     completed = await bot.generate_json(history, prompts, schema=schema)
     assert isinstance(completed, AliraAssistantMessage)
-    assert json.loads(completed.content[0].text) == {"answer": "ok"}
+    assert json.loads(completed.content[-1].text) == {"answer": "ok"}
+    assert completed.content[0].text == "response preamble"
+    assert completed.content[1].reasoning == "thinking"
     assert bot.get_last_completed_message() is completed
 
     generate_json.assert_awaited_once()
@@ -525,8 +536,10 @@ async def test_compress_sends_all_supplied_history_and_compressor_prompt(
     monkeypatch
 ):
     bot = make_bot(role_schema={"name": "Alice", "definition": "Be concise"})
+    bot.bind_tools([weather.get_schema()])
     generate = AsyncMock(return_value=AssistantMessage(
         role="assistant", content=[TextContent("summary")],
+        usage=Usage(input=10, output=2, total=12),
     ))
     monkeypatch.setattr(bot.llm, "generate", generate)
     image = ImageContent(ImageSource(type="base64", data="x" * 10000, media_type="image/png"))
@@ -538,27 +551,36 @@ async def test_compress_sends_all_supplied_history_and_compressor_prompt(
         AliraAssistantMessage(content=[TextContent("last answer")]),
     ]
     prompts = [AliraSystemMessage(content=[TextContent("fixed rules")])]
+    before = deepcopy(history)
 
     result = await bot.compress(history, compressor_system_prompt=prompts)
 
     sent = generate.await_args.kwargs["messages"]
     assert sent[0] is prompts[0]
-    assert "Alice" in sent[1].content[0].text
-    assert len(sent) == len(history) + 3
-    transcript = "\n".join(part.text for message in sent for part in message.content)
-    for original in history:
-        assert original.content[0].text in transcript
-    assert all(isinstance(part, TextContent) for message in sent for part in message.content)
-    assert image.source.data not in str([message.to_wire() for message in sent])
+    assert len(sent) == len(history) + 2
+    for original, annotated in zip(history, sent[1:-1]):
+        assert annotated is not original and type(annotated) is type(original)
+        assert annotated.message_uid == original.message_uid
+        assert annotated.content[-1].text == f"[message_uid={original.message_uid}]"
+        assert len(annotated.content) == len(original.content) + 1
+        assert all(actual is part for actual, part in zip(annotated.content, original.content))
+    assert sent[-1].content[0].text == USER_COMPRESS_PROMPT
+    assert generate.await_args.kwargs["tools"] == []
+    assert bot.tool_schemas == [weather.get_schema()]
+    assert history == before
     assert history[0].content[1] is image
     assert len(history) == 5 and len(prompts) == 1
+    completed = bot.get_last_completed_message()
+    assert completed.usage == Usage(input=10, output=2, total=12)
+    assert completed.parent_id == history[-1].node_id
+    assert completed.user_uid == "sdk-user"
     assert result.to_wire() == {
         "role": "user", "name": "__COMPRESSOR__",
         "content": [{"type": "text", "text": "<compressed_context>\nsummary\n</compressed_context>"}],
     }
 
 
-async def test_compress_preserves_tool_and_visible_reasoning_as_transcript(
+async def test_compress_preserves_native_tool_images_and_reasoning_feedback(
     monkeypatch
 ):
     bot = make_bot()
@@ -576,12 +598,14 @@ async def test_compress_preserves_tool_and_visible_reasoning_as_transcript(
     await bot.compress(history)
 
     sent = generate.await_args.kwargs["messages"]
-    text = "\n".join(part.text for message in sent for part in message.content)
-    assert all(message.role == "user" for message in sent)
-    assert "role=assistant" in text and "role=tool" in text
-    assert "look up weather" in text and "sunny" in text
-    assert "weather" in text and "call-1" in text and "上海" in text
-    assert "private-state" not in text and image.source.url not in text
+    assert sent[0].content[0].text == SYSTEM_COMPRESS_NO_STRUCTURE
+    assert sent[-1].content[0].text == USER_COMPRESS_PROMPT
+    assert [message.role for message in sent[1:-1]] == ["assistant", "tool"]
+    assert sent[1].content[0] is history[0].content[0]
+    assert sent[1].content[0].feedback_item == {"opaque": "private-state"}
+    assert sent[1].content[1] is history[0].content[1]
+    assert sent[2].call_id == "call-1" and sent[2].name == "weather"
+    assert sent[2].content[1] is image
 
 
 @pytest.mark.parametrize("schema", [
@@ -589,15 +613,18 @@ async def test_compress_preserves_tool_and_visible_reasoning_as_transcript(
     {"type": "object", "properties": {"summary": {"type": "string"}}},
 ])
 @pytest.mark.parametrize("max_tokens", [..., 40, None, omit])
+@pytest.mark.parametrize("supports_function_calling", [True, False])
 async def test_compress_routes_generation_and_forwards_options(
-    monkeypatch, schema, max_tokens
+    monkeypatch, schema, max_tokens, supports_function_calling
 ):
-    bot = make_bot()
+    bot = make_bot(supports_function_calling=supports_function_calling)
     if schema is None:
         text = "summary"
     else:
         text = json.dumps({"summary": "完成接口", "details": {"path": "/tmp/example", "items": [1, 2]}})
-    response = AssistantMessage("assistant", [ReasoningContent("private reasoning"), TextContent(text)])
+    response = AssistantMessage("assistant", [
+        TextContent("response preamble"), ReasoningContent("private reasoning"), TextContent(text),
+    ])
     generate = AsyncMock(return_value=response)
     generate_json = AsyncMock(return_value=response)
     monkeypatch.setattr(bot.llm, "generate", generate)
@@ -610,11 +637,8 @@ async def test_compress_routes_generation_and_forwards_options(
         "extra_body": {"temperature": 0.2},
         "previous_response_id": "response-1",
     }
-    prompts = [AliraSystemMessage(content=[TextContent("compression rules")])]
-
     result = await bot.compress(
         [AliraUserMessage(content=[TextContent("history")])],
-        compressor_system_prompt=prompts,
         compress_schema=schema, max_retries=2, max_tokens=max_tokens, **options,
     )
 
@@ -623,7 +647,14 @@ async def test_compress_routes_generation_and_forwards_options(
     selected.assert_awaited_once()
     unused.assert_not_awaited()
     sent = selected.await_args.kwargs
-    assert sent["messages"][0] is prompts[0]
+    expected_prompt = (
+        SYSTEM_COMPRESS_NO_STRUCTURE if schema is None else
+        SYSTEM_COMPRESS_WITH_TOOL.format(tool_name="build_compressed_context")
+        if supports_function_calling else SYSTEM_COMPRESS_WITHOUT_TOOL
+    )
+    assert sent["messages"][0].content[0].text == expected_prompt
+    assert sent["messages"][-1].content[0].text == USER_COMPRESS_PROMPT
+    assert sent["tools"] == []
     assert {key: sent[key] for key in options} == options
     if max_tokens is ...:
         assert "max_tokens" not in sent
@@ -634,18 +665,24 @@ async def test_compress_routes_generation_and_forwards_options(
     assert "private reasoning" not in summary
     if schema is not None:
         assert sent["schema"] is schema and sent["max_retries"] == 2
+        assert sent["fake_tool_name"] == "build_compressed_context"
         assert "完成接口" in summary
         assert "<summary>" in summary and "<details>" in summary
         assert "path: /tmp/example" in summary and "- 2" in summary
+        assert "response preamble" not in summary
+    else:
+        assert "response preamble\nsummary" in summary
 
 
 async def test_compress_formats_structured_context_with_defaults(
     monkeypatch
 ):
     bot = make_bot()
-    generate_json = AsyncMock(return_value=AssistantMessage("assistant", [TextContent(
-        json.dumps({"user_intent": "完成接口", "context": "keep details"}),
-    )]))
+    generate_json = AsyncMock(return_value=AssistantMessage("assistant", [
+        TextContent('{"user_intent": "earlier draft"}'),
+        ReasoningContent("private reasoning"),
+        TextContent(json.dumps({"user_intent": "完成接口", "context": "keep details"})),
+    ]))
     monkeypatch.setattr(bot.llm, "generate_json", generate_json)
 
     result = await bot.compress(
@@ -657,16 +694,34 @@ async def test_compress_formats_structured_context_with_defaults(
     assert "<user_intent>\n完成接口\n</user_intent>" in summary
     assert "<context>\nkeep details\n</context>" in summary
     assert "<decisions>" not in summary and "<unresolved>" not in summary
+    assert "earlier draft" not in summary and "private reasoning" not in summary
 
 
-@pytest.mark.parametrize("history", [
-    [],
-    [AliraUserMessage(content=[ImageContent(ImageSource(type="url", url="https://example.com/image.png"))])],
-])
-async def test_compress_rejects_history_without_text(monkeypatch, history):
+async def test_compress_accepts_image_only_history(monkeypatch):
+    bot = make_bot()
+    generate = AsyncMock(return_value=AssistantMessage("assistant", [TextContent("image summary")]))
+    monkeypatch.setattr(bot.llm, "generate", generate)
+    image = ImageContent(ImageSource(type="url", url="https://example.com/image.png"))
+    result = await bot.compress([AliraUserMessage(content=[image])])
+    assert generate.await_args.kwargs["messages"][1].content[0] is image
+    assert "image summary" in result.content[0].text
+
+
+async def test_compress_rejects_empty_history(monkeypatch):
     bot = make_bot()
     generate = AsyncMock()
     monkeypatch.setattr(bot.llm, "generate", generate)
-    with pytest.raises(ValueError, match="text to compress"):
-        await bot.compress(history)
+    with pytest.raises(ValueError, match="must not be empty"):
+        await bot.compress([])
     generate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("schema", [None, CompressedContext])
+async def test_compress_clears_previous_completion_on_failure(monkeypatch, schema):
+    bot = make_bot()
+    bot.last_completed_message = AliraAssistantMessage(content=[TextContent("stale")])
+    failure = AsyncMock(side_effect=RuntimeError("provider failed"))
+    monkeypatch.setattr(bot.llm, "generate" if schema is None else "generate_json", failure)
+    with pytest.raises(RuntimeError, match="provider failed"):
+        await bot.compress([AliraUserMessage(content=[TextContent("history")])], compress_schema=schema)
+    assert bot.get_last_completed_message() is None

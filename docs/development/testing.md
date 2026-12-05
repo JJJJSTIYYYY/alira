@@ -73,4 +73,4 @@ uv build
 .venv/bin/python benchmarks/image_normalization.py --image docs/image/alira-icon.png --normalize-to-px 512
 ```
 
-该脚本先直接压缩一次，再通过 `computer.compute` 调度相同压缩函数一次，两次写入独立临时文件，避免规范化缓存命中。只输出图片元数据及耗时，校验两份压缩结果相同，不输出图片内容。进程和 Pillow 插件预热单独计时；调度与 IPC 开销取调度总耗时减去子进程内实际压缩耗时，避免将两次压缩本身的运行波动全部计入调度。
+该脚本先直接压缩一次，再通过 `computer.compute` 调度相同压缩函数一次，两次写入独立临时文件，避免规范化缓存命中。只输出图片元数据及耗时，校验两份压缩结果相同，不输出图片内容。脚本直接导入 Agent 的 `src/helper/image_helper.py` 中的同步图片处理函数，避免启动子进程时加载消息模型等业务依赖。进程和常见格式读写模块的准备单独计时，使用 `Image.preinit()`，不主动初始化全部 Pillow 格式插件。正式的异步 `load_image` 同样调度该模块内的同步函数，Pillow 在实际压缩时按需加载，缓存命中不依赖 Pillow。调度与 IPC 开销取调度总耗时减去子进程内实际压缩耗时，避免将两次压缩本身的运行波动全部计入调度。

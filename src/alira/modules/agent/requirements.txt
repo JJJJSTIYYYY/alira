@@ -1,5 +1,5 @@
 httpx[socks]>=0.28.1
 inflect>=7.5.0
-my-llm-py[all]>=2.3.0
+my-llm-py[all]>=2.3.3
 pydantic>=2.12
 pillow>=12.0
