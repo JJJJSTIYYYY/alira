@@ -11,7 +11,7 @@ from apixis import close_core
 from apixis.core.graph import NodeGraph
 
 from alira.kernel import auto_init
-from alira.kernel.comlink import ApixisCore
+from alira.kernel.comlink import ComlinkBus
 from alira.kernel.lifespan import AutoInit
 from alira.kernel.lifespan.resource_cleaner import ResourceCleaner
 from alira.kernel.module import ModuleManager
@@ -83,7 +83,7 @@ async def core_lifecycle(auto_init_factory):
 
     registry = auto_init_factory()
     registry.register(logger)
-    registry.register(ApixisCore())
+    registry.register(ComlinkBus())
     try:
         yield registry
     finally:
@@ -128,7 +128,7 @@ async def cleanup_event_runtime(event_runtime_capacity, monkeypatch):
 
         monkeypatch.setattr(tool_module.ToolManager, "__init__", track_manager)
     baseline = asyncio.all_tasks()
-    await ApixisCore().start()
+    await ComlinkBus().start()
     try:
         yield
     finally:

@@ -12,7 +12,7 @@ from alira.shared.logger import logger
 def initialize() -> None:
     """Register kernel-owned singletons in their required startup order.
 
-    Registers Logger, Computer, ApixisCore, ResourceCleaner and ModuleManager.
+    Registers Logger, Computer, ComlinkBus, ResourceCleaner and ModuleManager.
     Registration is idempotent by service identity and does not invoke start hooks.
     Applications normally enter lifespan instead of calling hooks individually.
     """

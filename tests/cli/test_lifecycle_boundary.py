@@ -107,7 +107,7 @@ class NoApplicationImports(importlib.abc.MetaPathFinder):
         if fullname == "alira.cli.application" or fullname == "alira.modules" or fullname.startswith(("alira.modules.", "cli_modules")):
             raise AssertionError("management imported application or module code: " + fullname)
 sys.meta_path.insert(0, NoApplicationImports())
-from alira.kernel.comlink import ApixisCore
+from alira.kernel.comlink import ComlinkBus
 from alira.kernel.lifespan import AutoInit, ResourceCleaner, auto_init, resource_cleaner
 from alira.shared.logger import Logger
 from alira.kernel.module import ModuleManager, module_manager
@@ -117,7 +117,7 @@ send2trash.send2trash = lambda path: shutil.move(path, Path({str(trash)!r}) / Pa
 
 def forbidden(*args, **kwargs):
     raise AssertionError("management entered the kernel lifecycle")
-for service in (AutoInit, ApixisCore, ResourceCleaner, Logger, ModuleManager):
+for service in (AutoInit, ComlinkBus, ResourceCleaner, Logger, ModuleManager):
     service.start = forbidden
     service.stop = forbidden
 AutoInit.register = forbidden

@@ -128,7 +128,7 @@ async def test_process_signals_stop_web_before_core(tmp_path, exit_signal):
         process.send_signal(getattr(signal, exit_signal))
         out, err = await asyncio.to_thread(process.communicate, timeout=5)
         assert process.returncode == (130 if exit_signal == "SIGINT" else 0), err
-        assert out.index("Finished server process") < out.index("Stopping: ApixisCore")
+        assert out.index("Finished server process") < out.index("Stopping: ComlinkBus")
         assert "Traceback" not in err
         logs = "".join(
             path.read_text() for path in (home / ".alira").glob("logs/ALIRA/*.log")

@@ -1,5 +1,8 @@
 """Plugins communicate through the kernel using the real Apixis event runtime."""
 
+# ruff: noqa: S102 -- Fixed test sources emulate independent module repositories.
+
+from importlib import import_module
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call
 
@@ -8,7 +11,7 @@ import pytest
 from alira.kernel.comlink import (
     VERSION,
     ApixEvent,
-    ApixisCore,
+    ComlinkBus,
     ComlinkData,
     bus,
     method_comlink,
@@ -23,6 +26,7 @@ def comlink_manager(module_manager_factory, monkeypatch):
     manager = module_manager_factory(directory.parent)
     manager.register(BaseModule(directory.name, "1"))
     monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
+    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
     return manager
 
 
@@ -42,7 +46,7 @@ async def test_lifecycle_delegates_to_apixis(monkeypatch):
     monkeypatch.setattr(apixis, "close_core", close)
     monkeypatch.setattr(apixis, "start_core", start)
     monkeypatch.setattr(apixis, "stop_core", stop)
-    core = ApixisCore()
+    core = ComlinkBus()
     await core.start()
     await core.stop()
     assert lifecycle.mock_calls == [
@@ -60,18 +64,12 @@ async def test_lifecycle_delegates_to_apixis(monkeypatch):
 @pytest.mark.parametrize(
     "name",
     [
-        "subscribe",
-        "unsubscribe",
-        "post_event",
-        "post_and_wait",
-        "expect_event",
-        "wait_event",
         "get_handler_meta",
         "is_registered",
         "get_event_runtime_status",
     ],
 )
-def test_communication_interfaces_keep_upstream_signatures(name):
+def test_readonly_interfaces_remain_upstream_aliases(name):
     import apixis
 
     assert getattr(bus, name) is getattr(apixis, name)
@@ -86,7 +84,7 @@ async def test_stop_closes_even_when_consumption_stop_fails(monkeypatch):
     )
     monkeypatch.setattr(apixis, "close_core", close)
     with pytest.raises(RuntimeError, match="stop failed"):
-        await ApixisCore().stop()
+        await ComlinkBus().stop()
     close.assert_awaited_once_with()
 
 
@@ -95,7 +93,7 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
     debug = Mock()
     monkeypatch.setattr("alira.kernel.comlink.decorator.logger.debug", debug)
 
-    @bus.subscribe("kernel.compute.entry", group="comlink-decorator")
+    @bus.subscribe("compute.entry", module="kernel")
     async def modify_entry(event: ApixEvent):
         assert isinstance(event.context, ComlinkData)
         assert event.context.point == "entry"
@@ -103,7 +101,7 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
         event.context.args = (event.context.args[0] + 1,)
         event.context.kwargs["factor"] = 3
 
-    @bus.subscribe("kernel.compute.exit", group="comlink-decorator")
+    @bus.subscribe("compute.exit", module="kernel")
     async def modify_exit(event: ApixEvent):
         assert event.context.point == "exit"
         calls.append(("exit", event.context.returns))
@@ -116,7 +114,7 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
     try:
         assert await compute(1) == 12
     finally:
-        bus.unsubscribe(group="comlink-decorator")
+        bus.unsubscribe()
 
     assert calls == [("entry", (1,), {}), ("exit", 6)]
     assert debug.call_args_list == [
@@ -128,13 +126,13 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
 async def test_comlink_entry_refuse_returns_without_calling_function():
     calls = []
 
-    @bus.subscribe("kernel.refused.entry", group="comlink-decorator")
+    @bus.subscribe("refused.entry", module="kernel")
     async def refuse_entry(event: ApixEvent):
         calls.append("entry")
         event.context.refuse = True
         event.context.returns = "refused"
 
-    @bus.subscribe("kernel.refused.exit", group="comlink-decorator")
+    @bus.subscribe("refused.exit", module="kernel")
     async def record_exit(event: ApixEvent):
         calls.append("exit")
 
@@ -146,7 +144,7 @@ async def test_comlink_entry_refuse_returns_without_calling_function():
     try:
         assert await refused() == "refused"
     finally:
-        bus.unsubscribe(group="comlink-decorator")
+        bus.unsubscribe()
 
     assert calls == ["entry"]
 
@@ -154,11 +152,11 @@ async def test_comlink_entry_refuse_returns_without_calling_function():
 async def test_comlink_extension_points_run_only_where_selected():
     calls = []
 
-    @bus.subscribe("kernel.entry_only.entry", group="comlink-decorator")
+    @bus.subscribe("entry_only.entry", module="kernel")
     async def record_entry(event: ApixEvent):
         calls.append(("entry", event.context.args))
 
-    @bus.subscribe("kernel.exit_only.exit", group="comlink-decorator")
+    @bus.subscribe("exit_only.exit", module="kernel")
     async def record_exit(event: ApixEvent):
         calls.append(("exit", event.context.returns))
 
@@ -174,17 +172,17 @@ async def test_comlink_extension_points_run_only_where_selected():
         assert await entry_only(1) == 1
         assert await exit_only(2) == 2
     finally:
-        bus.unsubscribe(group="comlink-decorator")
+        bus.unsubscribe()
 
     assert calls == [("entry", (1,)), ("exit", 2)]
 
 
 async def test_comlink_uses_named_extension_events():
-    @bus.subscribe("kernel.named.entry", group="comlink-decorator")
+    @bus.subscribe("named.entry", module="kernel")
     async def modify_entry(event: ApixEvent):
         event.context.args = (event.context.args[0] + 1,)
 
-    @bus.subscribe("kernel.named.exit", group="comlink-decorator")
+    @bus.subscribe("named.exit", module="kernel")
     async def modify_exit(event: ApixEvent):
         event.context.returns *= 2
 
@@ -195,7 +193,7 @@ async def test_comlink_uses_named_extension_events():
     try:
         assert await calculate(1) == 4
     finally:
-        bus.unsubscribe(group="comlink-decorator")
+        bus.unsubscribe()
 
 
 async def test_comlink_preserves_function_metadata():
@@ -210,7 +208,7 @@ async def test_comlink_preserves_function_metadata():
 
 
 async def test_comlink_rejects_replaced_event_context():
-    @bus.subscribe("kernel.replaced.entry", group="comlink-decorator")
+    @bus.subscribe("replaced.entry", module="kernel")
     async def replace_context(event: ApixEvent):
         event.context = None
 
@@ -222,7 +220,7 @@ async def test_comlink_rejects_replaced_event_context():
         with pytest.raises(TypeError, match="unexpected type"):
             await replaced()
     finally:
-        bus.unsubscribe(group="comlink-decorator")
+        bus.unsubscribe()
 
 
 def test_comlink_validates_extension_point_and_async_function():
@@ -267,9 +265,48 @@ async def test_comlink_rejects_unowned_source_before_dispatch(tmp_path, monkeypa
     dispatch.assert_not_awaited()
 
 
-async def test_comlink_unwraps_decorators_from_outside_the_owning_repository(
-    tmp_path,
+@pytest.mark.parametrize("definition", ["other", "library"])
+async def test_comlink_ownership_follows_the_decorating_module(
+    definition, module_manager_factory, monkeypatch, tmp_path
 ):
+    manager = module_manager_factory(tmp_path)
+    manager.register(BaseModule("owner", "1"))
+    manager.register(BaseModule("other", "1"))
+    monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
+    events = []
+
+    @bus.subscribe("operation.entry", module="owner")
+    async def record(event: ApixEvent):
+        events.append(event.event_name)
+
+    filename = (
+        tmp_path / "other" / "module.py"
+        if definition == "other"
+        else tmp_path / "library.py"
+    )
+    namespace = {}
+    exec(
+        compile("async def operation():\n    return 'ready'\n", str(filename), "exec"),
+        namespace,
+    )
+    decorating = {"operation": namespace["operation"]}
+    exec(
+        compile(
+            "from alira.kernel.comlink import method_comlink\n"
+            "decorated = method_comlink('entry')(operation)\n",
+            str(tmp_path / "owner" / "main.py"),
+            "exec",
+        ),
+        decorating,
+    )
+    try:
+        assert await decorating["decorated"]() == "ready"
+    finally:
+        bus.unsubscribe()
+    assert events == ["owner.operation.entry"]
+
+
+async def test_comlink_stacks_with_decorators_from_outside_the_repository(tmp_path):
     namespace = {}
     exec(
         compile(
@@ -286,7 +323,7 @@ async def test_comlink_unwraps_decorators_from_outside_the_owning_repository(
     )
     events = []
 
-    @bus.subscribe("kernel.operation.entry", group="comlink-decorator")
+    @bus.subscribe("operation.entry", module="kernel")
     async def record(event: ApixEvent):
         events.append(event.event_name)
 
@@ -298,7 +335,7 @@ async def test_comlink_unwraps_decorators_from_outside_the_owning_repository(
     try:
         assert await operation() == "ready"
     finally:
-        bus.unsubscribe(group="comlink-decorator")
+        bus.unsubscribe()
     assert events == ["kernel.operation.entry"]
 
 
@@ -308,7 +345,7 @@ async def test_comlink_logs_extension_handler_failure(monkeypatch):
     monkeypatch.setattr("alira.kernel.comlink.decorator.logger.warning", warning)
     monkeypatch.setattr("alira.kernel.comlink.decorator.logger.debug", debug)
 
-    @bus.subscribe("kernel.operation.entry", group="comlink-decorator")
+    @bus.subscribe("operation.entry", module="kernel")
     async def broken_entry(event: ApixEvent):
         raise ValueError("broken extension")
 
@@ -319,7 +356,7 @@ async def test_comlink_logs_extension_handler_failure(monkeypatch):
     try:
         assert await operation() == "unused"
     finally:
-        bus.unsubscribe(group="comlink-decorator")
+        bus.unsubscribe()
 
     warning.assert_called_once()
     error = warning.call_args.args[0]

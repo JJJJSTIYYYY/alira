@@ -1,6 +1,6 @@
 """Kernel lifecycle services and module management APIs."""
 
-from alira.kernel.comlink import ApixisCore, bus
+from alira.kernel.comlink import ComlinkBus, bus
 from alira.kernel.initialize import lifespan
 from alira.kernel.lifespan import (
     AutoInit,
@@ -20,9 +20,9 @@ from alira.kernel.module import (
 )
 
 __all__ = [
-    "ApixisCore",
     "AutoInit",
     "BaseModule",
+    "ComlinkBus",
     "DependencyError",
     "DependencyInfo",
     "LifecycleService",

@@ -28,6 +28,7 @@ uv pip install --python .venv/bin/python -r tests/requirements.txt
 ```bash
 .venv/bin/python -m pytest -q tests/kernel/module/test_module_manager.py
 .venv/bin/python -m pytest -q tests/kernel/module/test_module_manager.py -k remove
+.venv/bin/python -m pytest -q tests/modules/agent/src/core/loop tests/modules/agent/src/sdk tests/modules/agent/src/shared
 ```
 
 独立 CLI 与故障注入测试：

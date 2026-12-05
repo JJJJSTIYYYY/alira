@@ -1,12 +1,14 @@
 """Decorator-based extension points for asynchronous module callables.
 
-Event ownership follows source locations recorded by runtime module discovery.
+Event ownership follows the source file that applies the decorator, matched
+against source locations recorded by runtime module discovery.
 """
 
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import wraps
-from inspect import getfile, iscoroutinefunction, unwrap
+from inspect import iscoroutinefunction
 from pathlib import Path
 from typing import Any, Literal
 
@@ -86,17 +88,19 @@ def method_comlink(
     Raises:
         ValueError: If ``extension_point`` is unsupported.
         TypeError: If the decorated object is not an async function.
-        ModuleLoadError: On invocation, the function's source is not owned by a
+        ModuleLoadError: On invocation, the decorator's source is not owned by a
             registered module. Discovery must complete before calling the function.
 
     Notes:
-        The first invocation binds event names to the module owning the original
-        function's source file, using runtime-registered repository locations.
-        Nested repositories use the innermost owner; cross-module callers do not
-        change ownership. Decorators preserving __wrapped__ are unwrapped for this
-        lookup. No fixed source directory or Python package prefix is required.
-        Binding is deferred so functions may be decorated in main.py before their
-        module instance is registered and invoked during startup or shutdown.
+        The first invocation binds event names to the module owning the source
+        file that applies this decorator, using runtime-registered repository
+        locations. Ownership follows the ``@method_comlink`` line, not the
+        decorated function's definition, so decorating a function imported from
+        another repository binds the decorating module. Nested repositories use
+        the innermost owner; later callers do not change ownership. No fixed
+        source directory or Python package prefix is required. Binding is
+        deferred so functions may be decorated in main.py before their module
+        instance is registered and invoked during startup or shutdown.
     """
     if extension_point not in ("entry", "exit", "both"):
         raise ValueError(
@@ -112,7 +116,7 @@ def method_comlink(
                 f"method_comlink can only decorate async functions, got {func!r}."
             )
 
-        source = Path(getfile(unwrap(func))).resolve()
+        source = Path(sys._getframe(1).f_code.co_filename).resolve()
         events: tuple[str, str] | None = None
 
         @wraps(func)

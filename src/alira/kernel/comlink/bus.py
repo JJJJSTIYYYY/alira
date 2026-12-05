@@ -1,117 +1,239 @@
-"""Kernel-owned Apixis lifecycle and event communication facade."""
+"""Module-scoped communication over the kernel-owned Apixis runtime."""
+
+import sys
+from collections.abc import Callable, Coroutine
+from contextlib import AbstractAsyncContextManager
+from typing import Any, Literal
 
 import apixis
 
+from alira.kernel.module import module_manager
 
-class ApixisCore:
-    """Kernel lifecycle service exposing Apixis 3.0.0 communication APIs.
 
-    Import bus and event types from ``alira.kernel.comlink``. The kernel
-    starts this service before modules and stops it afterwards. Instances share
-    Apixis's process-global runtime; constructing another instance creates no
-    isolated bus and starts no background services.
+def _patterns(
+    module: str, names: str | list[str] | set[str],
+) -> str | list[str] | set[str]:
+    """Qualify patterns while preserving the upstream input/result shape."""
+    if isinstance(names, str):
+        return f"{module}.{names}"
+    return type(names)(f"{module}.{name}" for name in names)
 
-    Communication methods:
-        subscribe(*event_names, **options): Register a handler for case-sensitive
-            event-name/glob patterns. Handler names are process-global; use a
-            module-specific name and group, and register during startup.
-        unsubscribe(handler_name=None, *, group=None, missing_ok=True): Remove
-            one named handler or an exact group. Supply exactly one selector.
-            Already captured dispatch chains retain their handler references.
-        post_event(*, event_type=EventType.DEFAULT, event_name, context=None):
-            Publish an event, waiting for queue admission rather than processing.
-        post_and_wait(*, event_type=EventType.DEFAULT, event_name, context=None,
-            time_out=None): Publish and wait for this exact
-            event's foreground processing, correlated by event_id. Inspect the
-            returned event's has_error/error_stack for handler failures. Background
-            handlers and events published by handlers are not awaited. A timeout
-            or cancellation does not retract admitted events or stop their handlers.
-        expect_event(event_name, *, point="received", filter=None, predicate=None,
-            time_out=None): Async context manager registering
-            listeners before the body executes. Publish inside it, then call
-            waiter.wait(). Replies received before wait() are retained.
-        wait_event(event_name, **wait_options): Register and immediately wait.
-            Registration begins when this coroutine executes, not when it is
-            constructed or scheduled; use expect_event to register before publishing.
-        get_handler_meta(handler_name): Return an independent metadata snapshot
-            of the registered handler, or None.
-        is_registered(handler_name): Return whether that handler name is registered.
-        get_event_runtime_status(): Read an immutable runtime status snapshot on
-            the owning loop without creating or starting the core.
 
-    Wait options:
-        point selects receipt before ordinary foreground handlers or processing
-        after them; background handlers are not awaited. A string pattern returns
-        one ApixEvent; a list/set returns a pattern/event mapping after all patterns
-        match. filter excludes glob matches; predicate synchronously tests event
-        contents on the owner loop and fails the wait if it raises.
-        time_out is seconds or None for no deadline. expect_event fixes its
-        deadline at registration; waiter.wait() preserves it. post_and_wait bounds
-        queue admission and processing together. Timeout raises TimeoutError.
-        Core closure or cancellation of a matching event returns None. Completion,
-        timeout, cancellation and context exit release listeners. Use an outer
-        asyncio.timeout to limit an entire request/reply flow.
+class ComlinkBus:
+    """Own event namespaces and subscription groups over the shared core.
 
-    Notes:
-        Communication methods are direct Apixis aliases, retaining upstream
-        signatures, defaults and docstrings. Create, register, publish and wait
-        on the shared asyncio loop. The kernel starts the core before modules
-        register subscriptions or compile graphs. Remove module subscription
-        groups and stop owned tasks before kernel shutdown.
+    Publishing prefixes local event names with the module owning the call's
+    source file. subscribe prefixes patterns with the explicit source module
+    and groups registrations by the module owning the subscription call site.
+    Runtime-registered repository paths determine ownership, including external
+    and nested modules; Python package names and callback definitions do not.
+    Unregistered publishers/subscribers raise ModuleLoadError before dispatch.
 
-    Example:
-        import asyncio
-        from uuid import uuid4
-
-        from alira.kernel.comlink import EventType, bus
-
-        reply_name = f"example.reply.{uuid4().hex}"
-        async with asyncio.timeout(30):
-            async with bus.expect_event(reply_name) as waiter:
-                await bus.post_event(
-                    event_type=EventType.TRANSIENT,
-                    event_name="example.request",
-                    context={"reply_to": reply_name},
-                )
-                response = await waiter.wait()
+    Publishing methods resolve ownership synchronously before returning their
+    coroutine, preserving the call site through create_task or delayed awaiting.
+    No caller frame is retained. ModuleRegistry owns the bounded source-path
+    LRU and invalidates it when registered source locations change. Constructing
+    this facade starts nothing and creates no isolated runtime. The kernel
+    starts the core before module startup and closes it after module shutdown.
     """
 
-    subscribe = staticmethod(apixis.subscribe)
-    unsubscribe = staticmethod(apixis.unsubscribe)
-    post_event = staticmethod(apixis.post_event)
-    post_and_wait = staticmethod(apixis.post_and_wait)
-    expect_event = staticmethod(apixis.expect_event)
-    wait_event = staticmethod(apixis.wait_event)
+    def subscribe[Handler: apixis.EventHandlerFunc](
+        self,
+        *event_names: str,
+        module: str,
+        name: str | None = None,
+        exist_ok: bool = True,
+        priority: float | None = None,
+        between_handlers: tuple[str | None, str | None] | None = None,
+        filter_event: list[str] | None = None,
+        stop_when_error: bool | None = None,
+        time_out: float | None = None,
+        background: bool | None = None,
+        on_accepted: apixis.EventHandlerFunc | None = None,
+        on_has_error: apixis.EventHandlerFunc | None = None,
+        on_error: apixis.EventHandlerErrorFunc | None = None,
+        on_cancelled: apixis.EventHandlerFunc | None = None,
+    ) -> Callable[[Handler], Handler]:
+        """Register a handler and return it unchanged, using the caller's group.
+
+        Args:
+            event_names: Local case-sensitive event patterns.
+            module: Publisher module name/glob, e.g. "agent" or "*". Each
+                pattern and filter_event becomes module.pattern.
+            name: Global handler name; defaults to the callback name.
+            exist_ok: Allow replacing an existing handler with the same name.
+            priority: Higher values run first; exclusive with between_handlers.
+            between_handlers: Existing global handler names defining placement.
+            filter_event: Local exclusion patterns, qualified with module.
+            stop_when_error: Upstream preceding-error dispatch policy.
+            time_out: Per-handler/callback execution timeout, not an event TTL.
+            background: Do not await this handler during foreground completion.
+            on_accepted: Callback for an already accepted event.
+            on_has_error: Callback for preceding handler failures.
+            on_error: Callback for this handler's failure.
+            on_cancelled: Callback for cancellation cleanup.
+
+        The call site's registered module name is always the group; group is
+        not accepted. Register during startup after discovery. Names remain
+        globally unique across groups. Already captured dispatch chains survive
+        unregistration. Apixis validation and registration errors propagate.
+        """
+        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        return apixis.subscribe(
+            *(f"{module}.{event_name}" for event_name in event_names),
+            name=name, exist_ok=exist_ok, priority=priority,
+            between_handlers=between_handlers,
+            filter_event=(
+                [f"{module}.{pattern}" for pattern in filter_event]
+                if filter_event is not None else None
+            ),
+            stop_when_error=stop_when_error, time_out=time_out,
+            background=background, group=owner, on_accepted=on_accepted,
+            on_has_error=on_has_error, on_error=on_error, on_cancelled=on_cancelled,
+        )
+
+    def unsubscribe(
+        self, handler_name: str | None = None, *, missing_ok: bool = True,
+    ) -> None:
+        """Remove one global handler name, or this caller's whole module group.
+
+        Args:
+            handler_name: Exact registration name. None removes subscriptions
+                grouped under the call site's registered module name.
+            missing_ok: Ignore missing registrations/groups; otherwise propagate
+                Apixis's EventHandlerNotRegisteredError.
+
+        group cannot be supplied. Removal is synchronous and does not stop
+        admitted work or temporary expect_event/wait_event listeners. Modules
+        must cancel/join their own tasks during shutdown.
+        """
+        if handler_name is None:
+            owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+            apixis.unsubscribe(group=owner, missing_ok=missing_ok)
+        else:
+            apixis.unsubscribe(handler_name, missing_ok=missing_ok)
+
+    def post_event(
+        self, *, event_type: apixis.EventType = apixis.EventType.DEFAULT,
+        event_name: str, context: Any = None,
+    ) -> Coroutine[Any, Any, None]:
+        """Publish caller_module.event_name, awaiting queue admission only.
+
+        Args:
+            event_type: Apixis event category.
+            event_name: Local name without the publishing module prefix.
+            context: Business payload, forwarded unchanged.
+
+        Ownership is resolved at this call, before the returned coroutine runs.
+        Unregistered source raises ModuleLoadError synchronously. Awaiting does
+        not confirm processing/persistence. Admission and cancellation errors
+        propagate without automatic retries.
+        """
+        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        return apixis.post_event(
+            event_type=event_type, event_name=f"{owner}.{event_name}", context=context,
+        )
+
+    def post_and_wait(
+        self, *, event_type: apixis.EventType = apixis.EventType.DEFAULT,
+        event_name: str, context: Any = None, time_out: float | None = None,
+    ) -> Coroutine[Any, Any, apixis.ApixEvent | None]:
+        """Publish caller_module.event_name and await its foreground handlers.
+
+        Args:
+            event_type: Apixis event category.
+            event_name: Local name, automatically prefixed at this call site.
+            context: Business payload, forwarded unchanged.
+            time_out: Admission/foreground processing deadline; None waits
+                indefinitely. Expiry raises TimeoutError.
+
+        The result retains its fully qualified name and error_stack; inspect
+        has_error rather than treating completion as business success. Returns
+        None for cancelled admitted work/core closure. Background handlers and
+        events emitted by handlers are not awaited. Cancellation/timeout does
+        not retract admitted work or stop its handlers. Unregistered source
+        raises ModuleLoadError before creating the coroutine.
+        """
+        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        return apixis.post_and_wait(
+            event_type=event_type, event_name=f"{owner}.{event_name}",
+            context=context, time_out=time_out,
+        )
+
+    def expect_event(
+        self, event_name: str | list[str] | set[str], *, module: str,
+        point: Literal["received", "processed"] = "received",
+        filter: list[str] | str | None = None,
+        predicate: apixis.EventPredicate | None = None,
+        time_out: float | None = None,
+    ) -> AbstractAsyncContextManager[apixis.EventWaiter]:
+        """Prepare a temporary waiter for source-module event patterns.
+
+        Args:
+            event_name: Local pattern or list/set of patterns to await together.
+            module: Source module name/glob, also applied to filter patterns.
+            point: Observe before handlers (received) or after foreground
+                processing (processed), without waiting for background work.
+            filter: Local exclusion pattern or list of exclusion patterns.
+            predicate: Synchronous filter receiving fully qualified events.
+            time_out: Deadline from context entry, including work before wait().
+
+        Context entry registers before its body; construction does not register.
+        Call waiter.wait() inside it. A string yields one event; a collection
+        yields a mapping keyed by fully qualified patterns. Apixis owns these
+        temporary listeners and releases them on completion, exit, timeout or
+        cancellation. Module-group unsubscribe does not replace that cleanup.
+        None results, TimeoutError and cancellation retain upstream semantics.
+        """
+        return apixis.expect_event(
+            _patterns(module, event_name), point=point,
+            filter=_patterns(module, filter) if filter is not None else None,
+            predicate=predicate, time_out=time_out,
+        )
+
+    def wait_event(
+        self, event_name: str | list[str] | set[str], *, module: str,
+        point: Literal["received", "processed"] = "received",
+        filter: list[str] | str | None = None,
+        predicate: apixis.EventPredicate | None = None,
+        time_out: float | None = None,
+    ) -> Coroutine[Any, Any, apixis.ApixEvent | dict[str, apixis.ApixEvent] | None]:
+        """Await source-module events when the returned coroutine executes.
+
+        Args/results follow expect_event. Constructing or scheduling this
+        coroutine does not guarantee registration readiness or replay past
+        events; use expect_event when registration must precede publication.
+        Patterns/exclusions are qualified with module; collection results keep
+        fully qualified keys. Timeout starts at registration. Apixis releases
+        temporary listeners and lends a managed dispatch permit while waiting.
+        """
+        return apixis.wait_event(
+            _patterns(module, event_name), point=point,
+            filter=_patterns(module, filter) if filter is not None else None,
+            predicate=predicate, time_out=time_out,
+        )
+
     get_handler_meta = staticmethod(apixis.get_handler_meta)
     is_registered = staticmethod(apixis.is_registered)
     get_event_runtime_status = staticmethod(apixis.get_event_runtime_status)
 
     async def start(self) -> None:
-        """Create and start the shared event core on the owning asyncio loop.
+        """Create/start the shared core on its owner loop before module startup.
 
-        Returns:
-            None after Apixis reaches CoreState.RUNNING. This does not wait for
-            queued events to finish. Repeated starts preserve the live core and
-            its subscriptions; starting after stop creates a fresh core.
-
-        Raises:
-            Exception: An upstream startup or owner-loop error, without translation.
+        Returns after RUNNING. Repeated starts preserve the live core and its
+        subscriptions; a start after stop creates a fresh core. Upstream errors
+        propagate. No module discovery is performed here.
         """
         apixis.create_core()
         await apixis.start_core()
 
     async def stop(self) -> None:
-        """Stop consumption and permanently close the shared event core.
+        """Stop consumption and close the core after module-owned cleanup.
 
-        Returns:
-            None after Apixis reaches CoreState.CLOSED, with queued events
-            discarded, active event work cancelled and subscriptions released.
-            Safe before creation and on repeated calls. Use the owning loop.
-
-        Notes:
-            Modules must stop owned tasks and unregister handlers beforehand.
-            Close is attempted even if stopping consumption fails.
-            Upstream shutdown and owner-loop errors propagate without translation.
+        Returns after queued work is discarded, admitted work is cancelled and
+        subscriptions are released. Safe before creation/on repeated calls.
+        Close is attempted even when stopping consumption fails. Modules must
+        finish their own cleanup first; upstream lifecycle errors propagate.
         """
         try:
             await apixis.stop_core()
@@ -119,8 +241,8 @@ class ApixisCore:
             await apixis.close_core()
 
     def get_version(self) -> str:
-        """Return the installed Apixis version string without starting the core."""
+        """Return the installed Apixis version without creating a core."""
         return apixis.VERSION
 
 
-bus = ApixisCore()
+bus = ComlinkBus()

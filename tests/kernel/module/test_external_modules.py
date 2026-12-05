@@ -8,8 +8,8 @@ from uuid import uuid4
 
 import pytest
 
-from alira.kernel.comlink import ApixEvent, bus
-from alira.kernel.module import DependencyError
+from alira.kernel.comlink import ApixEvent, subscribe, unsubscribe
+from alira.kernel.module import BaseModule, DependencyError
 
 
 @pytest.fixture
@@ -95,6 +95,21 @@ async def test_external_requirements_have_the_same_static_and_runtime_base(
     )
 
 
+async def test_discovery_replaces_cached_parent_with_actual_external_owner(
+    external_manager, tmp_path,
+):
+    manager = external_manager
+    parent = tmp_path / "parent-repository"
+    child = repository(parent / "child-repository", "child")
+    manager._registry.register(BaseModule("parent", "1"), directory=parent)
+    source = child / "src" / "worker.py"
+    assert manager.module_name_for_path(source) == "parent"
+
+    await manager.add(str(child), no_sync=True)
+    manager.discover()
+    assert manager.module_name_for_path(source) == "child"
+
+
 @pytest.mark.parametrize("nested", [False, True])
 async def test_comlink_uses_discovered_source_ownership_during_startup(
     external_manager, tmp_path, monkeypatch, nested
@@ -136,7 +151,7 @@ async def test_comlink_uses_discovered_source_ownership_during_startup(
     monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
     events = []
 
-    @bus.subscribe("*.compute.*", group="external-comlink")
+    @subscribe("*.compute.*", group="external-comlink")
     async def record(event: ApixEvent):
         events.append(event.event_name)
 
@@ -158,7 +173,7 @@ async def test_comlink_uses_discovered_source_ownership_during_startup(
         ]
     finally:
         await manager.stop()
-        bus.unsubscribe(group="external-comlink")
+        unsubscribe(group="external-comlink")
 
 
 async def test_remove_keeps_external_git_repository(external_manager, tmp_path):

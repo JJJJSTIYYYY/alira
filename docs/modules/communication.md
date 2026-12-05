@@ -5,26 +5,34 @@
 ## 入口与运行时归属
 
 模块统一从 `alira.kernel.comlink` 导入 `bus`、`ApixEvent`、`EventType` 以及公开 Apixis 能力。
-`bus` 的通信方法是上游函数的直接别名，没有另一套参数或消息协议。
+`ComlinkBus` 为发布事件添加调用模块前缀，为订阅添加来源模块前缀和调用模块的订阅组；
+队列、调度、事件关联和等待器清理由 Apixis 提供。`bus` 是内核使用的实例。
 当前安装的 Apixis 为 3.0.0；升级依赖时应重新核对上游签名和完成语义。
 
 内核在模块启动前创建并启动共享事件核心，模块在 `startup()` 注册处理器或编译图，
-在 `shutdown()` 注销订阅、停止并等待自己的任务。构造另一个 `ApixisCore` 不会获得独立总线。
+在 `shutdown()` 注销订阅、停止并等待自己的任务。构造另一个 `ComlinkBus` 不会获得独立总线。
 本项目当前使用共享 asyncio 事件循环，模块不能在没有明确上游支持时从任意线程操作核心。
 
 ## 订阅和注销
 
-`bus.subscribe(*event_names, ...)` 是同步注册装饰器，返回原函数；它本身不启动消费者。
+`bus.subscribe(*event_names, module=..., ...)` 是同步注册装饰器，返回原函数；它本身不启动消费者。
+`module` 必填，表示事件的**来源模块**。事件名和排除模式均传模块内名称，例如在 tool 模块中订阅
+`bus.subscribe("loop.tools", module="agent")`，实际匹配 `agent.loop.tools`，订阅组自动为 `tool`。
+来源模块可以使用 glob，例如 `module="*"` 匹配多个来源。
 事件名和 glob 模式区分大小写，处理器名称在共享注册表中唯一，不因 group 不同而隔离。
+
+订阅组由 `bus.subscribe(...)` 调用处源码所属模块决定，与处理器函数定义在哪个模块无关。
+内核使用 `ModuleManager.module_name_for_path` 匹配运行时登记的真实仓库目录，嵌套仓库取最内层模块，
+支持独立仓库和符号链接，不依赖 Python 包名前缀或固定目录。源码未注册时同步抛出 `ModuleLoadError`，
+不注册订阅；应在模块发现完成后的 `startup()` 中订阅。
 
 | 选项 | 行为 |
 | --- | --- |
 | `name` | 注册名；默认取函数名。建议加模块前缀 |
 | `exist_ok=True` | 默认允许替换同名注册；需要发现意外重复时设为 `False` |
-| `group` | 精确、区分大小写的组名，默认 `"global"`；为模块自有订阅使用专属组 |
 | `priority` | 数值越大越先执行，同优先级保留注册顺序 |
 | `between_handlers` | 相对已有处理器插入；不能同时指定 `priority` |
-| `filter_event` | 从已匹配事件中排除指定 glob 模式 |
+| `filter_event` | 模块内排除模式，同样添加 `module` 前缀 |
 | `background` | 为真时不等待处理器结束就继续后续派发 |
 | `stop_when_error` | 控制已有错误时是否跳过当前核心处理函数，不等于阻止全部错误通知 |
 | `time_out` | 每个实际调用的核心函数或通知函数的执行超时；非正值或 `None` 不限制 |
@@ -33,12 +41,21 @@
 `on_accepted`、`on_has_error`、`on_error`、`on_cancelled` 是可选异步通知回调，
 执行顺序及事件接受规则由 Apixis 决定，不要将通知回调等同于业务成功确认。
 
-`bus.unsubscribe(handler_name)` 删除单个注册；`bus.unsubscribe(group=...)` 删除组。
-两种选择器必须且只能提供一种。默认 `missing_ok=True`，未知注册不报错。
+`bus.unsubscribe(handler_name)` 按全局处理器名称删除单个注册；`bus.unsubscribe()` 删除调用模块名对应的整组订阅。
+`subscribe` 和 `unsubscribe` 均不接收 `group`，调用者不能手动指定订阅组。
+默认 `missing_ok=True`，未知注册不报错；无参数注销要求调用点属于已注册模块。
 注销完成会影响后续出队事件，已经出队并捕获处理器链的事件仍可能执行原处理器。
 因此注销不能代替任务停止、资源协调和模块自有任务的等待。
+临时等待器的监听由 Apixis 单独管理，不属于这种模块订阅组；应退出等待上下文或取消并等待其任务。
 
 ## 发布与完成确认
+
+`post_event` 和 `post_and_wait` 的 `event_name` 传模块内名称；发布模块由**调用接口处的源码文件**自动识别。
+例如 agent 模块调用 `bus.post_event(event_name="loop.prepare")`，实际事件名为 `agent.loop.prepare`。
+接口不接收发布模块参数。识别规则与订阅组相同，源码未注册时同步抛出 `ModuleLoadError`。
+
+模块归属在接口调用时解析，然后返回上游协程；直接 await、延迟 await 或交给 `asyncio.create_task` 均保留原调用点。
+处理器、predicate 和返回事件看到的始终是完整事件名。业务辅助函数内部调用 bus 时，以该辅助函数的源码归属为准。
 
 | 接口 | 返回时已完成的内容 |
 | --- | --- |
@@ -65,29 +82,32 @@
 这里只给等待语法，不定义示例业务模块：
 
 ```python
-async with bus.expect_event(event_name, point="processed", time_out=30) as waiter:
+async with bus.expect_event("completed", module="worker", point="processed", time_out=30) as waiter:
     event = await waiter.wait()
 ```
 
 上下文进入即完成等待器注册，不需要额外 `sleep(0)`。如需发布请求，必须在上下文进入后发布，
 再等待回复；回复早于 `wait()` 到达也会保留。仅构造上下文对象不注册。
 
-`await bus.wait_event(event_name, ...)` 执行时注册并立即等待；仅创建该协程，或调用
+`await bus.wait_event(event_name, module=..., ...)` 执行时注册并立即等待；仅创建该协程，或调用
 `asyncio.create_task(...)`，都不能保证下条语句执行前已经注册。两个接口都不重放已经捕获处理器链的事件。
 
 | 等待参数 | 契约 |
 | --- | --- |
-| `event_name: str` | 等待一个区分大小写的 glob 模式，返回单个 event |
-| `event_name: list[str] \| set[str]` | 等所有模式首次匹配后返回按模式索引的字典；单项集合也返回字典 |
+| `module: str` | 必填的事件来源模块名或 glob；添加到所有事件名和排除模式之前 |
+| `event_name: str` | 等待一个模块内、区分大小写的 glob 模式，返回单个 event |
+| `event_name: list[str] \| set[str]` | 等所有模式首次匹配后返回以完整模式名为键的字典；单项集合也返回字典 |
 | `point="received"` | 普通前台处理器执行前观察事件 |
 | `point="processed"` | 普通前台处理器执行后观察事件；不等待后台处理器 |
-| `filter` | 排除 glob 模式，字符串或字符串列表 |
+| `filter` | 模块内排除模式，字符串或字符串列表 |
 | `predicate` | 在所属循环同步检查 event；为假则忽略，为异常则使等待失败 |
 | `time_out` | 从注册起计时；`None` 无截止，非正值立即过期 |
 
 一条事件可匹配多个重叠模式，predicate 也可能对同一事件执行多次。
 每个模式保留首次匹配结果，后来的事件不覆盖它。普通事件名无法区分同名并发请求；
 请求/回复契约应使用关联 ID、专属回复名或 predicate 匹配请求身份。
+例如 `event_name=["started", "completed"], module="worker"` 的结果键为
+`"worker.started"` 和 `"worker.completed"`。等待器的来源限定不改变其清理和注册时机。
 
 `expect_event` 的截止时间包含上下文内发布和其他工作的耗时，但不会中断整个上下文中的任意业务代码。
 `waiter.wait()` 不重置截止时间，不能向它再次传入 `time_out`。
@@ -101,8 +121,9 @@ async with bus.expect_event(event_name, point="processed", time_out=30) as waite
 ## 方法扩展点
 
 `method_comlink(extension_point, extension_name=None, time_out=None)` 用于异步函数，
-`extension_point` 为 `"entry"`、`"exit"` 或 `"both"`。内核将函数源码位置与本次运行已注册模块的真实仓库目录匹配，
-自动使用所属 `BaseModule.name` 作为事件名前缀，无需传入模块名，也不依赖固定源码目录或 Python 包名前缀。
+`extension_point` 为 `"entry"`、`"exit"` 或 `"both"`。内核将 `@method_comlink(...)` 所在源码文件与本次运行
+已注册模块的真实仓库目录匹配，自动使用所属 `BaseModule.name` 作为事件名前缀，无需传入模块名，
+也不依赖固定源码目录或 Python 包名前缀。
 它发布 `<module>.<extension_name>.entry` / `.exit`，未指定扩展名时使用被装饰函数名。
 
 ```python
@@ -115,9 +136,9 @@ async def compute(value: int) -> int:
 
 归属在首次调用时确定并固定，后续调用复用事件名。可以在 `main.py` 中提前装饰函数，
 完成模块发现后即可在 `startup()` 中调用，不必等待模块被标记为已加载。
-嵌套仓库取最内层已注册模块；其他模块调用或重导出此函数不会改变其归属。
-叠加使用 `functools.wraps` 的装饰器时，以 `__wrapped__` 指向的原函数源码确定归属。
-源码不属于任何已注册模块时，首次调用抛出 `ModuleLoadError`，不会发布事件或执行函数。
+归属由应用装饰器的位置决定：在 A 模块中装饰从 B 模块导入的函数，事件归属 A；
+被装饰函数定义在哪里、之后由谁调用都不改变归属。嵌套仓库取最内层已注册模块。
+装饰处源码不属于任何已注册模块时，首次调用抛出 `ModuleLoadError`，不会发布事件或执行函数。
 
 处理器接收 `ComlinkData`。入口可替换 `args`、`kwargs`；设置 `refuse=True` 时跳过被装饰函数，
 直接返回 `returns`。出口可替换 `returns`。这是明确允许处理器修改调用行为的扩展契约。
@@ -129,3 +150,4 @@ async def compute(value: int) -> int:
 
 实现依据：[通信 facade](../../src/alira/kernel/comlink/bus.py)、
 [扩展点](../../src/alira/kernel/comlink/decorator.py)、[接口回归测试](../../tests/kernel/test_comlink.py)。
+模块前缀与自动分组的行为测试见 [bus 回归测试](../../tests/kernel/test_bus.py)。

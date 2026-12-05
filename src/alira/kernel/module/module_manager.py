@@ -189,18 +189,12 @@ class ModuleManager:
         Notes:
             Does not discover modules, read deployment records, import entries or
             start services. Runtime discovery records each repository's real location;
-            manually registered modules use modules_dir / module.name.
+            manually registered modules use modules_dir / module.name. Each registry
+            keeps up to 16384 absolute source paths in an LRU; hits skip filesystem
+            resolution and directory traversal. Registration or source-location
+            updates invalidate the index. Failed ownership lookups are not cached.
         """
-        source = Path(path).resolve()
-        owner: tuple[str, Path] | None = None
-        for name, directory in self._registry.directories.items():
-            if source.is_relative_to(directory) and (
-                owner is None or directory.is_relative_to(owner[1])
-            ):
-                owner = name, directory
-        if owner is None:
-            raise ModuleLoadError(f"No registered module owns source file: {source}")
-        return owner[0]
+        return self._registry.module_name_for_path(path)
 
     def discover(self, *, frozen: bool = False) -> Mapping[str, BaseModule]:
         """Import main entries once and register their initialized module instances.

@@ -58,7 +58,9 @@ for name in ("COMPUTER_POOL_SIZE", "COMPUTER_KEEP_ALIVE_MS"):
 assert kernel.module_manager is import_module("alira.kernel.module").module_manager
 assert kernel.lifespan is import_module("alira.kernel.initialize").lifespan
 assert kernel.bus is comlink.bus
-assert kernel.ApixisCore is comlink.ApixisCore
+assert kernel.ComlinkBus is comlink.ComlinkBus
+assert not hasattr(kernel, "ApixisCore")
+assert not hasattr(comlink, "ApixisCore")
 assert not kernel.bus.get_event_runtime_status().initialized
 import asyncio
 asyncio.run(kernel.bus.stop())
