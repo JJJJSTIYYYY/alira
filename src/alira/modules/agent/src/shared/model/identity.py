@@ -23,3 +23,13 @@ def key(identity: AgentIdentity) -> str:
     if conversation_uid:
         return f"{conversation_uid}:{identity['id']}:{identity['platform']}"
     return f"{identity['id']}:{identity['platform']}"
+
+
+def is_valid_agent_identity(identity: AgentIdentity) -> bool:
+    """Check if the agent identity is valid."""
+    return bool(identity.get("id") and identity.get("platform"))
+
+
+def is_valid_conversation_identity(identity: ConversationIdentity) -> bool:
+    """Check if the conversation identity is valid."""
+    return bool(identity.get("id") and identity.get("platform") and identity.get("conversation_uid"))

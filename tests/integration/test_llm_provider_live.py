@@ -12,7 +12,8 @@ from alira.modules.agent.src.core.bot import (
     ModelProfile,
     ProviderProfile,
 )
-from alira.modules.agent.src.shared.model.generation import Generation, generation_context
+from alira.modules.agent.src.core.context import generation_context
+from alira.modules.agent.src.shared.model.generation import Generation
 from alira.modules.agent.src.shared.model.message import AliraUserMessage
 
 pytestmark = pytest.mark.skipif(
@@ -26,10 +27,16 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def live_generation():
-    with generation_context(Generation(identity={
-        "id": "live-test", "name": "Live Test", "platform": "test",
-        "conversation_uid": "live-conversation",
-    })):
+    with generation_context(
+        Generation(
+            identity={
+                "id": "live-test",
+                "name": "Live Test",
+                "platform": "test",
+                "conversation_uid": "live-conversation",
+            }
+        )
+    ):
         yield
 
 
@@ -71,7 +78,9 @@ async def test_live_chat(streaming, live_generation):
     )
     history = [AliraUserMessage(content=[TextContent("Reply with exactly: OK")])]
     if streaming:
-        async for event in bot.stream(history, api_key=os.environ["ALIRA_LIVE_API_KEY"]):
+        async for event in bot.stream(
+            history, api_key=os.environ["ALIRA_LIVE_API_KEY"]
+        ):
             assert isinstance(event, MessageEvent)
         assert bot.get_last_completed_message().content
     else:

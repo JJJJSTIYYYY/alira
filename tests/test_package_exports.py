@@ -11,7 +11,7 @@ import pytest
 @pytest.mark.parametrize("first_import", [
     "alira.utils.config", "alira.utils.yaml", "alira.shared.application.config",
     "alira.shared.logger", "alira.shared.type", "alira.shared.computer", "alira.kernel.module",
-    "alira.kernel.comlink", "alira.kernel.comlink.bus",
+    "alira.kernel.comlink", "alira.kernel.comlink.bus", "alira.kernel.comlink.event",
     "alira.kernel.module.discovery.catalog", "alira.kernel.module.discovery.resolution",
     "alira.kernel.module.runtime.registry", "alira.kernel.module.runtime.lifecycle",
     "alira.kernel.module.sources.archive", "alira.kernel.module.sources.package",
@@ -59,6 +59,8 @@ assert kernel.module_manager is import_module("alira.kernel.module").module_mana
 assert kernel.lifespan is import_module("alira.kernel.initialize").lifespan
 assert kernel.bus is comlink.bus
 assert kernel.ComlinkBus is comlink.ComlinkBus
+assert comlink.as_event_handler is import_module("alira.kernel.comlink.event").as_event_handler
+assert comlink.get_event_result is import_module("alira.kernel.comlink.event").get_event_result
 assert not hasattr(kernel, "ApixisCore")
 assert not hasattr(comlink, "ApixisCore")
 assert not kernel.bus.get_event_runtime_status().initialized

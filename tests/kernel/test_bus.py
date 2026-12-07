@@ -80,6 +80,32 @@ def publish(name):
     assert meta["filter_event"] == ["publisher.work.internal"]
 
 
+async def test_method_adapter_keeps_subscription_owner_and_declared_event_name(sources):
+    _, load = sources
+
+    class Service:
+        async def operation(self, *, value):
+            return value + 1
+
+    registration = load("consumer", """
+from alira.kernel.comlink import as_event_handler
+def register(method):
+    bus.subscribe('job.create', module='publisher')(as_event_handler(method))
+""")
+    registration["register"](Service().operation)
+    producer = load("publisher", """
+def publish(arguments):
+    return bus.post_and_wait(event_name='job.create', context=arguments, time_out=1)
+""")
+    event = await producer["publish"]({"value": 3})
+    assert not event.has_error
+    assert event.event_name == "publisher.job.create"
+    assert event.context == 4
+    meta = bus.get_handler_meta("operation")
+    assert meta["group"] == "consumer"
+    assert meta["subscribe"] == ["publisher.job.create"]
+
+
 async def test_group_removal_is_owned_by_subscriber_and_keeps_other_modules(sources):
     _, load = sources
 

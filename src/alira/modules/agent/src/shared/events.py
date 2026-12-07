@@ -1,45 +1,24 @@
-"""Agent loop extension points using the kernel bus's foreground completion.
+"""Agent event names and foreground request results.
 
-The Agent publishes these events; modules subscribe during startup and remove
-their subscriptions during shutdown. Payload contracts live in shared.model.loop.
-Constants contain local names; the bus prefixes publications with agent and
-subscribers select module="agent". Subscription groups follow their call sites.
-All events use post_and_wait, which correlates by event ID. Handlers may mutate
-only the documented preparation fields or tool execution result. Stream and
-persistence payloads are read-only. Handler failures abort the run.
+generation.create accepts a dict of AgentHost.create_generation keyword
+arguments. Its handler replaces event.context with the returned Generation;
+callers inspect has_error before consuming the result.
 
-No listener is required for preparation, persistence or stream observation.
-TOOLS requires an executor whenever the model requests tools. Background
-handlers cannot supply preparation/tool results or acknowledge persistence.
-Cancellation/timeout stops the caller's wait, not an already admitted handler;
-subscribers own their side effects and resource cleanup. Requests are not retried.
+context.load.messages accepts user_uid, conversation_uid, platform and
+previous_response_id in a dict. Its handler replaces event.context with the
+chronological AliraMessage list; an empty list is a valid result.
 """
 
-from alira.modules.agent.src.shared.model.loop import (
-    GenerationOptions,
-    LoopLimitError,
-    LoopPersist,
-    LoopPrepare,
-    LoopResult,
-    LoopStream,
-    LoopTools,
-)
+AGENT_GENERATION_CREATE = "generation.create"
+AGENT_GENERATION_RUN = "generation.run"
+AGENT_GENERATION_SUSPEND = "generation.suspend"
+AGENT_GENERATION_ABORT = "generation.abort"
+AGENT_GENERATION_FINISH = "generation.finish"
+
+AGENT_CONTEXT_LOAD_MESSAGES = "context.load.messages"
+AGENT_CONTEXT_SAVE_MESSAGES = "context.save.messages"
 
 AGENT_LOOP_PREPARE = "loop.prepare"
 AGENT_LOOP_TOOLS = "loop.tools"
 AGENT_LOOP_PERSIST = "loop.persist"
 AGENT_LOOP_STREAM = "loop.stream"
-
-__all__ = [
-    "AGENT_LOOP_PERSIST",
-    "AGENT_LOOP_PREPARE",
-    "AGENT_LOOP_STREAM",
-    "AGENT_LOOP_TOOLS",
-    "GenerationOptions",
-    "LoopLimitError",
-    "LoopPersist",
-    "LoopPrepare",
-    "LoopResult",
-    "LoopStream",
-    "LoopTools",
-]

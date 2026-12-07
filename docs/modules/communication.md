@@ -48,6 +48,26 @@
 因此注销不能代替任务停止、资源协调和模块自有任务的等待。
 临时等待器的监听由 Apixis 单独管理，不属于这种模块订阅组；应退出等待上下文或取消并等待其任务。
 
+## 订阅普通异步方法
+
+`as_event_handler(method)` 将异步函数或已经绑定实例的异步方法适配为 Apixis 处理器。
+在模块的 `startup()` 中注册：
+
+```python
+from alira.kernel.comlink import as_event_handler, bus
+
+bus.subscribe(EVENT_NAME, module=SOURCE_MODULE)(as_event_handler(service.operation))
+```
+
+`EVENT_NAME` 和 `SOURCE_MODULE` 使用业务已经定义的事件常量与来源模块。
+适配器不生成或修改事件名，也不自动注册、启动核心或推断实例。
+仍由 `bus.subscribe` 处理来源限定、订阅组和注册选项，模块关闭时照常注销。
+
+请求的 `event.context` 是方法的关键字参数映射，方法默认参数照常生效。
+处理器调用 `await method(**event.context)`，成功后将返回值写回 `event.context`，包括 `None`。
+参数错误和方法异常由 Apixis 记录；失败时适配器不替换请求 context，取消也继续传播。
+需要直接读取或控制事件的处理器继续使用普通 `bus.subscribe`。
+
 ## 发布与完成确认
 
 `post_event` 和 `post_and_wait` 的 `event_name` 传模块内名称；发布模块由**调用接口处的源码文件**自动识别。
@@ -75,6 +95,20 @@
 `time_out` 同时约束入队等待和前台处理，超时抛 `TimeoutError`。
 已入队事件在调用方超时或取消后不会自动撤回，也不会因此停止它的处理器。
 匹配事件在前台完成前被取消时返回 `None`；核心关闭可取消已入队事件，尚未入队的发布会被拒绝。
+
+请求需要在失败或取消时中止当前操作，可以读取 `get_event_result(event)`：
+
+```python
+from alira.kernel.comlink import bus, get_event_result
+
+event = await bus.post_and_wait(event_name=EVENT_NAME, context=arguments, time_out=5)
+result = get_event_result(event)
+```
+
+返回事件为 `None` 时抛出 `asyncio.CancelledError`；前台处理失败时抛出 `RuntimeError`，
+错误信息保留完整事件名和 Apixis `error_stack`。成功时原样返回 `event.context`，
+空列表、空字典和 `None` 均有效。调用方负责业务结果的类型检查。
+该方法只读取事件，不修改它、不重试，也不改变总线原有的返回契约或超时行为。
 
 ## 等待另一个事件
 

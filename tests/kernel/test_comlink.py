@@ -13,7 +13,9 @@ from alira.kernel.comlink import (
     ApixEvent,
     ComlinkBus,
     ComlinkData,
+    as_event_handler,
     bus,
+    get_event_result,
     method_comlink,
 )
 from alira.kernel.module import BaseModule, ModuleLoadError
@@ -59,6 +61,109 @@ async def test_lifecycle_delegates_to_apixis(monkeypatch):
     stop.assert_awaited_once_with()
     close.assert_awaited_once_with()
     assert core.get_version() == VERSION
+
+
+@pytest.mark.parametrize("bound", [False, True])
+async def test_method_handler_supports_functions_and_bound_methods(bound):
+    calls = []
+
+    async def compute(value, *, factor=3):
+        """Compute a result using an optional factor."""
+        calls.append((value, factor))
+        return value * factor
+
+    class Service:
+        async def compute(self, value, *, factor=3):
+            return await compute(value, factor=factor)
+
+    method = Service().compute if bound else compute
+    handler = as_event_handler(method)
+    assert handler.__name__ == method.__name__
+    assert handler.__doc__ == method.__doc__
+    bus.subscribe("method.custom", module="kernel")(handler)
+
+    request = {"value": 2}
+    event = await bus.post_and_wait(
+        event_name="method.custom", context=request, time_out=1,
+    )
+    assert event.event_name == "kernel.method.custom"
+    assert get_event_result(event) == 6
+    assert calls == [(2, 3)]
+    assert request == {"value": 2}
+
+
+async def test_multiple_bound_methods_keep_their_arguments_and_results_separate():
+    class Service:
+        def __init__(self, prefix):
+            self.prefix = prefix
+
+        async def add(self, value, *, increment=1):
+            return value + increment
+
+        async def label(self, *, text):
+            return f"{self.prefix}:{text}"
+
+    service = Service("result")
+    bus.subscribe("math.add", module="kernel")(as_event_handler(service.add))
+    bus.subscribe("text.label", module="kernel")(as_event_handler(service.label))
+    for name, arguments, result in (
+        ("math.add", {"value": 3, "increment": 4}, 7),
+        ("text.label", {"text": "ready"}, "result:ready"),
+    ):
+        event = await bus.post_and_wait(event_name=name, context=arguments, time_out=1)
+        assert event.event_name == f"kernel.{name}"
+        assert get_event_result(event) == result
+
+
+@pytest.mark.parametrize("result", [None, [], {}, False, 0])
+async def test_method_handler_and_result_reader_preserve_empty_results(result):
+    async def operation():
+        return result
+
+    bus.subscribe("empty.result", module="kernel")(as_event_handler(operation))
+    event = await bus.post_and_wait(event_name="empty.result", context={}, time_out=1)
+    assert get_event_result(event) is result
+
+
+async def test_method_handler_preserves_failed_request_and_all_error_details():
+    async def operation(*, value):
+        raise ValueError(f"invalid value: {value}")
+
+    @bus.subscribe("method.failure", module="kernel", stop_when_error=False)
+    async def another_failure(event):
+        raise RuntimeError("second failure")
+
+    bus.subscribe("method.failure", module="kernel", stop_when_error=False)(
+        as_event_handler(operation)
+    )
+    request = {"value": 3}
+    event = await bus.post_and_wait(
+        event_name="method.failure", context=request, time_out=1,
+    )
+    assert event.context is request
+    with pytest.raises(RuntimeError) as caught:
+        get_event_result(event)
+    message = str(caught.value)
+    assert "kernel.method.failure" in message
+    assert "invalid value: 3" in message
+    assert "second failure" in message
+
+
+async def test_method_handler_uses_python_argument_validation():
+    async def operation(*, required):
+        return required
+
+    bus.subscribe("method.arguments", module="kernel")(as_event_handler(operation))
+    event = await bus.post_and_wait(event_name="method.arguments", context={}, time_out=1)
+    with pytest.raises(RuntimeError, match="required"):
+        get_event_result(event)
+
+
+def test_result_reader_propagates_cancelled_request():
+    import asyncio
+
+    with pytest.raises(asyncio.CancelledError):
+        get_event_result(None)
 
 
 @pytest.mark.parametrize(
