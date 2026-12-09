@@ -12,8 +12,10 @@ from inspect import iscoroutinefunction
 from pathlib import Path
 from typing import Any, Literal
 
-from apixis import ApixEvent, EventType, post_and_wait
+from apixis import ApixEvent, EventType
 
+from alira.kernel.comlink.bus import bus
+from alira.kernel.comlink.event import ReqRespDTO
 from alira.kernel.module import module_manager
 from alira.shared import logger
 
@@ -22,11 +24,12 @@ type ComlinkPoint = Literal["entry", "exit"]
 
 @dataclass(slots=True)
 class ComlinkData:
-    """Call data exposed to comlink extension handlers.
+    """Mutable extension response stored in ReqRespDTO.result.
 
     Handlers replace ``args`` or ``kwargs`` at the entry point and ``returns``
-    at the exit point. The decorator reads the payload back from the processed
-    event, so each extension point can modify the decorated call.
+    at the exit point. ReqRespDTO.request retains the original point, args,
+    kwargs and (at exit) returns for observers. The response kwargs mapping is
+    independent of the request mapping; nested business values are borrowed.
 
     Additionally, handlers can set ``refuse`` to ``True`` at the entry
     point to skip the decorated function and return ``returns`` instead.
@@ -58,7 +61,9 @@ def _completed_data(
         )
     else:
         logger.debug(f"Comlink {point} extension point completed by: {event.seen}")
-    return event.context
+    if not isinstance(event.context, ReqRespDTO):
+        raise TypeError(f"Comlink {point} returned unexpected type: {type(event.context)}")
+    return event.context.result
 
 
 def method_comlink(
@@ -82,8 +87,9 @@ def method_comlink(
             admitted event or cancel its handlers.
 
     Returns:
-        A decorator wrapping the async function. Handlers mutate the event's
-        :class:`ComlinkData` payload to replace arguments or the return value.
+        A decorator wrapping the async function. Events carry ReqRespDTO:
+        request retains the original call and result contains ComlinkData for
+        handlers to adjust arguments, refusal or the return value.
 
     Raises:
         ValueError: If ``extension_point`` is unsupported.
@@ -128,16 +134,20 @@ def method_comlink(
                 events = f"{event_name}.entry", f"{event_name}.exit"
             entry_event, exit_event = events
             if dispatch_entry:
-                payload = ComlinkData("entry", args, kwargs)
+                response = ComlinkData("entry", args, dict(kwargs))
+                payload = ReqRespDTO(
+                    request={"point": "entry", "args": args, "kwargs": kwargs},
+                    result=response,
+                )
                 data = _completed_data(
-                    await post_and_wait(
+                    await bus._post_and_wait(
                         event_type=EventType.WORKFLOW,
                         event_name=entry_event,
                         context=payload,
                         time_out=time_out,
                     ),
                     "entry",
-                    payload,
+                    response,
                 )
                 if not isinstance(data, ComlinkData):
                     raise TypeError(
@@ -150,16 +160,23 @@ def method_comlink(
             returns = await func(*args, **kwargs)
 
             if dispatch_exit:
-                payload = ComlinkData("exit", returns=returns)
+                response = ComlinkData("exit", returns=returns)
+                payload = ReqRespDTO(
+                    request={
+                        "point": "exit", "args": args, "kwargs": kwargs,
+                        "returns": returns,
+                    },
+                    result=response,
+                )
                 data = _completed_data(
-                    await post_and_wait(
+                    await bus._post_and_wait(
                         event_type=EventType.WORKFLOW,
                         event_name=exit_event,
                         context=payload,
                         time_out=time_out,
                     ),
                     "exit",
-                    payload,
+                    response,
                 )
                 if not isinstance(data, ComlinkData):
                     raise TypeError(

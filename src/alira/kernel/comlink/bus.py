@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 import apixis
 
+from alira.kernel.comlink.event import EventDTO, _prepare_context
 from alira.kernel.module import module_manager
 
 
@@ -115,35 +116,41 @@ class ComlinkBus:
 
     def post_event(
         self, *, event_type: apixis.EventType = apixis.EventType.DEFAULT,
-        event_name: str, context: Any = None,
+        event_name: str, context: EventDTO,
     ) -> Coroutine[Any, Any, None]:
         """Publish caller_module.event_name, awaiting queue admission only.
 
         Args:
             event_type: Apixis event category.
             event_name: Local name without the publishing module prefix.
-            context: Business payload, forwarded unchanged.
+            context: Explicit ReqRespDTO (shared) or NotificationDTO (deep-copied
+                at this call, before the returned coroutine is awaited).
 
         Ownership is resolved at this call, before the returned coroutine runs.
         Unregistered source raises ModuleLoadError synchronously. Awaiting does
         not confirm processing/persistence. Admission and cancellation errors
-        propagate without automatic retries.
+        propagate without automatic retries. Notification deepcopy errors
+        propagate synchronously before an upstream coroutine is constructed.
         """
         owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        context = _prepare_context(context)
         return apixis.post_event(
             event_type=event_type, event_name=f"{owner}.{event_name}", context=context,
         )
 
     def post_and_wait(
         self, *, event_type: apixis.EventType = apixis.EventType.DEFAULT,
-        event_name: str, context: Any = None, time_out: float | None = None,
+        event_name: str, context: EventDTO, time_out: float | None = None,
     ) -> Coroutine[Any, Any, apixis.ApixEvent | None]:
         """Publish caller_module.event_name and await its foreground handlers.
 
         Args:
             event_type: Apixis event category.
             event_name: Local name, automatically prefixed at this call site.
-            context: Business payload, forwarded unchanged.
+            context: Explicit ReqRespDTO or NotificationDTO. Either model may
+                wait for foreground completion; a notification has no result.
+                Requests are shared; notifications are deep-copied at this call,
+                before the returned coroutine is awaited.
             time_out: Admission/foreground processing deadline; None waits
                 indefinitely. Expiry raises TimeoutError.
 
@@ -153,10 +160,23 @@ class ComlinkBus:
         events emitted by handlers are not awaited. Cancellation/timeout does
         not retract admitted work or stop its handlers. Unregistered source
         raises ModuleLoadError before creating the coroutine.
+        Notification deepcopy errors also propagate synchronously.
         """
         owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
-        return apixis.post_and_wait(
+        return self._post_and_wait(
             event_type=event_type, event_name=f"{owner}.{event_name}",
+            context=context, time_out=time_out,
+        )
+
+    @staticmethod
+    def _post_and_wait(
+        *, event_type: apixis.EventType, event_name: str,
+        context: EventDTO, time_out: float | None,
+    ) -> Coroutine[Any, Any, apixis.ApixEvent | None]:
+        """Prepare a DTO for publication after binding event ownership."""
+        context = _prepare_context(context)
+        return apixis.post_and_wait(
+            event_type=event_type, event_name=event_name,
             context=context, time_out=time_out,
         )
 

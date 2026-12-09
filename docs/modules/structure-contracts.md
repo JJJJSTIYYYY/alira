@@ -54,6 +54,10 @@
 模块通过 Apixis 事件请求、交付业务数据和返回结果。其他模块可以导入公开类型、纯方法和事件常量，
 但不能用共享模块访问所属模块的单例服务、缓存或可变运行时状态。携带业务数据的模型实例通过事件交付。
 
+模块通信统一通过 `alira.kernel.comlink.bus` 发布，context 显式使用 `ReqRespDTO` 或 `NotificationDTO`。
+业务请求参数和结果分别放入 `request`、`result`，通知数据放入 `data`；处理器不能用响应替换整个 context。
+请求读写、结果读写、发布方式和插件观察规则见[通信接口](communication.md#统一事件模型)。
+
 事件名建议采用 `<module>.<domain>.<action>`。契约至少说明：
 
 - 生产者、消费者，以及事件代表通知还是请求。

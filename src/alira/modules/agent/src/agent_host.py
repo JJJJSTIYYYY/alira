@@ -1,6 +1,6 @@
 from typing import ClassVar, Self
 
-from alira.kernel.comlink import as_event_handler, bus, get_event_result
+from alira.kernel.comlink import ReqRespDTO, as_event_handler, bus, get_result
 from alira.modules.agent.src.shared.events import (
     AGENT_CONTEXT_LOAD_MESSAGES,
     AGENT_GENERATION_CREATE,
@@ -97,10 +97,10 @@ class AgentHost:
             NotImplementedError: Preparation succeeds but new generation creation
                 is not implemented yet.
 
-        The history handler replaces event.context with a message list before
+        The history handler assigns ReqRespDTO.result to a message list before
         foreground completion. No history handler or an invalid result is an
         error. A generation.create request uses this method's keyword arguments
-        as event.context; success replaces that context with the Generation.
+        as ReqRespDTO.request; success assigns the Generation to its result.
         """
         if (
             unsuspend
@@ -123,15 +123,15 @@ class AgentHost:
         if identity is not None and is_valid_conversation_identity(identity):
             event = await bus.post_and_wait(
                 event_name=AGENT_CONTEXT_LOAD_MESSAGES,
-                context={
+                context=ReqRespDTO(request={
                     "user_uid": identity["id"],
                     "conversation_uid": identity["conversation_uid"],
                     "platform": identity["platform"],
                     "previous_response_id": previous_response_id,
-                },
+                }),
                 time_out=5,
             )
-            history = get_event_result(event)
+            history = get_result(event)
             if not isinstance(history, list):
                 raise RuntimeError("Failed to load messages from context.")
             messages[:0] = history

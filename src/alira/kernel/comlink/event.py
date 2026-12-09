@@ -1,66 +1,145 @@
-"""Adapt async module methods to the Apixis request/result contract."""
+"""Common payloads and accessors for Alira request/response and notifications."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
+from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
 from apixis import ApixEvent, EventHandlerFunc
 
 
-def as_event_handler[Result](
-    method: Callable[..., Awaitable[Result]],
-) -> EventHandlerFunc:
-    """Adapt an async callable accepting keyword arguments to an event handler.
+@dataclass(slots=True)
+class ReqRespDTO:
+    """Keep a request mapping and its response in the same event.
 
-    Args:
-        method: Async function or already bound instance method. Its keyword
-            arguments are supplied by the request event's context mapping.
+    request contains the published arguments and remains available after a
+    handler assigns result. A handler may explicitly replace it with set_request
+    when the business contract permits. Values are borrowed, not deep copies;
+    plugins must treat the request and its nested objects as read-only unless
+    the event contract grants permission to change them.
 
-    Returns:
-        An async handler accepting one ApixEvent. After the call succeeds, it
-        replaces event.context with the return value, including None. The
-        callable's name and documentation are preserved for registration.
-
-    Exceptions and cancellation propagate to Apixis; a failed call leaves the
-    request context unchanged. Python enforces the callable's argument contract.
-    This adapter does not register subscriptions, choose event names, resolve
-    module ownership, or create a core. Register its result with bus.subscribe
-    during module startup and unregister during shutdown.
+    result defaults to None, which is also a valid response. Foreground event
+    completion and errors determine processing status, not result truthiness.
     """
 
-    @wraps(method)
-    async def handler(event: ApixEvent) -> None:
-        event.context = await method(**event.context)
-
-    return handler
+    request: dict[str, Any]
+    result: Any = None
 
 
-def get_event_result(event: ApixEvent | None) -> Any:
-    """Read a completed request's context, propagating cancellation and failure.
+@dataclass(frozen=True, slots=True)
+class NotificationDTO:
+    """Read-only notification payload without a request/response channel.
 
-    Args:
-        event: Result of awaiting post_and_wait. The caller owns publication,
-            timeout configuration and the business payload's type contract.
+    data may hold any deepcopy-compatible business type, including None. The
+    bus deep-copies the DTO and nested data when its publication method is
+    called, isolating the publisher and separate publications. Handlers and
+    waiters share the event's snapshot and must treat it as read-only.
+    """
 
-    Returns:
-        The completed event's context unchanged, including empty or None results.
+    data: Any = None
+
+
+type EventDTO = ReqRespDTO | NotificationDTO
+
+
+def _prepare_context(context: EventDTO) -> EventDTO:
+    if not isinstance(context, (ReqRespDTO, NotificationDTO)):
+        raise TypeError("Alira event context must be ReqRespDTO or NotificationDTO.")
+    return deepcopy(context) if isinstance(context, NotificationDTO) else context
+
+
+def _request_response(event: ApixEvent) -> ReqRespDTO:
+    data = event.context
+    if not isinstance(data, ReqRespDTO):
+        raise TypeError("Request/response access requires ReqRespDTO in event.context.")
+    return data
+
+
+def get_request(event: ApixEvent) -> dict[str, Any]:
+    """Return a request mapping without copying or checking processing errors.
+
+    Plugins can inspect the request before, during or after processing, even
+    when a handler failed. Notification events raise TypeError.
+    """
+    return _request_response(event).request
+
+
+def set_request(event: ApixEvent, request: dict[str, Any]) -> None:
+    """Replace a request mapping while preserving its result and DTO identity.
+
+    Only handlers explicitly authorized by the business contract may replace
+    requests. Waiters and observers only read them. Notification events raise
+    TypeError. This does not copy the mapping or restart processing.
+    """
+    _request_response(event).request = request
+
+
+def get_result(event: ApixEvent | None) -> Any:
+    """Read a completed response, propagating cancellation and handler failures.
+
+    Returns the stored result unchanged, including empty values and None.
+    It never changes the request, retries a call, or stops admitted handlers.
+    Call after post_and_wait or a processed waiter; this does not wait itself.
 
     Raises:
-        asyncio.CancelledError: The request returned None because admitted work
-            was cancelled or the core closed.
-        RuntimeError: Foreground processing failed. The message includes the
-            original event name and complete Apixis error_stack.
+        asyncio.CancelledError: post_and_wait returned None for cancelled work
+            or core closure.
+        RuntimeError: Foreground processing failed; the message retains the
+            event's original name and complete Apixis error_stack.
+        TypeError: The event does not carry ReqRespDTO.
 
-    This function only reads the event. It does not retry requests, stop admitted
-    handlers, or validate business data. TimeoutError from post_and_wait reaches
-    the caller before this function is called.
+    TimeoutError from publication or waiting propagates before this is called.
     """
     if event is None:
         raise asyncio.CancelledError
     if event.has_error:
         raise RuntimeError(f"{event.event_name}: {event.error_stack}")
-    return event.context
+    return _request_response(event).result
 
 
-__all__ = ["as_event_handler", "get_event_result"]
+def set_result(event: ApixEvent, result: Any) -> None:
+    """Assign a response without replacing its request or event context.
+
+    Called by the request's owning handler, including for a valid None result.
+    Observers and waiters do not assign responses. Notification events raise
+    TypeError. This does not clear errors, accept the event or acknowledge work.
+    """
+    _request_response(event).result = result
+
+
+def as_event_handler[Result](
+    method: Callable[..., Awaitable[Result]],
+) -> EventHandlerFunc:
+    """Adapt an async function or bound method to a request/response handler.
+
+    Keyword arguments come from ReqRespDTO.request. A successful return is
+    assigned to that DTO's result, including None, preserving the request and
+    context identity for later plugins. Python validates method arguments.
+    Exceptions and cancellation propagate to Apixis without assigning a result.
+
+    The callable's name and documentation are preserved. This adapter chooses
+    no event names and registers nothing. Register its result with bus.subscribe
+    during startup and unregister during shutdown. Notifications require ordinary
+    event handlers and cannot be passed to this request/response adapter.
+    """
+
+    @wraps(method)
+    async def handler(event: ApixEvent) -> None:
+        data = _request_response(event)
+        data.result = await method(**data.request)
+
+    return handler
+
+
+__all__ = [
+    "EventDTO",
+    "NotificationDTO",
+    "ReqRespDTO",
+    "as_event_handler",
+    "get_request",
+    "get_result",
+    "set_request",
+    "set_result",
+]

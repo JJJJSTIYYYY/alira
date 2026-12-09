@@ -60,7 +60,10 @@ assert kernel.lifespan is import_module("alira.kernel.initialize").lifespan
 assert kernel.bus is comlink.bus
 assert kernel.ComlinkBus is comlink.ComlinkBus
 assert comlink.as_event_handler is import_module("alira.kernel.comlink.event").as_event_handler
-assert comlink.get_event_result is import_module("alira.kernel.comlink.event").get_event_result
+assert comlink.get_result is import_module("alira.kernel.comlink.event").get_result
+for name in ("EventDTO", "ReqRespDTO", "NotificationDTO", "get_request", "set_request", "set_result"):
+    assert getattr(comlink, name) is getattr(import_module("alira.kernel.comlink.event"), name)
+assert not hasattr(comlink, "get_event_result")
 assert not hasattr(kernel, "ApixisCore")
 assert not hasattr(comlink, "ApixisCore")
 assert not kernel.bus.get_event_runtime_status().initialized

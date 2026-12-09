@@ -13,6 +13,40 @@
 在 `shutdown()` 注销订阅、停止并等待自己的任务。构造另一个 `ComlinkBus` 不会获得独立总线。
 本项目当前使用共享 asyncio 事件循环，模块不能在没有明确上游支持时从任意线程操作核心。
 
+## 统一事件模型
+
+Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用下列一种模型，
+不直接传业务字典或业务对象，也不在处理完成后用结果替换整个 context。
+模型由 `alira.kernel.comlink` 导出；`ComlinkBus` 和 `method_comlink` 共用模型校验及等待发布路径。
+
+| 模型 | 字段 | 用途 |
+| --- | --- | --- |
+| `ReqRespDTO(request=arguments, result=None)` | `request` 为关键字参数字典，`result` 为业务结果 | 请求响应；处理器写结果后插件仍能读取请求 |
+| `NotificationDTO(data=payload)` | `data` 为任意业务对象，可为 `None` | 普通通知；没有请求或响应通道 |
+
+`EventDTO` 是这两类模型的联合类型。`post_event` 和 `post_and_wait` 都要求传入 `context`，
+不自动包装或猜测用途；其他类型同步抛出 `TypeError`。
+选择模型决定事件含义，选择发布方法决定等待到入队还是等待前台完成；两者相互独立。
+通知可以等待处理完成，请求也可以只等待入队，再按业务关联方式等待处理结果。
+
+请求响应的公共接口如下：
+
+| 接口 | 行为 |
+| --- | --- |
+| `get_request(event)` | 返回请求字典；处理失败后仍可读取，便于插件观察 |
+| `set_request(event, request)` | 替换请求字典，保留 result 和 DTO 实例 |
+| `get_result(event)` | 检查失败和取消后返回 result；自身不等待处理 |
+| `set_result(event, result)` | 写入结果，保留请求、context 实例和错误状态 |
+
+四个接口只适用于 `ReqRespDTO`；通知处理器读取 `event.context.data`。
+请求的拥有者负责写入结果，观察插件与等待者只读消费。只有业务契约明确允许的处理器才能使用
+`set_request` 调整请求；它不会重新发起处理。一般结果写入不会修改原始请求。
+`ReqRespDTO` 保持共享引用，观察者不能就地修改请求中的嵌套对象。
+`NotificationDTO` 在调用 `post_event` 或 `post_and_wait` 时对整个 DTO 及嵌套数据进行深拷贝，
+无需等到 await 才生成快照。发布者后续修改原数据不会改变通知，同一 DTO 多次发布也分别生成快照。
+通知数据必须支持 `deepcopy`；拷贝失败在发布接口调用时直接抛出，不入队，也不回退到共享原对象。
+同一通知的处理器和等待者仍共享一份事件快照，字段及嵌套对象均按只读契约使用。
+
 ## 订阅和注销
 
 `bus.subscribe(*event_names, module=..., ...)` 是同步注册装饰器，返回原函数；它本身不启动消费者。
@@ -63,15 +97,16 @@ bus.subscribe(EVENT_NAME, module=SOURCE_MODULE)(as_event_handler(service.operati
 适配器不生成或修改事件名，也不自动注册、启动核心或推断实例。
 仍由 `bus.subscribe` 处理来源限定、订阅组和注册选项，模块关闭时照常注销。
 
-请求的 `event.context` 是方法的关键字参数映射，方法默认参数照常生效。
-处理器调用 `await method(**event.context)`，成功后将返回值写回 `event.context`，包括 `None`。
-参数错误和方法异常由 Apixis 记录；失败时适配器不替换请求 context，取消也继续传播。
-需要直接读取或控制事件的处理器继续使用普通 `bus.subscribe`。
+请求使用 `ReqRespDTO(request=arguments)`，方法默认参数照常生效。
+处理器调用 `await method(**request)`，成功后只写入 DTO 的 `result`，包括有效的 `None`。
+请求和 DTO 实例始终保留，后续插件可以同时调用 `get_request` 和 `get_result`。
+参数错误和方法异常由 Apixis 记录；失败或取消时适配器不写入结果。
+通知事件及需要直接控制事件的处理器使用普通 `bus.subscribe`。
 
 ## 发布与完成确认
 
 `post_event` 和 `post_and_wait` 的 `event_name` 传模块内名称；发布模块由**调用接口处的源码文件**自动识别。
-例如 agent 模块调用 `bus.post_event(event_name="loop.prepare")`，实际事件名为 `agent.loop.prepare`。
+例如 agent 模块发布 `event_name="context.load.messages"`，实际事件名为 `agent.context.load.messages`。
 接口不接收发布模块参数。识别规则与订阅组相同，源码未注册时同步抛出 `ModuleLoadError`。
 
 模块归属在接口调用时解析，然后返回上游协程；直接 await、延迟 await 或交给 `asyncio.create_task` 均保留原调用点。
@@ -96,19 +131,37 @@ bus.subscribe(EVENT_NAME, module=SOURCE_MODULE)(as_event_handler(service.operati
 已入队事件在调用方超时或取消后不会自动撤回，也不会因此停止它的处理器。
 匹配事件在前台完成前被取消时返回 `None`；核心关闭可取消已入队事件，尚未入队的发布会被拒绝。
 
-请求需要在失败或取消时中止当前操作，可以读取 `get_event_result(event)`：
+请求需要在失败或取消时中止当前操作，可以读取 `get_result(event)`：
 
 ```python
-from alira.kernel.comlink import bus, get_event_result
+from alira.kernel.comlink import ReqRespDTO, bus, get_result
 
-event = await bus.post_and_wait(event_name=EVENT_NAME, context=arguments, time_out=5)
-result = get_event_result(event)
+async def request(event_name: str, arguments: dict):
+    event = await bus.post_and_wait(
+        event_name=event_name,
+        context=ReqRespDTO(request=arguments),
+        time_out=5,
+    )
+    return get_result(event)
 ```
 
 返回事件为 `None` 时抛出 `asyncio.CancelledError`；前台处理失败时抛出 `RuntimeError`，
-错误信息保留完整事件名和 Apixis `error_stack`。成功时原样返回 `event.context`，
+错误信息保留完整事件名和 Apixis `error_stack`。成功时原样返回 DTO 的 `result`，
 空列表、空字典和 `None` 均有效。调用方负责业务结果的类型检查。
 该方法只读取事件，不修改它、不重试，也不改变总线原有的返回契约或超时行为。
+响应默认值为 `None`，它也可以是有效结果；业务契约需要判断是否有消费者响应时，应自行约定结果类型，
+不能仅用结果真假判断成功。比如历史加载要求列表，空列表表示已成功加载空历史。
+
+普通通知按下列方式发布；如果需要等待前台处理，将 `post_event` 改为 `post_and_wait`，仍使用同一模型：
+
+```python
+from alira.kernel.comlink import NotificationDTO, bus
+
+async def notify(event_name: str, data: object):
+    await bus.post_event(event_name=event_name, context=NotificationDTO(data=data))
+```
+
+通知的完成错误通过返回事件的 `has_error` 和 `error_stack` 检查，不调用请求响应专用的 `get_result`。
 
 ## 等待另一个事件
 
@@ -174,14 +227,24 @@ async def compute(value: int) -> int:
 被装饰函数定义在哪里、之后由谁调用都不改变归属。嵌套仓库取最内层已注册模块。
 装饰处源码不属于任何已注册模块时，首次调用抛出 `ModuleLoadError`，不会发布事件或执行函数。
 
-处理器接收 `ComlinkData`。入口可替换 `args`、`kwargs`；设置 `refuse=True` 时跳过被装饰函数，
-直接返回 `returns`。出口可替换 `returns`。这是明确允许处理器修改调用行为的扩展契约。
-返回 payload 类型不符时抛 `TypeError`。
+处理器收到的 `event.context` 同样是 `ReqRespDTO`，请求与扩展响应分开保存：
+
+| 扩展点 | `get_request(event)` | `get_result(event)` |
+| --- | --- | --- |
+| entry | `point="entry"`、原始 `args` 和 `kwargs` | 可修改的 `ComlinkData`，初始参数与请求一致 |
+| exit | `point="exit"`、实际调用使用的 `args`/`kwargs`、原始 `returns` | 可修改的 `ComlinkData`，初始 `returns` 为方法结果 |
+
+入口处理器调整响应中的 `args`、`kwargs`；设置 `refuse=True` 时跳过被装饰函数并返回响应的 `returns`。
+出口处理器调整响应的 `returns`。也可用 `set_result` 替换整个 `ComlinkData`。
+原始请求用于观察，应保持只读；入口响应的 kwargs 字典独立于请求字典，嵌套业务对象仍是借用引用。
+修改返回对象时也应替换 `returns`，避免就地修改与原始请求共享的嵌套值。
+返回的 DTO 或扩展响应类型不符时抛 `TypeError`。
 
 底层 `post_and_wait` 的超时向外抛 `TimeoutError`，不自动重试。
 返回事件为 `None` 时记录异常说明并使用该扩展点原 payload 继续；事件有处理错误时记录警告，
 仍读取处理后的 payload。因此扩展错误不保证阻止原方法执行，不能将此装饰器当作强制鉴权边界。
 
 实现依据：[通信 facade](../../src/alira/kernel/comlink/bus.py)、
+[事件模型](../../src/alira/kernel/comlink/event.py)、
 [扩展点](../../src/alira/kernel/comlink/decorator.py)、[接口回归测试](../../tests/kernel/test_comlink.py)。
 模块前缀与自动分组的行为测试见 [bus 回归测试](../../tests/kernel/test_bus.py)。

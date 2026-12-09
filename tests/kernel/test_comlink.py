@@ -13,10 +13,15 @@ from alira.kernel.comlink import (
     ApixEvent,
     ComlinkBus,
     ComlinkData,
+    NotificationDTO,
+    ReqRespDTO,
     as_event_handler,
     bus,
-    get_event_result,
+    get_request,
+    get_result,
     method_comlink,
+    set_request,
+    set_result,
 )
 from alira.kernel.module import BaseModule, ModuleLoadError
 
@@ -81,15 +86,85 @@ async def test_method_handler_supports_functions_and_bound_methods(bound):
     assert handler.__name__ == method.__name__
     assert handler.__doc__ == method.__doc__
     bus.subscribe("method.custom", module="kernel")(handler)
+    observations = []
+
+    @bus.subscribe("method.custom", module="kernel", priority=0)
+    async def observe_after_method(event):
+        observations.append((get_request(event), get_result(event), event.context))
 
     request = {"value": 2}
+    payload = ReqRespDTO(request=request)
     event = await bus.post_and_wait(
-        event_name="method.custom", context=request, time_out=1,
+        event_name="method.custom", context=payload, time_out=1,
     )
     assert event.event_name == "kernel.method.custom"
-    assert get_event_result(event) == 6
+    assert get_result(event) == 6
     assert calls == [(2, 3)]
     assert request == {"value": 2}
+    assert get_request(event) is request
+    assert event.context is payload
+    assert observations == [(request, 6, payload)]
+
+
+async def test_request_and_result_setters_preserve_the_other_field():
+    original = {"value": 1}
+    replacement = {"value": 4}
+    payload = ReqRespDTO(request=original, result="initial")
+
+    @bus.subscribe("request.replace", module="kernel")
+    async def adjust(event):
+        set_request(event, replacement)
+        assert get_result(event) == "initial"
+        set_result(event, 8)
+        assert get_request(event) is replacement
+
+    event = await bus.post_and_wait(
+        event_name="request.replace", context=payload, time_out=1,
+    )
+    assert event.context is payload
+    assert get_result(event) == 8
+    assert original == {"value": 1}
+
+
+@pytest.mark.parametrize("publication", ["post_event", "post_and_wait"])
+@pytest.mark.parametrize("request_response", [False, True])
+async def test_publication_waiting_and_payload_kind_are_independent(publication, request_response):
+    payload = ReqRespDTO(request={"value": 3}) if request_response else NotificationDTO(3)
+
+    @bus.subscribe("payload.kind", module="kernel")
+    async def process(event):
+        if request_response:
+            set_result(event, get_request(event)["value"] + 1)
+        else:
+            assert event.context.data == 3
+
+    async with bus.expect_event("payload.kind", module="kernel", point="processed", time_out=1) as waiter:
+        await getattr(bus, publication)(event_name="payload.kind", context=payload)
+        event = await waiter.wait()
+    if request_response:
+        assert event.context is payload
+        assert get_result(event) == 4
+    else:
+        assert event.context == payload
+        assert event.context is not payload
+
+
+@pytest.mark.parametrize("publication", ["post_event", "post_and_wait"])
+def test_publication_rejects_unmodelled_payloads(publication):
+    with pytest.raises(TypeError, match="ReqRespDTO or NotificationDTO"):
+        getattr(bus, publication)(event_name="invalid.payload", context={"value": 3})
+
+
+async def test_request_response_accessors_reject_notifications():
+    event = await bus.post_and_wait(
+        event_name="notice", context=NotificationDTO("ready"), time_out=1,
+    )
+    for accessor, arguments in (
+        (get_request, ()), (get_result, ()),
+        (set_request, ({},)), (set_result, (None,)),
+    ):
+        with pytest.raises(TypeError, match="ReqRespDTO"):
+            accessor(event, *arguments)
 
 
 async def test_multiple_bound_methods_keep_their_arguments_and_results_separate():
@@ -110,9 +185,9 @@ async def test_multiple_bound_methods_keep_their_arguments_and_results_separate(
         ("math.add", {"value": 3, "increment": 4}, 7),
         ("text.label", {"text": "ready"}, "result:ready"),
     ):
-        event = await bus.post_and_wait(event_name=name, context=arguments, time_out=1)
+        event = await bus.post_and_wait(event_name=name, context=ReqRespDTO(request=arguments), time_out=1)
         assert event.event_name == f"kernel.{name}"
-        assert get_event_result(event) == result
+        assert get_result(event) == result
 
 
 @pytest.mark.parametrize("result", [None, [], {}, False, 0])
@@ -121,8 +196,8 @@ async def test_method_handler_and_result_reader_preserve_empty_results(result):
         return result
 
     bus.subscribe("empty.result", module="kernel")(as_event_handler(operation))
-    event = await bus.post_and_wait(event_name="empty.result", context={}, time_out=1)
-    assert get_event_result(event) is result
+    event = await bus.post_and_wait(event_name="empty.result", context=ReqRespDTO(request={}), time_out=1)
+    assert get_result(event) is result
 
 
 async def test_method_handler_preserves_failed_request_and_all_error_details():
@@ -138,11 +213,11 @@ async def test_method_handler_preserves_failed_request_and_all_error_details():
     )
     request = {"value": 3}
     event = await bus.post_and_wait(
-        event_name="method.failure", context=request, time_out=1,
+        event_name="method.failure", context=ReqRespDTO(request=request), time_out=1,
     )
-    assert event.context is request
+    assert get_request(event) is request
     with pytest.raises(RuntimeError) as caught:
-        get_event_result(event)
+        get_result(event)
     message = str(caught.value)
     assert "kernel.method.failure" in message
     assert "invalid value: 3" in message
@@ -154,16 +229,16 @@ async def test_method_handler_uses_python_argument_validation():
         return required
 
     bus.subscribe("method.arguments", module="kernel")(as_event_handler(operation))
-    event = await bus.post_and_wait(event_name="method.arguments", context={}, time_out=1)
+    event = await bus.post_and_wait(event_name="method.arguments", context=ReqRespDTO(request={}), time_out=1)
     with pytest.raises(RuntimeError, match="required"):
-        get_event_result(event)
+        get_result(event)
 
 
 def test_result_reader_propagates_cancelled_request():
     import asyncio
 
     with pytest.raises(asyncio.CancelledError):
-        get_event_result(None)
+        get_result(None)
 
 
 @pytest.mark.parametrize(
@@ -200,17 +275,18 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
 
     @bus.subscribe("compute.entry", module="kernel")
     async def modify_entry(event: ApixEvent):
-        assert isinstance(event.context, ComlinkData)
-        assert event.context.point == "entry"
-        calls.append(("entry", event.context.args, dict(event.context.kwargs)))
-        event.context.args = (event.context.args[0] + 1,)
-        event.context.kwargs["factor"] = 3
+        assert isinstance(event.context, ReqRespDTO)
+        assert isinstance(get_result(event), ComlinkData)
+        assert get_result(event).point == "entry"
+        calls.append(("entry", get_result(event).args, dict(get_result(event).kwargs)))
+        get_result(event).args = (get_result(event).args[0] + 1,)
+        get_result(event).kwargs["factor"] = 3
 
     @bus.subscribe("compute.exit", module="kernel")
     async def modify_exit(event: ApixEvent):
-        assert event.context.point == "exit"
-        calls.append(("exit", event.context.returns))
-        event.context.returns *= 2
+        assert get_result(event).point == "exit"
+        calls.append(("exit", get_result(event).returns))
+        get_result(event).returns *= 2
 
     @method_comlink("both")
     async def compute(value, *, factor=1):
@@ -228,14 +304,45 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
     ]
 
 
+async def test_extension_observers_can_read_original_call_after_response_changes():
+    observations = []
+
+    @bus.subscribe("operation.entry", module="kernel")
+    async def adjust_input(event):
+        get_result(event).args = (2,)
+        get_result(event).kwargs["factor"] = 3
+
+    @bus.subscribe("operation.entry", module="kernel", priority=0)
+    async def observe_input(event):
+        observations.append(get_request(event))
+
+    @bus.subscribe("operation.exit", module="kernel")
+    async def adjust_output(event):
+        get_result(event).returns = 12
+
+    @bus.subscribe("operation.exit", module="kernel", priority=0)
+    async def observe_output(event):
+        observations.append(get_request(event))
+
+    @method_comlink("both")
+    async def operation(value, *, factor=1):
+        return value * factor
+
+    assert await operation(1, factor=2) == 12
+    assert observations == [
+        {"point": "entry", "args": (1,), "kwargs": {"factor": 2}},
+        {"point": "exit", "args": (2,), "kwargs": {"factor": 3}, "returns": 6},
+    ]
+
+
 async def test_comlink_entry_refuse_returns_without_calling_function():
     calls = []
 
     @bus.subscribe("refused.entry", module="kernel")
     async def refuse_entry(event: ApixEvent):
         calls.append("entry")
-        event.context.refuse = True
-        event.context.returns = "refused"
+        get_result(event).refuse = True
+        get_result(event).returns = "refused"
 
     @bus.subscribe("refused.exit", module="kernel")
     async def record_exit(event: ApixEvent):
@@ -259,11 +366,11 @@ async def test_comlink_extension_points_run_only_where_selected():
 
     @bus.subscribe("entry_only.entry", module="kernel")
     async def record_entry(event: ApixEvent):
-        calls.append(("entry", event.context.args))
+        calls.append(("entry", get_result(event).args))
 
     @bus.subscribe("exit_only.exit", module="kernel")
     async def record_exit(event: ApixEvent):
-        calls.append(("exit", event.context.returns))
+        calls.append(("exit", get_result(event).returns))
 
     @method_comlink("entry")
     async def entry_only(value):
@@ -285,11 +392,11 @@ async def test_comlink_extension_points_run_only_where_selected():
 async def test_comlink_uses_named_extension_events():
     @bus.subscribe("named.entry", module="kernel")
     async def modify_entry(event: ApixEvent):
-        event.context.args = (event.context.args[0] + 1,)
+        get_result(event).args = (get_result(event).args[0] + 1,)
 
     @bus.subscribe("named.exit", module="kernel")
     async def modify_exit(event: ApixEvent):
-        event.context.returns *= 2
+        get_result(event).returns *= 2
 
     @method_comlink("both", extension_name="named")
     async def calculate(value):
@@ -364,7 +471,7 @@ async def test_comlink_rejects_unowned_source_before_dispatch(tmp_path, monkeypa
         namespace,
     )
     dispatch = AsyncMock()
-    monkeypatch.setattr("alira.kernel.comlink.decorator.post_and_wait", dispatch)
+    monkeypatch.setattr("alira.kernel.comlink.decorator.bus._post_and_wait", dispatch)
     with pytest.raises(ModuleLoadError, match="No registered module owns"):
         await namespace["operation"]()
     dispatch.assert_not_awaited()
@@ -476,7 +583,7 @@ async def test_comlink_keeps_original_data_when_event_is_cancelled(monkeypatch):
     monkeypatch.setattr("alira.kernel.comlink.decorator.logger.exception", exception)
     monkeypatch.setattr("alira.kernel.comlink.decorator.logger.debug", debug)
     monkeypatch.setattr(
-        "alira.kernel.comlink.decorator.post_and_wait", AsyncMock(return_value=None)
+        "alira.kernel.comlink.decorator.bus._post_and_wait", AsyncMock(return_value=None)
     )
 
     @method_comlink("both")

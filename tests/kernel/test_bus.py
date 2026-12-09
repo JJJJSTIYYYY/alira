@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from alira.kernel.comlink import bus
+from alira.kernel.comlink import NotificationDTO, ReqRespDTO, bus, get_result
 from alira.kernel.module import BaseModule, ModuleLoadError
 
 
@@ -21,7 +21,7 @@ def sources(tmp_path, module_manager_factory, monkeypatch):
     monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
 
     def load(module, source, **values):
-        namespace = {"bus": bus, "asyncio": asyncio, **values}
+        namespace = {"bus": bus, "asyncio": asyncio, "NotificationDTO": NotificationDTO, "ReqRespDTO": ReqRespDTO, **values}
         path = tmp_path / module / "entry.py"
         path.write_text(source)
         exec(compile(source, str(path), "exec"), namespace)
@@ -44,12 +44,59 @@ def publish(payload):
     request = bus.post_and_wait(event_name='ready', context=payload, time_out=1)
     return asyncio.create_task(request) if scheduled else request
 """, scheduled=scheduled)
-    payload = {"value": 3}
+    payload = NotificationDTO({"value": 3})
     result = await producer["publish"](payload)
     assert result is observed[0]
     assert result.event_name == "publisher.ready"
-    assert result.context is payload
+    assert result.context == payload
+    assert result.context is not payload
+    assert result.context.data is not payload.data
     assert bus.get_handler_meta("observe")["group"] == "consumer"
+
+
+@pytest.mark.parametrize("publication", ["post_event", "post_and_wait"])
+async def test_notification_snapshot_is_taken_before_await_and_isolates_publications(sources, publication):
+    _, load = sources
+    producer = load("publisher", """
+def publish(payload):
+    return getattr(bus, publication)(event_name='snapshot', context=payload)
+""", publication=publication)
+    payload = NotificationDTO({"items": [{"value": 1}]})
+
+    async with bus.expect_event("snapshot", module="publisher", point="processed", time_out=1) as waiter:
+        pending = producer["publish"](payload)
+        payload.data["items"][0]["value"] = 2
+        await pending
+        first = await waiter.wait()
+
+    async with bus.expect_event("snapshot", module="publisher", point="processed", time_out=1) as waiter:
+        await producer["publish"](payload)
+        second = await waiter.wait()
+
+    payload.data["items"][0]["value"] = 3
+    assert first.context.data == {"items": [{"value": 1}]}
+    assert second.context.data == {"items": [{"value": 2}]}
+    assert first.context is not second.context
+    assert first.context.data["items"] is not second.context.data["items"]
+
+
+@pytest.mark.parametrize("publication", ["post_event", "post_and_wait"])
+def test_notification_copy_errors_propagate_before_dispatch(sources, publication, monkeypatch):
+    _, load = sources
+
+    class Uncopyable:
+        def __deepcopy__(self, memo):
+            raise TypeError("notification data cannot be copied")
+
+    dispatch = AsyncMock()
+    monkeypatch.setattr("apixis." + publication, dispatch)
+    producer = load("publisher", """
+def publish(payload):
+    return getattr(bus, publication)(event_name='snapshot', context=payload)
+""", publication=publication)
+    with pytest.raises(TypeError, match="notification data cannot be copied"):
+        producer["publish"](NotificationDTO(Uncopyable()))
+    dispatch.assert_not_called()
 
 
 async def test_queue_publication_and_subscription_use_call_site_not_callback_file(sources):
@@ -68,7 +115,7 @@ def register(callback):
     assert registration["register"](external_callback) is external_callback
     producer = load("publisher", """
 def publish(name):
-    return bus.post_event(event_name=name)
+    return bus.post_event(event_name=name, context=NotificationDTO())
 """)
     await producer["publish"]("work.internal")
     await producer["publish"]("work.ready")
@@ -95,12 +142,12 @@ def register(method):
     registration["register"](Service().operation)
     producer = load("publisher", """
 def publish(arguments):
-    return bus.post_and_wait(event_name='job.create', context=arguments, time_out=1)
+    return bus.post_and_wait(event_name='job.create', context=ReqRespDTO(request=arguments), time_out=1)
 """)
     event = await producer["publish"]({"value": 3})
     assert not event.has_error
     assert event.event_name == "publisher.job.create"
-    assert event.context == 4
+    assert get_result(event) == 4
     meta = bus.get_handler_meta("operation")
     assert meta["group"] == "consumer"
     assert meta["subscribe"] == ["publisher.job.create"]
@@ -137,10 +184,10 @@ async def test_waiter_prefixes_patterns_and_filters_preserving_result_shape(sour
     _, load = sources
     producer = load("publisher", """
 def publish(name, payload=None):
-    return bus.post_and_wait(event_name=name, context=payload, time_out=1)
+    return bus.post_and_wait(event_name=name, context=NotificationDTO(payload), time_out=1)
 """)
     names = "job.*" if shape is str else shape(["job.one", "job.two"])
-    predicate = lambda event: event.context == "accepted"
+    predicate = lambda event: event.context.data == "accepted"
     async with bus.expect_event(
         names, module="publisher", point="processed",
         filter=["job.internal"], predicate=predicate, time_out=1,
@@ -174,8 +221,8 @@ async def test_wait_event_qualifies_source_and_keeps_predicate(sources, monkeypa
 
 async def test_source_module_glob_can_observe_multiple_publishers(sources):
     _, load = sources
-    first = load("publisher", "def publish():\n    return bus.post_and_wait(event_name='ready')\n")
-    second = load("other", "def publish():\n    return bus.post_and_wait(event_name='ready')\n")
+    first = load("publisher", "def publish():\n    return bus.post_and_wait(event_name='ready', context=NotificationDTO())\n")
+    second = load("other", "def publish():\n    return bus.post_and_wait(event_name='ready', context=NotificationDTO())\n")
     observed = []
 
     async def observe(event):
@@ -196,9 +243,9 @@ async def test_nested_and_symlinked_repositories_use_real_innermost_owner(
     manager._registry.register(BaseModule("nested", "1"), directory=nested.resolve())
     alias = tmp_path / "alias"
     alias.symlink_to(nested, target_is_directory=True)
-    source = "def publish():\n    return bus.post_and_wait(event_name='ready')\n"
+    source = "def publish():\n    return bus.post_and_wait(event_name='ready', context=NotificationDTO())\n"
     (nested / "entry.py").write_text(source)
-    namespace = {"bus": bus, "__name__": "unrelated.package"}
+    namespace = {"bus": bus, "NotificationDTO": NotificationDTO, "__name__": "unrelated.package"}
     exec(compile(source, str(alias / "entry.py"), "exec"), namespace)
     monkeypatch.chdir(tmp_path.parent)
     result = await namespace["publish"]()
@@ -206,8 +253,8 @@ async def test_nested_and_symlinked_repositories_use_real_innermost_owner(
 
 
 @pytest.mark.parametrize("operation", [
-    "bus.post_event(event_name='ready')",
-    "bus.post_and_wait(event_name='ready')",
+    "bus.post_event(event_name='ready', context=NotificationDTO())",
+    "bus.post_and_wait(event_name='ready', context=NotificationDTO())",
     "bus.subscribe('ready', module='publisher')",
     "bus.unsubscribe()",
 ])
@@ -216,7 +263,7 @@ def test_unregistered_source_fails_before_dispatch(sources, tmp_path, monkeypatc
     monkeypatch.setattr("apixis.post_event", dispatch)
     monkeypatch.setattr("apixis.post_and_wait", dispatch)
     with pytest.raises(ModuleLoadError, match="No registered module owns"):
-        exec(compile(operation, str(tmp_path / "unowned.py"), "exec"), {"bus": bus})
+        exec(compile(operation, str(tmp_path / "unowned.py"), "exec"), {"bus": bus, "NotificationDTO": NotificationDTO})
     dispatch.assert_not_called()
 
 
@@ -244,4 +291,4 @@ def test_group_and_publishing_owner_cannot_be_supplied_manually():
     with pytest.raises(TypeError, match="group"):
         bus.unsubscribe(group="manual")
     with pytest.raises(TypeError, match="module"):
-        bus.post_event(event_name="ready", module="manual")
+        bus.post_event(event_name="ready", context=NotificationDTO(), module="manual")

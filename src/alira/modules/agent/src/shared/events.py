@@ -1,12 +1,13 @@
 """Agent event names and foreground request results.
 
-generation.create accepts a dict of AgentHost.create_generation keyword
-arguments. Its handler replaces event.context with the returned Generation;
-callers inspect has_error before consuming the result.
+generation.create carries ReqRespDTO whose request contains the keyword
+arguments of AgentHost.create_generation. Its handler assigns result to the
+returned Generation, retaining the request for observers.
 
 context.load.messages accepts user_uid, conversation_uid, platform and
-previous_response_id in a dict. Its handler replaces event.context with the
-chronological AliraMessage list; an empty list is a valid result.
+previous_response_id in ReqRespDTO.request. Its handler assigns result to the
+chronological AliraMessage list; an empty list is a valid result. Callers use
+get_result to propagate processing errors and cancellation.
 """
 
 AGENT_GENERATION_CREATE = "generation.create"

@@ -5,7 +5,7 @@
 | 阅读目标 | 文档 |
 | --- | --- |
 | 声明模块、配置前置依赖、实现启动和清理钩子 | [声明与生命周期](declaration-lifecycle.md) |
-| 订阅、发布、等待事件，以及方法扩展点 | [通信接口](communication.md) |
+| 统一事件模型、请求响应、通知、订阅与方法扩展点 | [通信接口](communication.md) |
 | 使用共享日志、导出文件和校验必填字段 | [日志与字段校验](shared-utilities.md) |
 | 组织目录、公开业务契约、遵守依赖方向 | [模块结构与边界](structure-contracts.md) |
 

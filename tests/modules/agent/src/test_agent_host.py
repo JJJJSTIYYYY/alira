@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from alira.kernel.comlink import bus
+from alira.kernel.comlink import ReqRespDTO, bus, get_request, get_result, set_result
 from alira.kernel.module import BaseModule
 from alira.modules.agent.src.agent_host import AgentHost
 from alira.modules.agent.src.shared.events import (
@@ -93,12 +93,13 @@ async def test_bound_creation_handler_returns_result_and_can_restart(host, ident
         host.start()
         event = await bus.post_and_wait(
             event_name=AGENT_GENERATION_CREATE,
-            context=options,
+            context=ReqRespDTO(request=options),
             time_out=1,
         )
         assert not event.has_error
         assert event.event_name == "caller.generation.create"
-        assert event.context is generation
+        assert get_result(event) is generation
+        assert get_request(event) is options
         host.stop()
         host.stop()
         assert not bus.is_registered("agent.generation.create")
@@ -112,7 +113,7 @@ async def test_creation_handler_exposes_failures(host, monkeypatch):
     )
     host.start()
     event = await bus.post_and_wait(
-        event_name=AGENT_GENERATION_CREATE, context={}, time_out=1
+        event_name=AGENT_GENERATION_CREATE, context=ReqRespDTO(request={}), time_out=1
     )
     assert event.has_error
     assert event.error_stack[0].message == "bad config"
@@ -143,8 +144,8 @@ async def test_history_accepts_empty_results_and_preserves_inputs(
     @bus.subscribe(AGENT_CONTEXT_LOAD_MESSAGES, module="agent")
     async def load(event):
         assert event.event_name == "agent.context.load.messages"
-        received.append(event.context)
-        event.context = history
+        received.append(get_request(event))
+        set_result(event, history)
 
     with pytest.raises(NotImplementedError, match="New generation creation"):
         await host.create_generation(
