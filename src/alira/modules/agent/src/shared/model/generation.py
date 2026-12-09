@@ -19,7 +19,7 @@ class Generation:
     _valid_transitions: ClassVar[dict[str, list[str]]] = {
         "pending": ["running", "aborted"],
         "running": ["suspended", "finished", "aborted"],
-        "suspended": ["running", "aborted"],
+        "suspended": ["pending", "running", "aborted"],
         "finished": [],
         "aborted": [],
     }

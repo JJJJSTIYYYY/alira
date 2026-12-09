@@ -56,6 +56,7 @@ def test_generation_transitions_reject_restarting_finished_work():
     item = Generation()
     item.transition_to("running")
     item.transition_to("suspended")
+    item.transition_to("pending")
     item.transition_to("running")
     item.transition_to("finished")
     with pytest.raises(RuntimeError, match="finished to running"):

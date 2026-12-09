@@ -84,11 +84,13 @@ assert 'alira.modules.agent.src.core.loop.agent_loop' not in sys.modules
 
 
 async def test_bound_creation_handler_returns_result_and_can_restart(host, identity):
-    generation = Generation(identity=identity, status="suspended")
+    generation = Generation(identity=identity)
     host.generation_cache[key(identity)] = generation
     options = {"identity": identity, "unsuspend": True}
 
     for _ in range(2):
+        generation.transition_to("running")
+        generation.transition_to("suspended")
         host.start()
         host.start()
         event = await bus.post_and_wait(
@@ -99,12 +101,13 @@ async def test_bound_creation_handler_returns_result_and_can_restart(host, ident
         assert not event.has_error
         assert event.event_name == "caller.generation.create"
         assert get_result(event) is generation
+        assert generation.status == "pending"
         assert get_request(event) is options
         host.stop()
         host.stop()
         assert not bus.is_registered("agent.generation.create")
 
-    assert generation.status == "suspended"
+    assert generation.status == "pending"
 
 
 async def test_creation_handler_exposes_failures(host, monkeypatch):
@@ -119,15 +122,71 @@ async def test_creation_handler_exposes_failures(host, monkeypatch):
     assert event.error_stack[0].message == "bad config"
 
 
-async def test_no_identity_skips_history_and_reaches_unimplemented_creation(
-    host, config
+async def test_creation_event_returns_prepared_context_and_keeps_request(host, config):
+    host.start()
+    request = {"config": config}
+    event = await bus.post_and_wait(
+        event_name=AGENT_GENERATION_CREATE,
+        context=ReqRespDTO(request=request),
+        time_out=1,
+    )
+    generation = get_result(event)
+    assert isinstance(generation, Generation)
+    assert generation.status == "pending"
+    assert generation.loop_parameter["config"] is config
+    assert get_request(event) is request
+
+
+async def test_new_contexts_have_independent_runtime_state(host, config):
+    first = await host.create_generation(config=config)
+    second = await host.create_generation(config=config)
+    first.loop_parameter["context"]["messages"].append(AliraUserMessage(content=[]))
+    first.loop_parameter["runtime"]["errors"].append(ValueError("first only"))
+    await first.stream_pipe.put("first only")
+    assert first.generation_id != second.generation_id
+    assert second.loop_parameter["context"]["messages"] == []
+    assert second.loop_parameter["runtime"]["errors"] == []
+    assert second.stream_pipe.empty()
+
+
+@pytest.mark.parametrize("input_kind", ["none", "single", "list"])
+async def test_no_identity_creates_pending_context_without_loading_history(
+    host, config, input_kind
 ):
     @bus.subscribe(AGENT_CONTEXT_LOAD_MESSAGES, module="agent")
     async def unexpected_history(event):
         pytest.fail("A generation without identity must not load persisted history.")
 
-    with pytest.raises(NotImplementedError, match="New generation creation"):
-        await host.create_generation(config=config)
+    message = AliraUserMessage(content=[TextContent("input")])
+    inputs = (
+        None
+        if input_kind == "none"
+        else message
+        if input_kind == "single"
+        else [message]
+    )
+    generation = await host.create_generation(inputs=inputs, config=config)
+    assert isinstance(generation, Generation)
+    assert generation.status == "pending"
+    assert generation.identity is None
+    assert generation.loop_parameter["identity"] is None
+    assert generation.loop_parameter["config"] is config
+    assert generation.loop_parameter["context"] == {
+        "goal": None,
+        "role_definition": None,
+        "sandbox": None,
+        "todos": None,
+        "skills": None,
+        "messages": [] if inputs is None else [message],
+        "tool_calls": None,
+    }
+    assert generation.loop_parameter["runtime"] == {
+        "llm_calls": 0,
+        "errors": [],
+        "retries": 0,
+    }
+    assert generation.stream_pipe.empty()
+    assert not host.generation_cache
 
 
 @pytest.mark.parametrize("has_history", [False, True])
@@ -147,15 +206,19 @@ async def test_history_accepts_empty_results_and_preserves_inputs(
         received.append(get_request(event))
         set_result(event, history)
 
-    with pytest.raises(NotImplementedError, match="New generation creation"):
-        await host.create_generation(
-            inputs=inputs,
-            identity=identity,
-            config=config,
-            previous_response_id="branch",
-        )
+    generation = await host.create_generation(
+        inputs=inputs,
+        identity=identity,
+        config=config,
+        previous_response_id="branch",
+    )
 
     assert inputs == original
+    assert generation.status == "pending"
+    assert generation.identity is identity
+    assert generation.loop_parameter["context"]["messages"] == history + inputs
+    assert generation.loop_parameter["context"]["messages"] is not inputs
+    assert host.generation_cache[key(identity)] is generation
     assert received == [
         {
             "user_uid": identity["id"],
@@ -194,7 +257,37 @@ async def test_suspended_generation_is_returned_without_config_or_history(
     generation = Generation(identity=identity, status="suspended")
     host.generation_cache[key(identity)] = generation
     assert await host.create_generation(identity=identity, unsuspend=True) is generation
-    assert generation.status == "suspended"
+    assert generation.status == "pending"
+
+
+@pytest.mark.parametrize(
+    "previous_status", [None, "pending", "running", "suspended", "finished", "aborted"]
+)
+async def test_new_context_replaces_cache_without_starting_or_changing_existing_work(
+    host, identity, config, previous_status
+):
+    previous = (
+        Generation(identity=identity, status=previous_status)
+        if previous_status
+        else None
+    )
+    if previous is not None:
+        host.generation_cache[key(identity)] = previous
+
+    @bus.subscribe(AGENT_CONTEXT_LOAD_MESSAGES, module="agent")
+    async def load(event):
+        set_result(event, [])
+
+    generation = await host.create_generation(
+        identity=identity,
+        config=config,
+        unsuspend=previous_status != "suspended",
+    )
+    assert generation is not previous
+    assert generation.status == "pending"
+    assert host.generation_cache[key(identity)] is generation
+    if previous is not None:
+        assert previous.status == previous_status
 
 
 async def test_new_generation_requires_config(host):

@@ -75,7 +75,7 @@ class AgentHost:
         config: Config | None = None,
         unsuspend: bool = False,
     ) -> Generation:
-        """Prepare a new generation, or retrieve a suspended conversation.
+        """Return a prepared generation context without starting execution.
 
         Args:
             inputs: Current input message(s), borrowed without modifying the list.
@@ -83,35 +83,43 @@ class AgentHost:
             identity: Conversation to load; None skips persisted history loading.
             config: Required for a new generation; unused when retrieving a
                 suspended generation.
-            unsuspend: Return the cached suspended generation if one exists.
-                This method does not transition its status or execute it.
+            unsuspend: Return the cached suspended generation if one exists,
+                transitioning it to pending without starting execution.
 
         Returns:
-            The cached suspended generation when found.
+            A new pending Generation with history, inputs, config and fresh
+            runtime state, or the cached generation reset from suspended to
+            pending when requested, retaining its context and runtime state.
+            Valid conversations cache the new object by identity, replacing the
+            previous cached reference without changing that object's status.
+            Generations without a valid conversation identity are not cached.
+            Identity, config and message objects are borrowed; message lists,
+            context and runtime containers belong to the new generation.
 
         Raises:
             RuntimeError: Config is absent, or history loading fails/returns an
                 invalid payload. Empty history is valid.
             TimeoutError: History loading exceeds five seconds.
             asyncio.CancelledError: The caller or admitted history event is cancelled.
-            NotImplementedError: Preparation succeeds but new generation creation
-                is not implemented yet.
 
         The history handler assigns ReqRespDTO.result to a message list before
         foreground completion. No history handler or an invalid result is an
         error. A generation.create request uses this method's keyword arguments
         as ReqRespDTO.request; success assigns the Generation to its result.
+        This method makes no model calls and starts no loop or background task.
         """
-        if (
-            unsuspend
-            and identity is not None
-            and is_valid_conversation_identity(identity)
-        ):
-            existing_generation = self.generation_cache.get(key(identity))
+        conversation_key = (
+            key(identity)
+            if identity is not None and is_valid_conversation_identity(identity)
+            else None
+        )
+        if unsuspend and conversation_key is not None:
+            existing_generation = self.generation_cache.get(conversation_key)
             if (
                 existing_generation is not None
                 and existing_generation.status == "suspended"
             ):
+                existing_generation.transition_to("pending")
                 return existing_generation
 
         if not config:
@@ -120,15 +128,17 @@ class AgentHost:
         messages: list[AliraMessage] = (
             list(inputs) if isinstance(inputs, list) else [inputs] if inputs else []
         )
-        if identity is not None and is_valid_conversation_identity(identity):
+        if conversation_key is not None:
             event = await bus.post_and_wait(
                 event_name=AGENT_CONTEXT_LOAD_MESSAGES,
-                context=ReqRespDTO(request={
-                    "user_uid": identity["id"],
-                    "conversation_uid": identity["conversation_uid"],
-                    "platform": identity["platform"],
-                    "previous_response_id": previous_response_id,
-                }),
+                context=ReqRespDTO(
+                    request={
+                        "user_uid": identity["id"],
+                        "conversation_uid": identity["conversation_uid"],
+                        "platform": identity["platform"],
+                        "previous_response_id": previous_response_id,
+                    }
+                ),
                 time_out=5,
             )
             history = get_result(event)
@@ -136,7 +146,7 @@ class AgentHost:
                 raise RuntimeError("Failed to load messages from context.")
             messages[:0] = history
 
-        _loop_parameter = LoopParameter(
+        loop_parameter = LoopParameter(
             identity=identity,
             context={
                 "goal": None,
@@ -155,4 +165,7 @@ class AgentHost:
             },
         )
 
-        raise NotImplementedError("New generation creation is not implemented.")
+        generation = Generation(identity=identity, loop_parameter=loop_parameter)
+        if conversation_key is not None:
+            self.generation_cache[conversation_key] = generation
+        return generation
