@@ -21,7 +21,7 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 
 | 模型 | 字段 | 用途 |
 | --- | --- | --- |
-| `ReqRespDTO(request=arguments, result=None)` | `request` 为关键字参数字典，`result` 为业务结果 | 请求响应；处理器写结果后插件仍能读取请求 |
+| `ReqRespDTO(request=arguments, result=None)` | `request` 为共享可变的参数字典，`result` 为业务结果 | 请求响应；处理器和插件可修改请求，请求与结果分别保留 |
 | `NotificationDTO(data=payload)` | `data` 为任意业务对象，可为 `None` | 普通通知；没有请求或响应通道 |
 
 `EventDTO` 是这两类模型的联合类型。`post_event` 和 `post_and_wait` 都要求传入 `context`，
@@ -33,15 +33,18 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 
 | 接口 | 行为 |
 | --- | --- |
-| `get_request(event)` | 返回请求字典；处理失败后仍可读取，便于插件观察 |
+| `get_request(event)` | 返回共享请求字典，供插件读取或修改；处理失败后仍可读取 |
 | `set_request(event, request)` | 替换请求字典，保留 result 和 DTO 实例 |
 | `get_result(event)` | 检查失败和取消后返回 result；自身不等待处理 |
 | `set_result(event, result)` | 写入结果，保留请求、context 实例和错误状态 |
 
 四个接口只适用于 `ReqRespDTO`；通知处理器读取 `event.context.data`。
-请求的拥有者负责写入结果，观察插件与等待者只读消费。只有业务契约明确允许的处理器才能使用
-`set_request` 调整请求；它不会重新发起处理。一般结果写入不会修改原始请求。
-`ReqRespDTO` 保持共享引用，观察者不能就地修改请求中的嵌套对象。
+`ReqRespDTO` 不限制 request 的修改。处理器和插件可以通过 `get_request` 就地修改字典及嵌套对象，
+也可以通过 `set_request` 替换整个请求字典。数据保持共享引用，不复制或冻结；
+后续处理器读取当前请求，持有原对象引用的调用者和插件也能看到就地修改。
+替换字典不会改变已持有的旧字典引用，也不会重新执行之前的处理器。
+调整请求的插件应通过优先级或 `between_handlers` 安排在消费请求的处理器之前。
+写入 result 不会替换 request；等待者继续只观察事件，不承担请求处理职责。
 `NotificationDTO` 在调用 `post_event` 或 `post_and_wait` 时对整个 DTO 及嵌套数据进行深拷贝，
 无需等到 await 才生成快照。发布者后续修改原数据不会改变通知，同一 DTO 多次发布也分别生成快照。
 通知数据必须支持 `deepcopy`；拷贝失败在发布接口调用时直接抛出，不入队，也不回退到共享原对象。
@@ -53,7 +56,9 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 `module` 必填，表示事件的**来源模块**。事件名和排除模式均传模块内名称，例如在 tool 模块中订阅
 `bus.subscribe("loop.tools", module="agent")`，实际匹配 `agent.loop.tools`，订阅组自动为 `tool`。
 来源模块可以使用 glob，例如 `module="*"` 匹配多个来源。
-事件名和 glob 模式区分大小写，处理器名称在共享注册表中唯一，不因 group 不同而隔离。
+事件名和 glob 模式区分大小写。处理器名称自动添加订阅调用模块前缀，
+例如 database 中的 `name="context.load"` 实际注册为 `database.context.load`；
+不同模块可以使用相同局部名称，同一模块内仍按 `exist_ok` 决定替换或报错。
 
 订阅组由 `bus.subscribe(...)` 调用处源码所属模块决定，与处理器函数定义在哪个模块无关。
 内核使用 `ModuleManager.module_name_for_path` 匹配运行时登记的真实仓库目录，嵌套仓库取最内层模块，
@@ -62,10 +67,10 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 
 | 选项 | 行为 |
 | --- | --- |
-| `name` | 注册名；默认取函数名。建议加模块前缀 |
+| `name` | 模块内注册名；默认取函数名，始终自动添加订阅调用模块前缀，不应手写该前缀 |
 | `exist_ok=True` | 默认允许替换同名注册；需要发现意外重复时设为 `False` |
 | `priority` | 数值越大越先执行，同优先级保留注册顺序 |
-| `between_handlers` | 相对已有处理器插入；不能同时指定 `priority` |
+| `between_handlers` | 使用同模块已有处理器的局部名称相对插入，None 保留开放边界；不能同时指定 `priority` |
 | `filter_event` | 模块内排除模式，同样添加 `module` 前缀 |
 | `background` | 为真时不等待处理器结束就继续后续派发 |
 | `stop_when_error` | 控制已有错误时是否跳过当前核心处理函数，不等于阻止全部错误通知 |
@@ -75,12 +80,19 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 `on_accepted`、`on_has_error`、`on_error`、`on_cancelled` 是可选异步通知回调，
 执行顺序及事件接受规则由 Apixis 决定，不要将通知回调等同于业务成功确认。
 
-`bus.unsubscribe(handler_name)` 按全局处理器名称删除单个注册；`bus.unsubscribe()` 删除调用模块名对应的整组订阅。
+`bus.unsubscribe(handler_name)` 使用模块内名称，只删除调用模块的对应注册；
+`bus.unsubscribe()` 删除调用模块名对应的整组订阅。
 `subscribe` 和 `unsubscribe` 均不接收 `group`，调用者不能手动指定订阅组。
-默认 `missing_ok=True`，未知注册不报错；无参数注销要求调用点属于已注册模块。
+默认 `missing_ok=True`，未知注册不报错；两种注销方式均要求调用点属于已注册模块。
 注销完成会影响后续出队事件，已经出队并捕获处理器链的事件仍可能执行原处理器。
 因此注销不能代替任务停止、资源协调和模块自有任务的等待。
 临时等待器的监听由 Apixis 单独管理，不属于这种模块订阅组；应退出等待上下文或取消并等待其任务。
+
+`bus.get_handler_meta(handler_name)` 和 `bus.is_registered(handler_name)` 默认查询调用模块的局部名称。
+跨模块检查时显式指定 `module`，例如 `bus.is_registered("context.load", module="database")`。
+查询返回的元数据保留完整名称；排序边界也保留完整名称。
+名称中的点只是局部名称的一部分，传入已经带模块前缀的名称仍会再加一次前缀。
+订阅的模块归属在调用 `subscribe` 时确定，延后应用装饰器或适配其他模块的方法不会改变它。
 
 ## 订阅普通异步方法
 
@@ -98,8 +110,9 @@ bus.subscribe(EVENT_NAME, module=SOURCE_MODULE)(as_event_handler(service.operati
 仍由 `bus.subscribe` 处理来源限定、订阅组和注册选项，模块关闭时照常注销。
 
 请求使用 `ReqRespDTO(request=arguments)`，方法默认参数照常生效。
-处理器调用 `await method(**request)`，成功后只写入 DTO 的 `result`，包括有效的 `None`。
-请求和 DTO 实例始终保留，后续插件可以同时调用 `get_request` 和 `get_result`。
+处理器执行时读取当前 request，再调用 `await method(**request)`，因此能消费前置插件修改或替换后的参数。
+成功后只写入 DTO 的 `result`，包括有效的 `None`，不会自行替换 request 或 DTO；
+后续插件可以继续修改请求，也可以同时调用 `get_request` 和 `get_result`。
 参数错误和方法异常由 Apixis 记录；失败或取消时适配器不写入结果。
 通知事件及需要直接控制事件的处理器使用普通 `bus.subscribe`。
 
@@ -116,7 +129,7 @@ bus.subscribe(EVENT_NAME, module=SOURCE_MODULE)(as_event_handler(service.operati
 | --- | --- |
 | `await bus.post_event(event_name=..., context=..., event_type=...)` | 事件进入队列，可能等待队列容量；不表示处理或保存完成 |
 | `await bus.post_and_wait(event_name=..., context=..., time_out=...)` | 这次发布的同一个事件完成前台处理，按 `event_id` 关联 |
-| `bus.get_handler_meta(name)` / `bus.is_registered(name)` | 查询注册元数据副本或是否注册，不创建核心 |
+| `bus.get_handler_meta(name, module=...)` / `bus.is_registered(name, module=...)` | 查询指定模块的局部注册名，不创建核心；省略 module 使用调用模块 |
 | `bus.get_event_runtime_status()` | 在所属循环读取不可变运行时状态，不启动或创建核心 |
 
 事件类别默认 `EventType.DEFAULT`；还可使用 `TRANSIENT`、`WORKFLOW`、`LIFECYCLE`、`INFO`、`WARNING`、`ERROR`。
@@ -236,8 +249,10 @@ async def compute(value: int) -> int:
 
 入口处理器调整响应中的 `args`、`kwargs`；设置 `refuse=True` 时跳过被装饰函数并返回响应的 `returns`。
 出口处理器调整响应的 `returns`。也可用 `set_result` 替换整个 `ComlinkData`。
-原始请求用于观察，应保持只读；入口响应的 kwargs 字典独立于请求字典，嵌套业务对象仍是借用引用。
-修改返回对象时也应替换 `returns`，避免就地修改与原始请求共享的嵌套值。
+request 最初描述该扩展点的参数和返回值，插件可以修改或替换它。
+实际调用仍由 result 中的 `ComlinkData` 控制：通过它修改参数、拒绝调用或替换返回值。
+替换 request 中的参数字段不会自动替换 `ComlinkData`；入口响应的 kwargs 字典独立于请求的 kwargs 字典，
+嵌套业务对象保持共享引用。装饰器只发布扩展事件，不注册 handler，因此不需要另加 handler 名称前缀。
 返回的 DTO 或扩展响应类型不符时抛 `TypeError`。
 
 底层 `post_and_wait` 的超时向外抛 `TimeoutError`，不自动重试。

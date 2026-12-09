@@ -4,7 +4,7 @@ from enum import IntEnum
 
 
 class StoreCode(IntEnum):
-    """Codes shared by query_store and the database services."""
+    """Codes shared by store requests and the database services."""
 
     SUCCESS = 0
     INVALID_PAYLOAD = 1001

@@ -2,6 +2,7 @@
 
 import copy
 import inspect
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
@@ -330,33 +331,6 @@ class StoreExecutor:
             return res
         await self._cache_call(self.cache_store.delete_messages, payload)
 
-        deleted_messages = res.get("messages", []) or []
-        mem_ids = []
-        for message in deleted_messages:
-            mem_id = message.get("message_uid")
-            if not mem_id:
-                continue
-            mem_ids.append(mem_id)
-
-        if mem_ids:
-            context_payload = {
-                "user_uid": payload.get("user_uid", ""),
-                "conversation_uid": payload.get("conversation_uid", ""),
-                "memory_ids": mem_ids,
-            }
-
-            res = await self.data_store.delete_compressed_contexts(context_payload)
-            if res["code"] != StoreCode.SUCCESS:
-                return res
-            await self._invalidate_resources(
-                {
-                    "cache_group": (
-                        f"compressed-context:{payload.get('user_uid') or '-'}"
-                    ),
-                    "cache_key": payload.get("conversation_uid") or "-",
-                }
-            )
-
         return {
             "success": True,
             "messages": {},
@@ -369,7 +343,7 @@ class StoreExecutor:
         allow_roles: tuple[str, ...],
         guess_children: bool,
     ) -> dict:
-        """Load a message set once, then assemble and cache its selected branch."""
+        """Build the main branch, then insert its independently stored summaries."""
         current_node_id = payload.get("current_node_id")
         if current_node_id == "-":
             cached = await self._cache_call(self.cache_store.get_branch_chain, payload)
@@ -400,17 +374,45 @@ class StoreExecutor:
             allow_roles=allow_roles,
             guess_children=guess_children,
         )
-        messages = [
-            AliraMessageExtension.from_record(record)
-            for record in copy.deepcopy(records)
-        ]
+        compressed_records = []
+        if chain:
+            contexts = await self.data_store.list_compressed_contexts(
+                {
+                    "user_uid": payload["user_uid"],
+                    "conversation_uid": payload["conversation_uid"],
+                    "node_ids": list(dict.fromkeys(chain)),
+                }
+            )
+            if contexts["code"] != StoreCode.SUCCESS:
+                return contexts
+            compressed_records = contexts["messages"]
+        records = copy.deepcopy(records)
+        visible_chain = chain
+        if compressed_records:
+            by_anchor = defaultdict(list)
+            for context in compressed_records:
+                by_anchor[context["last_node_id"]].append(context)
+            last_positions = {
+                record["node_id"]: index for index, record in enumerate(records)
+            }
+            merged = []
+            visible_chain = []
+            for index, record in enumerate(records):
+                merged.append(record)
+                if index == last_positions[record["node_id"]]:
+                    merged.extend(by_anchor.get(record["node_id"], ()))
+            records = merged
+            for record in records:
+                if not visible_chain or visible_chain[-1] != record["node_id"]:
+                    visible_chain.append(record["node_id"])
+        messages = [AliraMessageExtension.from_record(record) for record in records]
         logger.info("Current node_id_chain: %s", chain)
         await self._cache_call(
             self.cache_store.set_branch_chain,
             {**payload, "node_id_chain": chain},
         )
         del result["success"], result["code"]
-        result.update(messages=messages, branches=branches, current_chain=chain)
+        result.update(messages=messages, branches=branches, current_chain=visible_chain)
         return {"success": True, "messages": result}
 
     @store_action
@@ -426,7 +428,11 @@ class StoreExecutor:
             ``{"success": True, "code": 0, "messages": result}``, where result is
             ``{"messages": list[AliraMessage], "branches": dict, "current_chain":
             list[str]}``. Messages contain only the selected branch through the
-            requested node. Optional next_cursor and cache_hit are retained here.
+            requested main node. Compressed messages are inserted after the last
+            visible row of their anchor node, regardless of their creation cursor.
+            ``current_chain`` includes their node IDs; cached branch selections
+            and ``branches`` contain only main nodes. Optional next_cursor and
+            cache_hit describe the main-message read and are retained here.
             Failure: ``{"success": False, "code": int, "messages": str}``, using
             the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
@@ -450,7 +456,10 @@ class StoreExecutor:
             ``{"success": True, "code": 0, "messages": result}``, where result is
             ``{"messages": list[AliraMessage], "branches": dict, "current_chain":
             list[str]}``. Messages include the selected branch through its leaf.
-            Optional next_cursor and cache_hit are retained in the same dictionary.
+            Compressed messages follow their main-node anchors, in creation order
+            when several share an anchor. ``current_chain`` includes compressed
+            node IDs; cached selections and branch metadata contain only main
+            nodes. Optional next_cursor and cache_hit describe main-message reads.
             Failure: ``{"success": False, "code": int, "messages": str}``, using
             the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
@@ -648,48 +657,46 @@ class StoreExecutor:
 
     @store_action
     async def list_compressed_contexts(self, payload: dict) -> dict:
-        """List the conversation's active compressed contexts.
+        """List independently stored compressed-message records.
 
         Args:
-            payload: Required ``user_uid`` and ``conversation_uid``.
+            payload: Required ``user_uid`` and ``conversation_uid``. Optional
+                ``node_ids`` limits anchor nodes; an empty list returns no rows.
 
         Returns:
-            Success: ``{"success": True, "code": 0, "messages": rows}``, with zero or one row
-                containing ``memory_id``, ``content`` and integer
-                ``created_timestamp`` (Unix microseconds).
+            Success: ``{"success": True, "code": 0, "messages": rows}``.
+                Rows contain decoded message-record fields and ``last_node_id``,
+                ordered by anchor, then creation cursor. Reads go directly to
+                SQLite so branch filters and summary mutations cannot share a
+                stale conversation-wide resource-cache entry.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
         """
-        return await self._read_through_resource(
-            payload,
-            cache_group=(f"compressed-context:{payload.get('user_uid') or '-'}"),
-            cache_key=payload.get("conversation_uid") or "-",
-            reader=self.data_store.list_compressed_contexts,
-        )
+        return await self.data_store.list_compressed_contexts(payload)
 
     @store_action
     async def create_compressed_context(self, payload: dict) -> dict:
-        """Create a compressed context and invalidate its conversation cache.
+        """Snapshot and persist a compressed message outside the main message tree.
 
         Args:
-            payload: Required ``memory_id``, ``user_uid``, ``conversation_uid``
-                and string ``content``. The memory ID must be unique; user and
-                conversation foreign keys must exist.
+            payload: Required ``user_uid``, ``conversation_uid``, ``last_node_id``
+                and ``message`` (AliraCompressedMessage or flat record). The
+                anchor must exist in the same conversation. The caller retains
+                ownership. See DataService.create_compressed_context for fields.
 
         Returns:
-            Success: ``{"success": True, "code": 0, "messages": {}}``.
+            Success: ``{"success": True, "code": 0, "messages": {"msg_cursor": int, "timestamp": str}}``.
+                Does not add main-message records or change the cached branch.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
         """
-        return await self._write_resource(
-            payload,
-            self.data_store.create_compressed_context,
-            {
-                "cache_group": f"compressed-context:{payload.get('user_uid') or '-'}",
-                "cache_key": payload.get("conversation_uid") or "-",
-            },
+        message = payload["message"]
+        if isinstance(message, AliraMessageExtension):
+            message = message.to_record()
+        return await self.data_store.create_compressed_context(
+            {**payload, "message": copy.deepcopy(message)}
         )
 
     # --------------------------------------------------

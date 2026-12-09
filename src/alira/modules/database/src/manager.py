@@ -7,7 +7,6 @@ from pathlib import Path
 from threading import Lock, Thread
 from typing import TYPE_CHECKING
 
-from alira.kernel.lifespan.auto_init import auto_init
 from alira.modules.database.config import WORKER_COUNT
 from alira.modules.database.src.utils.errors import StoreCode, StoreError
 from alira.modules.database.src.utils.handlers import service_handler
@@ -15,7 +14,7 @@ from alira.modules.database.src.utils.handlers import service_handler
 if TYPE_CHECKING:
     from alira.modules.database.src.runtime import _StoreRuntime
 
-__all__ = ["StoreManager", "query_store"]
+__all__ = ["StoreManager"]
 
 
 @dataclass
@@ -64,6 +63,22 @@ class StoreManager:
         self._worker_count = worker_count
         self._guard = Lock()
         self._state: _ThreadState | None = None
+
+    @property
+    def is_running(self) -> bool:
+        """Whether startup succeeded and the store is accepting requests.
+
+        Read a thread-safe snapshot without creating a thread, waiting for
+        transitions, or querying the database. False during startup and shutdown.
+        """
+        with self._guard:
+            state = self._state
+            return (
+                state is not None
+                and not state.stopping
+                and state.ready.done()
+                and state.ready.exception() is None
+            )
 
     async def start(self) -> None:
         """Start once, waiting for thread-local services to become ready."""
@@ -198,31 +213,3 @@ class StoreManager:
             with self._guard:
                 state.stopping = True
             await runtime.stop()
-
-
-_store_manager = StoreManager()
-auto_init.register(_store_manager)
-
-
-async def query_store(action: str, payload: dict) -> dict:
-    """Execute a database action through the application-owned manager.
-
-    Args:
-        action: Registered StoreExecutor action, for example ``create_user``,
-            ``verify_user`` or ``list_all_user``.
-        payload: Action-specific dictionary. Registration takes
-            ``{"user_name": str}``; verification takes ``{"user_uid": str}``
-            or ``{"user_name": str}`` (both require a single matching user).
-            Listing users takes ``{}``. Other payloads are documented on
-            StoreExecutor's corresponding action.
-
-    Returns:
-        Exactly ``{"success": bool, "code": int, "messages": dict | list | str}``.
-        Success uses code 0 and dict/list results (``{}`` for a completed mutation).
-        User registration/verification return ``{"user_uid": str, "user_name": str}``
-        in messages; listing returns a list of those dictionaries. Failure uses
-        a nonzero code and fixed string from database.utils.errors, without
-        exception details. Business rejections use success=True; unexpected
-        exceptions use success=False. Check code == 0 for business success. Cancellation propagates to the caller.
-    """
-    return await _store_manager.query(action, payload)

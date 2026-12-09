@@ -196,14 +196,14 @@ class AliraBot:
         return messages[-1].node_id
 
     def _fill_business_extension(
-        self, message: AliraAssistantMessage, parent_id: str = '-'
+        self, message: AliraMessage, parent_id: str = '-', role: str = 'assistant',
     ) -> None:
         """Fill generation identity and node fields."""
         generation = get_generation()
         user_uid = generation.user_uid
         conversation_uid = generation.conversation_uid
         generation_id = generation.generation_id
-        node_id = generation.get_node_id(role='assistant')
+        node_id = generation.get_node_id(role)
         message.user_uid = user_uid
         message.conversation_uid = conversation_uid
         message.generation_id = generation_id
@@ -536,6 +536,8 @@ class AliraBot:
 
         Returns:
             A new AliraCompressedMessage summarizing all supplied messages.
+            Its business fields come from the current generation_context, using
+            a user node ID and the last supplied message's node_id as parent_id.
             Summary length is controlled by the generation API's max_tokens.
             Input messages, prompts and tool permissions are not modified.
             get_last_completed_message() exposes the compression assistant result
@@ -593,12 +595,15 @@ class AliraBot:
                 fake_tool_name="build_compressed_context", max_retries=max_retries, **options,
             )
         completed_message = AliraAssistantMessage.from_middleware(response)
-        self._fill_business_extension(completed_message, self._get_parent_id(messages))
+        parent_id = self._get_parent_id(messages)
+        self._fill_business_extension(completed_message, parent_id)
         self.last_completed_message = completed_message
         if compress_schema is not None:
             data = json.loads(completed_message.content[-1].text)
             if compress_schema is CompressedContext:
-                return CompressedContext.model_construct(**data).to_message()
+                compressed_message = CompressedContext.model_construct(**data).to_message()
+                self._fill_business_extension(compressed_message, parent_id, role="user")
+                return compressed_message
             sections = []
             for key, value in data.items():
                 body = value if isinstance(value, str) else yaml.safe_dump(
@@ -610,9 +615,11 @@ class AliraBot:
             text = "\n".join(
                 part.text for part in completed_message.content if isinstance(part, TextContent)
             )
-        return AliraCompressedMessage(content=[TextContent(
+        compressed_message = AliraCompressedMessage(content=[TextContent(
             f"<compressed_context>\n{text}\n</compressed_context>"
         )])
+        self._fill_business_extension(compressed_message, parent_id, role="user")
+        return compressed_message
 
     def get_last_completed_message(self) -> AliraAssistantMessage | None:
         """Return the last successful result, or None before completion.

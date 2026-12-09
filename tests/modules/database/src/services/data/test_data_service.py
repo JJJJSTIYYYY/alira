@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import text
 
 from alira.modules.database.src.services.data import DataService
+from alira.modules.agent.src.shared.model.message import AliraCompressedMessage, AliraUserMessage
 
 
 @pytest.fixture
@@ -554,24 +555,25 @@ async def test_users_conversations_and_messages(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_compressed_context(db, monkeypatch):
     await create_user_and_conversation(db, monkeypatch)
-
-    assert await db.create_compressed_context(
-        {
-            "memory_id": "memory-1",
-            "user_uid": "user-1",
-            "conversation_uid": "conv-1",
-            "content": "remember this",
-        }
-    ) == {"code": 0, "success": True, "messages": {}}
+    payload = {"user_uid": "user-1", "conversation_uid": "conv-1"}
+    assert (await db.append_message({
+        **payload, "message": AliraUserMessage(node_id="anchor").to_record(),
+    }))["code"] == 0
+    created = await db.create_compressed_context({
+        **payload,
+        "last_node_id": "anchor",
+        "message": AliraCompressedMessage(message_uid="summary-1").to_record(),
+    })
+    assert created["code"] == 0
+    assert created["messages"]["msg_cursor"] == 2
     memory = (
-        await db.list_compressed_contexts(
-            {"user_uid": "user-1", "conversation_uid": "conv-1"}
-        )
+        await db.list_compressed_contexts(payload)
     )["messages"][0]
-    assert memory["memory_id"] == "memory-1"
+    assert memory["message_uid"] == "summary-1"
+    assert memory["last_node_id"] == "anchor"
     await db.delete_compressed_contexts(
         {
-            "memory_ids": ["memory-1"],
+            "message_uids": ["summary-1"],
             "user_uid": "user-1",
             "conversation_uid": "conv-1",
         }
@@ -583,7 +585,7 @@ async def test_compressed_context(db, monkeypatch):
     )["messages"] == []
     assert (
         await db.delete_compressed_contexts(
-            {"memory_ids": [], "user_uid": "user-1", "conversation_uid": "conv-1"}
+            {"message_uids": [], "user_uid": "user-1", "conversation_uid": "conv-1"}
         )
     )["success"]
 

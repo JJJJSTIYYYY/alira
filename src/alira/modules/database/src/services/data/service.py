@@ -2,7 +2,6 @@
 
 import asyncio
 import re
-import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -44,6 +43,7 @@ from alira.modules.database.src.services.data.schema import (
     cron_task,
     llm_provider,
     mcp_server,
+    message_nodes,
     messages,
     users,
 )
@@ -73,6 +73,11 @@ from alira.shared.logger import logger
 
 MESSAGE_RECORD_COLUMNS = tuple(
     column for column in messages.c if column.name not in {"id", "conversation_id"}
+)
+COMPRESSED_RECORD_COLUMNS = tuple(
+    column
+    for column in compressed_context.c
+    if column.name not in {"id", "conversation_id"}
 )
 
 
@@ -455,6 +460,7 @@ class DataService:
                 ``message_uid`` is required. ``generation_id``, ``node_id`` and
                 ``parent_id`` default to empty strings; ``metadata`` and
                 ``extensions`` default to objects. JSON values are native data.
+                Compressed messages must use ``create_compressed_context``.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {"msg_cursor": int, "timestamp": str}}``.
@@ -469,6 +475,10 @@ class DataService:
             Business rejection: ``{"success": True, "code": int, "messages": str}``,
                 with a nonzero code and standard message, returned directly.
         """
+        return await self._append_message_record(payload, messages)
+
+    async def _append_message_record(self, payload: dict, table: Table) -> dict:
+        """Allocate a cursor and store a message atomically in its owning table."""
         user_uid = payload["user_uid"]
         conversation_uid = payload["conversation_uid"]
         message = payload["message"]
@@ -478,7 +488,31 @@ class DataService:
             if message.get(field) is not None and not isinstance(message[field], dict):
                 return business_error_result(StoreCode.INVALID_PAYLOAD)
         validate_messages([message_wire_from_record(message)])
-        role = message["role"]
+        values = {
+            "message_uid": message["message_uid"],
+            "user_uid": user_uid,
+            "conversation_uid": conversation_uid,
+            "generation_id": message.get("generation_id", ""),
+            "node_id": message.get("node_id", ""),
+            "parent_id": message.get("parent_id", ""),
+            "role": message["role"],
+            "name": message.get("name"),
+            "content": encode_json(message["content"]),
+            "protocol": message.get("protocol"),
+            "item": encode_optional_json(message.get("item")),
+            "usage": encode_optional_json(message.get("usage")),
+            "call_id": message.get("call_id"),
+            "metadata": encode_json(message.get("metadata"), default={}),
+            "extensions": encode_json(message.get("extensions"), default={}),
+        }
+        activity = {
+            "latest_cursor": conversations.c.latest_cursor + 1,
+            "last_active_at": func.current_timestamp(),
+        }
+        if table is messages:
+            activity["has_new_message"] = 0 if message["role"] == "user" else 1
+        else:
+            values["last_node_id"] = payload["last_node_id"]
         async with self._transaction() as connection:
             # Allocate the cursor with the first write. SQLite serializes this
             # UPDATE across engines, avoiding a read-then-write race.
@@ -490,11 +524,7 @@ class DataService:
                         conversations.c.conversation_uid == conversation_uid,
                         conversations.c.is_deleted == 0,
                     )
-                    .values(
-                        latest_cursor=conversations.c.latest_cursor + 1,
-                        last_active_at=func.current_timestamp(),
-                        has_new_message=0 if role == "user" else 1,
-                    )
+                    .values(**activity)
                     .returning(conversations.c.id, conversations.c.latest_cursor)
                 )
             )
@@ -502,34 +532,37 @@ class DataService:
             if conversation is None:
                 return business_error_result(StoreCode.CONVERSATION_NOT_FOUND)
             cursor = conversation["latest_cursor"]
+            if table is messages:
+                await database_io(
+                    connection.execute(
+                        sqlite_insert(message_nodes)
+                        .values(
+                            conversation_id=conversation["id"],
+                            node_id=values["node_id"],
+                        )
+                        .on_conflict_do_nothing(
+                            index_elements=["conversation_id", "node_id"],
+                        )
+                    )
+                )
             result = await database_io(
                 connection.execute(
-                    insert(messages)
+                    insert(table)
                     .values(
-                        message_uid=message["message_uid"],
+                        **values,
                         msg_cursor=cursor,
-                        user_uid=user_uid,
                         conversation_id=conversation["id"],
-                        conversation_uid=conversation_uid,
-                        generation_id=message.get("generation_id", ""),
-                        node_id=message.get("node_id", ""),
-                        parent_id=message.get("parent_id", ""),
-                        role=role,
-                        name=message.get("name"),
-                        content=encode_json(message["content"]),
-                        protocol=message.get("protocol"),
-                        item=encode_optional_json(message.get("item")),
-                        usage=encode_optional_json(message.get("usage")),
-                        call_id=message.get("call_id"),
-                        metadata=encode_json(message.get("metadata"), default={}),
-                        extensions=encode_json(message.get("extensions"), default={}),
                     )
-                    .returning(messages.c.id, messages.c.timestamp)
+                    .returning(table.c.id, table.c.timestamp)
                 )
             )
             inserted = result.mappings().one()
             timestamp = inserted["timestamp"]
-        if self._embedding is not None and role in {"user", "assistant"}:
+        if (
+            table is messages
+            and self._embedding is not None
+            and message["role"] in {"user", "assistant"}
+        ):
             self._schedule_embedding(inserted["id"])
         return {
             "success": True,
@@ -555,8 +588,9 @@ class DataService:
             Success: ``{"success": True, "code": 0, "messages": [{"message_uid": str}, ...]}``.
                 Only truthy stored message IDs are returned. Unmatched node IDs
                 contribute no rows; empty input is a failure.
-                Matching vectors are physically removed from every model table
-                in the same transaction, including when embedding is disabled.
+                Contexts anchored to the deleted nodes are soft-deleted in the
+                same transaction. Matching vectors are physically removed from
+                every model table, including when embedding is disabled.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table.
             Business rejection: ``{"success": True, "code": int, "messages": str}``,
@@ -581,6 +615,18 @@ class DataService:
                 )
             )
             deleted_rows = result.mappings().all()
+            await database_io(
+                connection.execute(
+                    update(compressed_context)
+                    .where(
+                        compressed_context.c.user_uid == user_uid,
+                        compressed_context.c.conversation_uid == conversation_uid,
+                        compressed_context.c.last_node_id.in_(node_ids),
+                        compressed_context.c.is_deleted == 0,
+                    )
+                    .values(is_deleted=1)
+                )
+            )
             if deleted_rows:
                 # Old model tables remain searchable after switching back, so
                 # deletions must also remove their entries while embedding is off.
@@ -951,65 +997,73 @@ class DataService:
 
     @service_handler
     async def list_compressed_contexts(self, payload: dict) -> dict:
-        """Get only the latest undeleted compressed context for a conversation.
+        """Read undeleted compressed messages, optionally for selected nodes.
 
         Args:
             payload: Required ``user_uid`` and ``conversation_uid``.
+                Optional ``node_ids`` limits ``last_node_id`` to those nodes;
+                an empty list returns no rows without querying SQLite.
 
         Returns:
-            Success: ``{"success": True, "code": 0, "messages": rows}``, with zero or one row
-                containing ``memory_id``, ``content`` and integer
-                ``created_timestamp`` (Unix microseconds).
+            Success: ``{"success": True, "code": 0, "messages": rows}``.
+                Rows have the same decoded message fields as ``list_messages``,
+                plus ``last_node_id``. Internal IDs are omitted. Rows are ordered
+                by anchor node ID, then ascending creation cursor within each
+                anchor. This order does not determine placement in a main branch.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table.
         """
+        node_ids = payload.get("node_ids")
+        if node_ids is not None and not node_ids:
+            return {"success": True, "messages": []}
+        statement = select(*COMPRESSED_RECORD_COLUMNS).where(
+            compressed_context.c.user_uid == payload["user_uid"],
+            compressed_context.c.conversation_uid == payload["conversation_uid"],
+            compressed_context.c.is_deleted == 0,
+        )
+        if node_ids is not None:
+            statement = statement.where(compressed_context.c.last_node_id.in_(node_ids))
         rows = await self._fetch_all(
-            select(
-                compressed_context.c.memory_id,
-                compressed_context.c.content,
-                compressed_context.c.created_timestamp,
-            )
-            .where(
-                compressed_context.c.user_uid == payload["user_uid"],
-                compressed_context.c.conversation_uid == payload["conversation_uid"],
-                compressed_context.c.is_deleted == 0,
-            )
-            .order_by(compressed_context.c.created_timestamp.desc())
-            .limit(1)
+            statement.order_by(
+                compressed_context.c.last_node_id, compressed_context.c.msg_cursor,
+            ),
+            json_fields=("content",),
+            row_decoder=decode_message_row,
         )
         return {"success": True, "messages": rows}
 
     @service_handler
     async def create_compressed_context(self, payload: dict) -> dict:
-        """Insert one compressed context with the current Unix microsecond timestamp.
+        """Persist a compressed message separately from the main message tree.
 
         Args:
-            payload: Required ``memory_id``, ``user_uid``, ``conversation_uid``
-                and string ``content``. The memory ID must be unique; user and
-                conversation foreign keys must exist.
+            payload: Required ``user_uid``, ``conversation_uid``, ``message``
+                (a flat AliraCompressedMessage record) and ``last_node_id``.
+                The role must be user and the name must be __COMPRESSOR__.
+                The anchor must be a persisted main-message node in this
+                conversation, enforced by a composite foreign key. Multiple
+                messages may share a node and multiple summaries may share an
+                anchor. Message fields follow ``append_message``.
 
         Returns:
-            Success: ``{"success": True, "code": 0, "messages": {}}``.
+            Success: ``{"success": True, "code": 0, "messages": {"msg_cursor": int, "timestamp": str}}``.
+                Allocates a conversation cursor atomically without inserting a
+                main message or changing the new-message notification. The
+                cursor records creation order, not branch placement. A failed
+                insert rolls back cursor allocation. No embedding is generated.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table.
+            Business rejection: A missing or deleted conversation returns
+                success=True and CONVERSATION_NOT_FOUND.
         """
-        await self._execute(
-            insert(compressed_context).values(
-                memory_id=payload["memory_id"],
-                user_uid=payload["user_uid"],
-                conversation_uid=payload["conversation_uid"],
-                content=payload["content"],
-                created_timestamp=int(time.time() * 1_000_000),
-            )
-        )
-        return {"success": True, "messages": {}}
+        return await self._append_message_record(payload, compressed_context)
 
     @service_handler
     async def delete_compressed_contexts(self, payload: dict) -> dict:
         """Soft-delete matching compressed contexts in a user's conversation.
 
         Args:
-            payload: Required ``memory_ids`` list. When nonempty, also requires
+            payload: Required ``message_uids`` list. When nonempty, also requires
                 ``user_uid`` and ``conversation_uid``. Only undeleted rows match.
 
         Returns:
@@ -1018,8 +1072,8 @@ class DataService:
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table.
         """
-        memory_ids = payload["memory_ids"]
-        if memory_ids:
+        message_uids = payload["message_uids"]
+        if message_uids:
             await self._execute(
                 update(compressed_context)
                 .where(
@@ -1027,7 +1081,7 @@ class DataService:
                     compressed_context.c.conversation_uid
                     == payload["conversation_uid"],
                     compressed_context.c.is_deleted == 0,
-                    compressed_context.c.memory_id.in_(memory_ids),
+                    compressed_context.c.message_uid.in_(message_uids),
                 )
                 .values(is_deleted=1)
             )

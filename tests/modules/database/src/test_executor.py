@@ -39,8 +39,14 @@ def _executor(
         ):
             if not hasattr(cache_store, name):
                 setattr(cache_store, name, getattr(defaults, name))
+    if data_store is None:
+        data_store = SimpleNamespace()
+    if not hasattr(data_store, "list_compressed_contexts"):
+        data_store.list_compressed_contexts = AsyncMock(
+            return_value={"code": 0, "success": True, "messages": []}
+        )
     return StoreExecutor(
-        data_store=data_store or SimpleNamespace(),
+        data_store=data_store,
         cache_store=cache_store,
         file_store=file_store or SimpleNamespace(),
     )
@@ -222,16 +228,6 @@ async def test_cached_branch_copies_only_selected_records_and_isolates_nested_va
             "cache_store",
             "get_branch_chain",
         ),
-        (
-            "list_compressed_contexts",
-            "data_store",
-            "list_compressed_contexts",
-        ),
-        (
-            "create_compressed_context",
-            "data_store",
-            "create_compressed_context",
-        ),
         ("update_llm_provider", "data_store", "update_llm_provider"),
         ("update_mcp_server", "data_store", "update_mcp_server"),
         ("update_cron_task", "data_store", "update_cron_task"),
@@ -243,8 +239,7 @@ async def test_simple_handlers_forward_payload(
     store_method,
 ):
     payload = {"value": 1}
-    messages = [] if executor_method == "list_compressed_contexts" else "ok"
-    expected = {"code": 0, "success": True, "messages": messages}
+    expected = {"code": 0, "success": True, "messages": "ok"}
     handler = AsyncMock(return_value=expected)
     service = SimpleNamespace(**{store_method: handler})
     executor = _executor(**{service_name: service})
@@ -278,16 +273,6 @@ async def test_simple_handlers_forward_payload(
             "get_branch_chain",
             "cache_store",
             "get_branch_chain",
-        ),
-        (
-            "list_compressed_contexts",
-            "data_store",
-            "list_compressed_contexts",
-        ),
-        (
-            "create_compressed_context",
-            "data_store",
-            "create_compressed_context",
         ),
         ("update_llm_provider", "data_store", "update_llm_provider"),
         ("update_mcp_server", "data_store", "update_mcp_server"),
@@ -588,100 +573,33 @@ async def test_append_message_normalizes_outer_exception():
 
 
 @pytest.mark.asyncio
-async def test_delete_messages_deletes_related_memory_ids():
+async def test_delete_messages_invalidates_cache_after_atomic_data_deletion():
     payload = {
         "user_uid": "user-1",
         "conversation_uid": "conversation-1",
+        "messages": ["node-1"],
     }
     data_store = SimpleNamespace(
         delete_messages=AsyncMock(
-            return_value={
-                "code": 0,
-                "success": True,
-                "messages": [
-                    {"message_uid": ""},
-                    {"other": "missing"},
-                    {"message_uid": "memory-1"},
-                ],
-            }
-        ),
-        delete_compressed_contexts=AsyncMock(return_value={"code": 0, "success": True}),
-    )
-    cache_store = SimpleNamespace(
-        delete_messages=AsyncMock(
-            return_value={"code": 0, "success": True, "messages": {}}
-        ),
-        delete_resources=AsyncMock(
-            return_value={"code": 0, "success": True, "messages": {}}
+            return_value={"code": 0, "success": True, "messages": []}
         ),
     )
-    executor = _executor(
-        data_store=data_store,
-        cache_store=cache_store,
-    )
-
-    assert await executor.delete_messages(payload) == {
-        "code": 0,
-        "success": True,
-        "messages": {},
-    }
-    cache_store.delete_messages.assert_awaited_once_with(payload)
-    data_store.delete_compressed_contexts.assert_awaited_once_with(
-        {
-            "user_uid": "user-1",
-            "conversation_uid": "conversation-1",
-            "memory_ids": ["memory-1"],
-        }
-    )
-    cache_store.delete_resources.assert_awaited_once_with(
-        {
-            "cache_group": "compressed-context:user-1",
-            "cache_key": "conversation-1",
-        }
-    )
-
-
-@pytest.mark.asyncio
-async def test_delete_messages_handles_cache_store_and_memory_failures():
-    payload = {"user_uid": "user-1"}
-    delete_messages = AsyncMock(
-        return_value={"code": 0, "success": True, "messages": None}
-    )
-    delete_memory = AsyncMock()
     cache_store = SimpleNamespace(
         delete_messages=AsyncMock(
             return_value={"code": 5000, "success": False, "messages": "cache down"}
         ),
-        delete_resources=AsyncMock(
-            return_value={"code": 0, "success": True, "messages": {}}
-        ),
     )
-    data_store = SimpleNamespace(
-        delete_messages=delete_messages,
-        delete_compressed_contexts=delete_memory,
-    )
-    executor = _executor(
-        data_store=data_store,
-        cache_store=cache_store,
-    )
-
-    assert (await executor.delete_messages(payload))["success"] is True
-    delete_memory.assert_not_awaited()
+    executor = _executor(data_store=data_store, cache_store=cache_store)
+    assert await executor.delete_messages(payload) == {
+        "code": 0, "success": True, "messages": {},
+    }
+    data_store.delete_messages.assert_awaited_once_with(payload)
+    cache_store.delete_messages.assert_awaited_once_with(payload)
 
     failure = {"code": 5000, "success": False, "messages": "delete failed"}
-    delete_messages.return_value = failure
+    data_store.delete_messages.return_value = failure
     assert await executor.delete_messages(payload) == failure
     assert cache_store.delete_messages.await_count == 1
-
-    delete_messages.return_value = {
-        "code": 0,
-        "success": True,
-        "messages": [{"message_uid": "memory-1"}],
-    }
-    memory_failure = {"code": 5000, "success": False, "messages": "memory failed"}
-    delete_memory.return_value = memory_failure
-    assert await executor.delete_messages(payload) == memory_failure
-    cache_store.delete_resources.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1263,18 +1181,6 @@ async def test_mcp_readers_return_store_failure_and_exception(
                 "cache_key": "enabled",
             },
         ),
-        (
-            "list_compressed_contexts",
-            {
-                "user_uid": "user-1",
-                "conversation_uid": "conversation-1",
-            },
-            "list_compressed_contexts",
-            {
-                "cache_group": "compressed-context:user-1",
-                "cache_key": "conversation-1",
-            },
-        ),
     ],
 )
 async def test_resource_readers_use_cache_hits_without_querying_data_store(
@@ -1346,32 +1252,6 @@ async def test_resource_readers_use_cache_hits_without_querying_data_store(
                 "cache_key": "all",
             },
         ),
-        (
-            "list_compressed_contexts",
-            {
-                "user_uid": "user-1",
-                "conversation_uid": "conversation-1",
-            },
-            "list_compressed_contexts",
-            [
-                {
-                    "memory_id": "message-1",
-                    "content": "Recent context",
-                    "created_timestamp": 123,
-                }
-            ],
-            [
-                {
-                    "memory_id": "message-1",
-                    "content": "Recent context",
-                    "created_timestamp": 123,
-                }
-            ],
-            {
-                "cache_group": "compressed-context:user-1",
-                "cache_key": "conversation-1",
-            },
-        ),
     ],
 )
 async def test_resource_readers_backfill_native_data_store_results(
@@ -1423,11 +1303,11 @@ async def test_resource_readers_backfill_native_data_store_results(
 async def test_resource_read_falls_back_and_ignores_cache_failures():
     payload = {"user_uid": "user-1", "conversation_uid": "conv-1"}
     data_store = SimpleNamespace(
-        list_compressed_contexts=AsyncMock(
+        list_llm_providers=AsyncMock(
             return_value={
                 "code": 0,
                 "success": True,
-                "messages": [{"memory_id": "memory-1"}],
+                "messages": [{"provider_id": "provider-1"}],
             }
         )
     )
@@ -1448,12 +1328,12 @@ async def test_resource_read_falls_back_and_ignores_cache_failures():
         cache_store=cache_store,
     )
 
-    assert await executor.list_compressed_contexts(payload) == {
+    assert await executor.list_llm_providers(payload) == {
         "code": 0,
         "success": True,
-        "messages": [{"memory_id": "memory-1"}],
+        "messages": [{"provider_id": "provider-1"}],
     }
-    data_store.list_compressed_contexts.assert_awaited_once_with(payload)
+    data_store.list_llm_providers.assert_awaited_once_with(payload)
 
     cache_store.get_resource.side_effect = None
     cache_store.get_resource.return_value = {
@@ -1467,8 +1347,8 @@ async def test_resource_read_falls_back_and_ignores_cache_failures():
         "success": False,
         "messages": "cache write down",
     }
-    assert (await executor.list_compressed_contexts(payload))["success"] is True
-    assert data_store.list_compressed_contexts.await_count == 2
+    assert (await executor.list_llm_providers(payload))["success"] is True
+    assert data_store.list_llm_providers.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -1495,22 +1375,6 @@ async def test_resource_read_falls_back_and_ignores_cache_failures():
             "update_mcp_server",
             {"mcp_id": "mcp-1"},
             ({"cache_group": "mcp"},),
-        ),
-        (
-            "create_compressed_context",
-            "create_compressed_context",
-            {
-                "user_uid": "user-1",
-                "conversation_uid": "conversation-1",
-                "memory_id": "message-1",
-                "content": "Recent context",
-            },
-            (
-                {
-                    "cache_group": "compressed-context:user-1",
-                    "cache_key": "conversation-1",
-                },
-            ),
         ),
     ],
 )
@@ -1555,16 +1419,6 @@ async def test_resource_mutations_persist_before_best_effort_invalidation(
             "update_mcp_server",
             "update_mcp_server",
             {"mcp_id": "mcp-1"},
-        ),
-        (
-            "create_compressed_context",
-            "create_compressed_context",
-            {
-                "user_uid": "user-1",
-                "conversation_uid": "conversation-1",
-                "memory_id": "message-1",
-                "content": "Recent context",
-            },
         ),
     ],
 )

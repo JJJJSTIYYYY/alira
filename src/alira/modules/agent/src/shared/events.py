@@ -6,8 +6,16 @@ returned Generation, retaining the request for observers.
 
 context.load.messages accepts user_uid, conversation_uid, platform and
 previous_response_id in ReqRespDTO.request. Its handler assigns result to the
-chronological AliraMessage list; an empty list is a valid result. Callers use
+branch-ordered AliraMessage list; an empty list is a valid result. Callers use
 get_result to propagate processing errors and cancellation.
+
+context.save.messages accepts user_uid, conversation_uid, platform and an
+ordered messages list in ReqRespDTO.request. Messages carry prepared node and
+parent IDs; request plugins may modify them before storage. Compressed messages
+use parent_id to identify the last ordinary node of their compressed prefix and
+are stored separately.
+The result is the number saved, including zero for an empty list. Each message
+commits independently; a later failure does not roll back earlier messages.
 """
 
 AGENT_GENERATION_CREATE = "generation.create"

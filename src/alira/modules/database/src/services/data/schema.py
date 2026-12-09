@@ -4,6 +4,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     MetaData,
@@ -55,86 +56,104 @@ conversations = Table(
     UniqueConstraint("user_uid", "conversation_uid"),
 )
 
-compressed_context = Table(
-    "compressed_context",
+message_nodes = Table(
+    "message_nodes",
     metadata,
-    Column("id", Integer, primary_key=True),
-    Column("memory_id", Text, nullable=False, unique=True),
-    Column(
-        "user_uid",
-        Text,
-        ForeignKey("users.user_uid", ondelete="CASCADE"),
-        nullable=False,
-    ),
-    Column(
-        "conversation_uid",
-        Text,
-        ForeignKey("conversations.conversation_uid", ondelete="CASCADE"),
-        nullable=False,
-    ),
-    Column("content", Text, nullable=False),
-    Column("created_timestamp", Integer, nullable=False),
-    Column("is_deleted", Integer, nullable=False, server_default=text("0")),
-)
-
-messages = Table(
-    "messages",
-    metadata,
-    Column("id", Integer, primary_key=True),
-    Column("message_uid", Text, nullable=False, unique=True),
-    Column("msg_cursor", Integer, nullable=False),
-    Column(
-        "user_uid",
-        Text,
-        ForeignKey("users.user_uid", ondelete="CASCADE"),
-        nullable=False,
-    ),
     Column(
         "conversation_id",
         Integer,
         ForeignKey("conversations.id", ondelete="CASCADE"),
-        nullable=False,
+        primary_key=True,
     ),
-    Column("conversation_uid", Text, nullable=False),
-    Column("generation_id", String(32), nullable=False, server_default=text("''")),
-    Column("node_id", String(38), nullable=False, server_default=text("''")),
-    Column("parent_id", String(38), nullable=False, server_default=text("''")),
-    Column(
-        "role",
-        Text,
-        CheckConstraint("role IN ('user', 'assistant', 'tool')"),
-        nullable=False,
+    Column("node_id", String(38), primary_key=True),
+    sqlite_with_rowid=False,
+)
+
+
+def _message_columns():
+    """Give both message tables the same storage fields and wire constraints."""
+    return (
+        Column("id", Integer, primary_key=True),
+        Column("message_uid", Text, nullable=False, unique=True),
+        Column("msg_cursor", Integer, nullable=False),
+        Column(
+            "user_uid",
+            Text,
+            ForeignKey("users.user_uid", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        Column(
+            "conversation_id",
+            Integer,
+            ForeignKey("conversations.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        Column("conversation_uid", Text, nullable=False),
+        Column("generation_id", String(32), nullable=False, server_default=text("''")),
+        Column("node_id", String(38), nullable=False, server_default=text("''")),
+        Column("parent_id", String(38), nullable=False, server_default=text("''")),
+        Column(
+            "role",
+            Text,
+            CheckConstraint("role IN ('user', 'assistant', 'tool')"),
+            nullable=False,
+        ),
+        Column("name", Text),
+        Column(
+            "content",
+            Text,
+            CheckConstraint("json_valid(content) AND json_type(content) = 'array'"),
+            nullable=False,
+        ),
+        Column("protocol", Text),
+        Column("item", Text, CheckConstraint("item IS NULL OR json_type(item) = 'object'")),
+        Column(
+            "usage",
+            Text,
+            CheckConstraint("usage IS NULL OR json_type(usage) = 'object'"),
+        ),
+        Column("call_id", Text),
+        CheckConstraint(
+            "(role = 'tool' AND call_id IS NOT NULL AND length(call_id) > 0) "
+            "OR (role != 'tool' AND call_id IS NULL)"
+        ),
+        Column(
+            "metadata", Text, CheckConstraint("metadata IS NULL OR json_valid(metadata)")
+        ),
+        Column(
+            "extensions",
+            Text,
+            CheckConstraint("extensions IS NULL OR json_valid(extensions)"),
+        ),
+        Column("timestamp", Text, nullable=False, server_default=text("CURRENT_TIMESTAMP")),
+        Column("is_deleted", Integer, nullable=False, server_default=text("0")),
+        UniqueConstraint("conversation_id", "msg_cursor"),
+    )
+
+
+messages = Table(
+    "messages",
+    metadata,
+    *_message_columns(),
+    ForeignKeyConstraint(
+        ["conversation_id", "node_id"],
+        ["message_nodes.conversation_id", "message_nodes.node_id"],
+        ondelete="CASCADE",
     ),
-    Column("name", Text),
-    Column(
-        "content",
-        Text,
-        CheckConstraint("json_valid(content) AND json_type(content) = 'array'"),
-        nullable=False,
+    CheckConstraint("name IS NULL OR name != '__COMPRESSOR__'"),
+)
+
+compressed_context = Table(
+    "compressed_context",
+    metadata,
+    *_message_columns(),
+    Column("last_node_id", String(38), nullable=False),
+    ForeignKeyConstraint(
+        ["conversation_id", "last_node_id"],
+        ["message_nodes.conversation_id", "message_nodes.node_id"],
+        ondelete="CASCADE",
     ),
-    Column("protocol", Text),
-    Column("item", Text, CheckConstraint("item IS NULL OR json_type(item) = 'object'")),
-    Column(
-        "usage",
-        Text,
-        CheckConstraint("usage IS NULL OR json_type(usage) = 'object'"),
-    ),
-    Column("call_id", Text),
-    CheckConstraint(
-        "(role = 'tool' AND call_id IS NOT NULL AND length(call_id) > 0) "
-        "OR (role != 'tool' AND call_id IS NULL)"
-    ),
-    Column(
-        "metadata", Text, CheckConstraint("metadata IS NULL OR json_valid(metadata)")
-    ),
-    Column(
-        "extensions",
-        Text,
-        CheckConstraint("extensions IS NULL OR json_valid(extensions)"),
-    ),
-    Column("timestamp", Text, nullable=False, server_default=text("CURRENT_TIMESTAMP")),
-    Column("is_deleted", Integer, nullable=False, server_default=text("0")),
-    UniqueConstraint("conversation_id", "msg_cursor"),
+    CheckConstraint("role = 'user' AND name = '__COMPRESSOR__' AND name IS NOT NULL"),
 )
 
 llm_provider = Table(
@@ -249,10 +268,17 @@ Index(
     conversations.c.is_deleted,
 )
 Index(
-    "idx_compressed_context_lookup",
+    "idx_compressed_context_chain",
     compressed_context.c.user_uid,
     compressed_context.c.conversation_uid,
-    compressed_context.c.created_timestamp.desc(),
+    compressed_context.c.last_node_id,
+    compressed_context.c.msg_cursor,
+    sqlite_where=compressed_context.c.is_deleted == 0,
+)
+Index(
+    "idx_compressed_context_anchor",
+    compressed_context.c.conversation_id,
+    compressed_context.c.last_node_id,
 )
 Index(
     "idx_messages_user_conversation_cursor",
@@ -264,6 +290,11 @@ Index(
     "idx_messages_user_conversation_node",
     messages.c.user_uid,
     messages.c.conversation_uid,
+    messages.c.node_id,
+)
+Index(
+    "idx_messages_conversation_node",
+    messages.c.conversation_id,
     messages.c.node_id,
 )
 Index(
@@ -291,6 +322,7 @@ __all__ = [
     "cron_task",
     "llm_provider",
     "mcp_server",
+    "message_nodes",
     "messages",
     "metadata",
     "users",

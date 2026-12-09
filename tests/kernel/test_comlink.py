@@ -126,6 +126,38 @@ async def test_request_and_result_setters_preserve_the_other_field():
     assert original == {"value": 1}
 
 
+@pytest.mark.parametrize("replace_request", [False, True])
+async def test_plugins_can_modify_shared_requests_before_the_method_runs(replace_request):
+    request = {"items": [1], "factor": 2}
+    replacement = {"items": [3], "factor": 4}
+    observed = []
+
+    @bus.subscribe("request.mutable", module="kernel", priority=10)
+    async def edit_request(event):
+        data = get_request(event)
+        data["items"].append(2)
+        data["factor"] = 3
+        if replace_request:
+            set_request(event, replacement)
+
+    async def compute(*, items, factor):
+        observed.append((items, factor))
+        return sum(items) * factor
+
+    bus.subscribe("request.mutable", module="kernel")(as_event_handler(compute))
+    payload = ReqRespDTO(request=request)
+    event = await bus.post_and_wait(
+        event_name="request.mutable", context=payload, time_out=1,
+    )
+    expected = replacement if replace_request else request
+    assert get_result(event) == (12 if replace_request else 9)
+    assert get_request(event) is expected
+    assert event.context is payload
+    assert observed == [(expected["items"], expected["factor"])]
+    assert observed[0][0] is expected["items"]
+    assert request == {"items": [1, 2], "factor": 3}
+
+
 @pytest.mark.parametrize("publication", ["post_event", "post_and_wait"])
 @pytest.mark.parametrize("request_response", [False, True])
 async def test_publication_waiting_and_payload_kind_are_independent(publication, request_response):
@@ -241,18 +273,10 @@ def test_result_reader_propagates_cancelled_request():
         get_result(None)
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "get_handler_meta",
-        "is_registered",
-        "get_event_runtime_status",
-    ],
-)
-def test_readonly_interfaces_remain_upstream_aliases(name):
+def test_runtime_status_remains_an_upstream_alias():
     import apixis
 
-    assert getattr(bus, name) is getattr(apixis, name)
+    assert bus.get_event_runtime_status is apixis.get_event_runtime_status
 
 
 async def test_stop_closes_even_when_consumption_stop_fails(monkeypatch):
@@ -299,8 +323,8 @@ async def test_comlink_modifies_arguments_and_return_value(monkeypatch):
 
     assert calls == [("entry", (1,), {}), ("exit", 6)]
     assert debug.call_args_list == [
-        call("Comlink entry extension point completed by: ['modify_entry']"),
-        call("Comlink exit extension point completed by: ['modify_exit']"),
+        call("Comlink entry extension point completed by: ['kernel.modify_entry']"),
+        call("Comlink exit extension point completed by: ['kernel.modify_exit']"),
     ]
 
 
@@ -333,6 +357,34 @@ async def test_extension_observers_can_read_original_call_after_response_changes
         {"point": "entry", "args": (1,), "kwargs": {"factor": 2}},
         {"point": "exit", "args": (2,), "kwargs": {"factor": 3}, "returns": 6},
     ]
+
+
+async def test_method_extensions_allow_request_edits_and_keep_response_control():
+    seen = []
+
+    @bus.subscribe("mutable.entry", module="kernel", priority=10)
+    async def plugin(event):
+        request = get_request(event)
+        request["kwargs"]["factor"] = 99
+        set_request(event, {**request, "plugin": "adjusted"})
+        response = get_result(event)
+        response.args = (2,)
+
+    @bus.subscribe("mutable.entry", module="kernel", priority=0)
+    async def observe(event):
+        seen.append((event.event_name, get_request(event), get_result(event)))
+
+    @method_comlink("entry")
+    async def mutable(value, *, factor):
+        return value * factor
+
+    assert await mutable(1, factor=3) == 6
+    event_name, request, response = seen[0]
+    assert event_name == "kernel.mutable.entry"
+    assert request["kwargs"] == {"factor": 99}
+    assert request["plugin"] == "adjusted"
+    assert response.args == (2,)
+    assert response.kwargs == {"factor": 3}
 
 
 async def test_comlink_entry_refuse_returns_without_calling_function():

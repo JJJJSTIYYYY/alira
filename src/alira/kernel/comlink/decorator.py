@@ -27,9 +27,10 @@ class ComlinkData:
     """Mutable extension response stored in ReqRespDTO.result.
 
     Handlers replace ``args`` or ``kwargs`` at the entry point and ``returns``
-    at the exit point. ReqRespDTO.request retains the original point, args,
-    kwargs and (at exit) returns for observers. The response kwargs mapping is
-    independent of the request mapping; nested business values are borrowed.
+    at the exit point. ReqRespDTO.request initially describes the point, args,
+    kwargs and (at exit) returns; plugins may modify or replace it. This response
+    controls invocation and the final return value. Its kwargs mapping is
+    independent of the request's kwargs; nested business values are shared.
 
     Additionally, handlers can set ``refuse`` to ``True`` at the entry
     point to skip the decorated function and return ``returns`` instead.
@@ -88,8 +89,9 @@ def method_comlink(
 
     Returns:
         A decorator wrapping the async function. Events carry ReqRespDTO:
-        request retains the original call and result contains ComlinkData for
-        handlers to adjust arguments, refusal or the return value.
+        request initially describes the call and is mutable by plugins. result
+        contains ComlinkData for adjusting arguments, refusal or the return value.
+        Replacing request fields does not replace this execution response.
 
     Raises:
         ValueError: If ``extension_point`` is unsupported.
@@ -107,6 +109,8 @@ def method_comlink(
         source directory or Python package prefix is required. Binding is
         deferred so functions may be decorated in main.py before their module
         instance is registered and invoked during startup or shutdown.
+        This decorator publishes events and registers no handlers. Handler names
+        and their automatic module prefixes are managed by bus.subscribe.
     """
     if extension_point not in ("entry", "exit", "both"):
         raise ValueError(

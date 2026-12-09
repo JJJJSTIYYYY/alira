@@ -615,7 +615,7 @@ async def test_compress_preserves_native_tool_images_and_reasoning_feedback(
 @pytest.mark.parametrize("max_tokens", [..., 40, None, omit])
 @pytest.mark.parametrize("supports_function_calling", [True, False])
 async def test_compress_routes_generation_and_forwards_options(
-    monkeypatch, schema, max_tokens, supports_function_calling
+    monkeypatch, agent_generation, schema, max_tokens, supports_function_calling
 ):
     bot = make_bot(supports_function_calling=supports_function_calling)
     if schema is None:
@@ -638,7 +638,7 @@ async def test_compress_routes_generation_and_forwards_options(
         "previous_response_id": "response-1",
     }
     result = await bot.compress(
-        [AliraUserMessage(content=[TextContent("history")])],
+        [AliraUserMessage(content=[TextContent("history")], node_id="history-node")],
         compress_schema=schema, max_retries=2, max_tokens=max_tokens, **options,
     )
 
@@ -661,6 +661,12 @@ async def test_compress_routes_generation_and_forwards_options(
     else:
         assert sent["max_tokens"] == max_tokens
     assert isinstance(result, AliraCompressedMessage)
+    assert result.role == "user"
+    assert result.user_uid == agent_generation.user_uid
+    assert result.conversation_uid == agent_generation.conversation_uid
+    assert result.generation_id == agent_generation.generation_id
+    assert result.node_id == agent_generation.get_node_id("user")
+    assert result.parent_id == "history-node"
     summary = result.content[0].text
     assert "private reasoning" not in summary
     if schema is not None:
@@ -675,7 +681,7 @@ async def test_compress_routes_generation_and_forwards_options(
 
 
 async def test_compress_formats_structured_context_with_defaults(
-    monkeypatch
+    monkeypatch, agent_generation
 ):
     bot = make_bot()
     generate_json = AsyncMock(return_value=AssistantMessage("assistant", [
@@ -686,10 +692,19 @@ async def test_compress_formats_structured_context_with_defaults(
     monkeypatch.setattr(bot.llm, "generate_json", generate_json)
 
     result = await bot.compress(
-        [AliraUserMessage(content=[TextContent("history")])],
+        [
+            AliraUserMessage(content=[TextContent("question")], node_id="earlier-node"),
+            AliraAssistantMessage(content=[TextContent("answer")], node_id="last-node"),
+        ],
         compress_schema=CompressedContext,
     )
 
+    assert result.role == "user"
+    assert result.user_uid == agent_generation.user_uid
+    assert result.conversation_uid == agent_generation.conversation_uid
+    assert result.generation_id == agent_generation.generation_id
+    assert result.node_id == agent_generation.get_node_id("user")
+    assert result.parent_id == "last-node"
     summary = result.content[0].text
     assert "<user_intent>\n完成接口\n</user_intent>" in summary
     assert "<context>\nkeep details\n</context>" in summary

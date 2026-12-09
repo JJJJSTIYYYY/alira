@@ -14,11 +14,11 @@ from apixis import ApixEvent, EventHandlerFunc
 class ReqRespDTO:
     """Keep a request mapping and its response in the same event.
 
-    request contains the published arguments and remains available after a
-    handler assigns result. A handler may explicitly replace it with set_request
-    when the business contract permits. Values are borrowed, not deep copies;
-    plugins must treat the request and its nested objects as read-only unless
-    the event contract grants permission to change them.
+    request initially contains the published arguments. Handlers and plugins
+    may edit it and its nested values in place, or replace the mapping with
+    set_request. Values are shared, not copied or frozen: later handlers read
+    the current mapping, and in-place edits are visible through existing
+    references. Assigning result does not replace request.
 
     result defaults to None, which is also a valid response. Foreground event
     completion and errors determine processing status, not result truthiness.
@@ -60,8 +60,9 @@ def _request_response(event: ApixEvent) -> ReqRespDTO:
 def get_request(event: ApixEvent) -> dict[str, Any]:
     """Return a request mapping without copying or checking processing errors.
 
-    Plugins can inspect the request before, during or after processing, even
-    when a handler failed. Notification events raise TypeError.
+    Handlers and plugins can inspect or modify the current mapping, including
+    nested values, before or after other handlers run. It remains accessible
+    when processing fails. Notification events raise TypeError.
     """
     return _request_response(event).request
 
@@ -69,9 +70,10 @@ def get_request(event: ApixEvent) -> dict[str, Any]:
 def set_request(event: ApixEvent, request: dict[str, Any]) -> None:
     """Replace a request mapping while preserving its result and DTO identity.
 
-    Only handlers explicitly authorized by the business contract may replace
-    requests. Waiters and observers only read them. Notification events raise
-    TypeError. This does not copy the mapping or restart processing.
+    Handlers and plugins may replace the mapping. Subsequent request reads use
+    this mapping; references to the previous mapping remain unchanged. This
+    does not copy values, restart processing, or replay earlier handlers.
+    Notification events raise TypeError.
     """
     _request_response(event).request = request
 
@@ -114,9 +116,10 @@ def as_event_handler[Result](
 ) -> EventHandlerFunc:
     """Adapt an async function or bound method to a request/response handler.
 
-    Keyword arguments come from ReqRespDTO.request. A successful return is
-    assigned to that DTO's result, including None, preserving the request and
-    context identity for later plugins. Python validates method arguments.
+    Keyword arguments come from the current ReqRespDTO.request when this
+    handler runs, including edits made by earlier plugins. A successful return
+    is assigned to that DTO's result, including None, without replacing its
+    request or context. Python validates method arguments.
     Exceptions and cancellation propagate to Apixis without assigning a result.
 
     The callable's name and documentation are preserved. This adapter chooses

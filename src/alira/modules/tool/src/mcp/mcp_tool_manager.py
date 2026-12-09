@@ -17,7 +17,8 @@ from fastmcp.client.transports import (
 from my_llm import ToolCall
 
 from alira.kernel import auto_init
-from alira.modules.database.src import query_store
+from alira.kernel.comlink import ReqRespDTO, bus, get_result
+from alira.modules.database.src.shared.events import DATABASE_QUERY
 from alira.modules.tool.src.base import BaseTool
 from alira.modules.tool.src.mcp.base import McpMetaSchema
 from alira.modules.tool.src.mcp.mcp_tool import MCPTool
@@ -26,6 +27,7 @@ from alira.modules.tool.src.utils.manager import ToolManager
 from alira.modules.tool.src.utils.request import ToolRequest
 from alira.modules.agent.src.shared.model.identity import AgentIdentity, ConversationIdentity
 from alira.shared.logger import logger
+from alira.shared.type import ModuleNotLoadedError
 
 IdentityKey = tuple[str, str, str]
 UserKey = tuple[str, str]
@@ -160,10 +162,15 @@ class MCPToolManager(ToolManager):
         return await self.execute_tool(tool, {"target": deepcopy(identity)}, call)
 
     async def get_mcp_meta(self) -> list[McpMetaSchema]:
-        result = await query_store(
-            action="list_enabled_mcp_servers",
-            payload={},
+        event = await bus.post_and_wait(
+            event_name=DATABASE_QUERY,
+            context=ReqRespDTO(request={
+                "action": "list_enabled_mcp_servers", "payload": {},
+            }),
         )
+        result = get_result(event)
+        if result is None:
+            raise ModuleNotLoadedError("database")
         if result["code"] != 0:
             logger.warning("Failed to fetch MCP meta: %s", result["messages"])
             return []

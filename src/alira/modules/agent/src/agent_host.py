@@ -3,6 +3,7 @@ from typing import ClassVar, Self
 from alira.kernel.comlink import ReqRespDTO, as_event_handler, bus, get_result
 from alira.modules.agent.src.shared.events import (
     AGENT_CONTEXT_LOAD_MESSAGES,
+    AGENT_CONTEXT_SAVE_MESSAGES,
     AGENT_GENERATION_CREATE,
 )
 from alira.modules.agent.src.shared.model.controller import Config, LoopParameter
@@ -51,7 +52,7 @@ class AgentHost:
         bus.subscribe(
             AGENT_GENERATION_CREATE,
             module="*",
-            name="agent.generation.create",
+            name="generation.create",
             exist_ok=False,
         )(as_event_handler(self.create_generation))
         self._started = True
@@ -64,8 +65,47 @@ class AgentHost:
         """
         if not self._started:
             return
-        bus.unsubscribe("agent.generation.create")
+        bus.unsubscribe("generation.create")
         self._started = False
+
+    async def save_messages(
+        self, messages: list[AliraMessage], identity: ConversationIdentity,
+    ) -> int:
+        """Save a prepared message delta through the database's context listener.
+
+        Args:
+            messages: Ordered Alira messages with node/parent IDs already filled.
+                Compressed messages use parent_id for the last ordinary node of
+                their compressed prefix. The list and messages are shared with
+                request plugins, which may modify them before persistence.
+            identity: Existing user and conversation receiving the delta.
+
+        Returns:
+            Number saved, including zero for an empty delta. Each message commits
+            independently; a later failure does not undo earlier writes.
+
+        Raises:
+            RuntimeError: A listener failed or returned no valid save count.
+            TimeoutError: Foreground persistence exceeds five seconds.
+            asyncio.CancelledError: The caller or admitted event is cancelled.
+
+        Waiting for completion acknowledges persistence. Timeout or caller
+        cancellation does not retract an admitted event or roll back its writes.
+        """
+        event = await bus.post_and_wait(
+            event_name=AGENT_CONTEXT_SAVE_MESSAGES,
+            context=ReqRespDTO(request={
+                "user_uid": identity["id"],
+                "conversation_uid": identity["conversation_uid"],
+                "platform": identity["platform"],
+                "messages": messages,
+            }),
+            time_out=5,
+        )
+        saved = get_result(event)
+        if not isinstance(saved, int):
+            raise RuntimeError("Failed to save messages to context.")
+        return saved
 
     async def create_generation(
         self,

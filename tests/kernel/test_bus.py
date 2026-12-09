@@ -51,7 +51,7 @@ def publish(payload):
     assert result.context == payload
     assert result.context is not payload
     assert result.context.data is not payload.data
-    assert bus.get_handler_meta("observe")["group"] == "consumer"
+    assert bus.get_handler_meta("observe", module="consumer")["group"] == "consumer"
 
 
 @pytest.mark.parametrize("publication", ["post_event", "post_and_wait"])
@@ -121,7 +121,7 @@ def publish(name):
     await producer["publish"]("work.ready")
     await asyncio.wait_for(received.wait(), 1)
     assert observed == ["publisher.work.ready"]
-    meta = bus.get_handler_meta("external_callback")
+    meta = bus.get_handler_meta("external_callback", module="consumer")
     assert meta["group"] == "consumer"
     assert meta["subscribe"] == ["publisher.work.*"]
     assert meta["filter_event"] == ["publisher.work.internal"]
@@ -148,7 +148,7 @@ def publish(arguments):
     assert not event.has_error
     assert event.event_name == "publisher.job.create"
     assert get_result(event) == 4
-    meta = bus.get_handler_meta("operation")
+    meta = bus.get_handler_meta("operation", module="consumer")
     assert meta["group"] == "consumer"
     assert meta["subscribe"] == ["publisher.job.create"]
 
@@ -173,10 +173,10 @@ def remove():
     bus.unsubscribe('second', missing_ok=False)
 """, second=second)
     consumer["stop"]()
-    assert not bus.is_registered("first")
-    assert bus.is_registered("second")
+    assert not bus.is_registered("first", module="consumer")
+    assert bus.is_registered("second", module="other")
     other["remove"]()
-    assert not bus.is_registered("second")
+    assert not bus.is_registered("second", module="other")
 
 
 @pytest.mark.parametrize("shape", [str, list, set])
@@ -257,6 +257,9 @@ async def test_nested_and_symlinked_repositories_use_real_innermost_owner(
     "bus.post_and_wait(event_name='ready', context=NotificationDTO())",
     "bus.subscribe('ready', module='publisher')",
     "bus.unsubscribe()",
+    "bus.unsubscribe('handler')",
+    "bus.get_handler_meta('handler')",
+    "bus.is_registered('handler')",
 ])
 def test_unregistered_source_fails_before_dispatch(sources, tmp_path, monkeypatch, operation):
     dispatch = AsyncMock()
@@ -282,7 +285,7 @@ def test_module_registration_can_be_retried_without_stale_ownership(sources, tmp
         pass
 
     namespace["registration"]()(handler)
-    assert bus.get_handler_meta("handler")["group"] == "late"
+    assert bus.get_handler_meta("handler", module="late")["group"] == "late"
 
 
 def test_group_and_publishing_owner_cannot_be_supplied_manually():
@@ -292,3 +295,81 @@ def test_group_and_publishing_owner_cannot_be_supplied_manually():
         bus.unsubscribe(group="manual")
     with pytest.raises(TypeError, match="module"):
         bus.post_event(event_name="ready", context=NotificationDTO(), module="manual")
+
+
+@pytest.mark.parametrize("explicit_name", [False, True])
+async def test_identical_local_names_in_different_modules_do_not_replace_or_remove_each_other(
+    sources, explicit_name,
+):
+    _, load = sources
+    seen = []
+    source = """
+@bus.subscribe('ready', module='publisher', exist_ok=False, **options)
+async def handle(event):
+    seen.append(label)
+def remove():
+    bus.unsubscribe(local_name, missing_ok=False)
+def inspect():
+    return bus.get_handler_meta(handler_name=local_name), bus.is_registered(handler_name=local_name)
+"""
+    options = {"name": "context.load"} if explicit_name else {}
+    local_name = "context.load" if explicit_name else "handle"
+    consumer = load("consumer", source, seen=seen, label="consumer", options=options, local_name=local_name)
+    other = load("other", source, seen=seen, label="other", options=options, local_name=local_name)
+    producer = load("publisher", "def publish():\n    return bus.post_and_wait(event_name='ready', context=NotificationDTO())\n")
+    for module, namespace in (("consumer", consumer), ("other", other)):
+        meta, registered = namespace["inspect"]()
+        assert registered
+        assert meta["name"] == f"{module}.{local_name}"
+        assert meta["group"] == module
+        assert namespace["handle"].__name__ == "handle"
+    await producer["publish"]()
+    assert seen == ["consumer", "other"]
+    consumer["remove"]()
+    assert consumer["inspect"]() == (None, False)
+    assert other["inspect"]()[1]
+    seen.clear()
+    await producer["publish"]()
+    assert seen == ["other"]
+
+
+async def test_deferred_decorator_and_default_name_keep_subscription_call_site(sources):
+    _, load = sources
+    registration = load("consumer", "decorator = bus.subscribe('ready', module='publisher')")
+    callback = load("other", """
+async def callback(event):
+    pass
+registered = decorator(callback)
+""", decorator=registration["decorator"])
+    assert callback["registered"] is callback["callback"]
+    assert bus.get_handler_meta("callback", module="consumer")["name"] == "consumer.callback"
+    assert not bus.is_registered("callback", module="other")
+
+
+@pytest.mark.parametrize("boundaries", [("first", "last"), (None, "last"), ("first", None)])
+async def test_relative_handler_placement_uses_local_names(sources, boundaries):
+    _, load = sources
+    seen = []
+    load("consumer", """
+@bus.subscribe('ready', module='publisher', name='first')
+async def first(event):
+    seen.append('first')
+@bus.subscribe('ready', module='publisher', name='last')
+async def last(event):
+    seen.append('last')
+@bus.subscribe('ready', module='publisher', name='middle', between_handlers=boundaries)
+async def middle(event):
+    seen.append('middle')
+""", seen=seen, boundaries=boundaries)
+    producer = load("publisher", "def publish():\n    return bus.post_and_wait(event_name='ready', context=NotificationDTO())\n")
+    await producer["publish"]()
+    assert seen == ["first", "middle", "last"]
+    meta = bus.get_handler_meta("middle", module="consumer")
+    assert meta["between_handlers"] == tuple(None if name is None else f"consumer.{name}" for name in boundaries)
+
+
+@pytest.mark.parametrize("name", ["", 0])
+def test_invalid_local_handler_names_are_rejected_before_qualification(sources, name):
+    _, load = sources
+    with pytest.raises((TypeError, ValueError)):
+        load("consumer", "bus.subscribe('ready', module='publisher', name=name)", name=name)

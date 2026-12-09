@@ -20,12 +20,22 @@ def _patterns(
     return type(names)(f"{module}.{name}" for name in names)
 
 
+def _handler_name(module: str, name: str) -> str:
+    """Validate the local name before qualification hides an empty value."""
+    if not isinstance(name, str):
+        raise TypeError("Handler name must be a string")
+    if not name:
+        raise ValueError("Handler name must be non-empty")
+    return f"{module}.{name}"
+
+
 class ComlinkBus:
     """Own event namespaces and subscription groups over the shared core.
 
     Publishing prefixes local event names with the module owning the call's
     source file. subscribe prefixes patterns with the explicit source module
-    and groups registrations by the module owning the subscription call site.
+    and prefixes handler names and groups registrations with the module owning
+    the subscription call site.
     Runtime-registered repository paths determine ownership, including external
     and nested modules; Python package names and callback definitions do not.
     Unregistered publishers/subscribers raise ModuleLoadError before dispatch.
@@ -55,16 +65,18 @@ class ComlinkBus:
         on_error: apixis.EventHandlerErrorFunc | None = None,
         on_cancelled: apixis.EventHandlerFunc | None = None,
     ) -> Callable[[Handler], Handler]:
-        """Register a handler and return it unchanged, using the caller's group.
+        """Register a handler under the caller's name prefix and group.
 
         Args:
             event_names: Local case-sensitive event patterns.
             module: Publisher module name/glob, e.g. "agent" or "*". Each
                 pattern and filter_event becomes module.pattern.
-            name: Global handler name; defaults to the callback name.
+            name: Local handler name; defaults to the callback name. The caller's
+                module prefix is always added, including when name contains dots.
             exist_ok: Allow replacing an existing handler with the same name.
             priority: Higher values run first; exclusive with between_handlers.
-            between_handlers: Existing global handler names defining placement.
+            between_handlers: Existing local handler names in the caller's module
+                defining placement. None preserves an open boundary.
             filter_event: Local exclusion patterns, qualified with module.
             stop_when_error: Upstream preceding-error dispatch policy.
             time_out: Per-handler/callback execution timeout, not an event TTL.
@@ -75,31 +87,51 @@ class ComlinkBus:
             on_cancelled: Callback for cancellation cleanup.
 
         The call site's registered module name is always the group; group is
-        not accepted. Register during startup after discovery. Names remain
-        globally unique across groups. Already captured dispatch chains survive
+        not accepted. Register during startup after discovery. Identical local
+        names in different modules are independent. The module is captured when
+        subscribe is called, even if its decorator is applied elsewhere later.
+        The supplied handler is returned unchanged. Captured dispatch chains survive
         unregistration. Apixis validation and registration errors propagate.
         """
         owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
-        return apixis.subscribe(
-            *(f"{module}.{event_name}" for event_name in event_names),
-            name=name, exist_ok=exist_ok, priority=priority,
-            between_handlers=between_handlers,
-            filter_event=(
-                [f"{module}.{pattern}" for pattern in filter_event]
-                if filter_event is not None else None
-            ),
-            stop_when_error=stop_when_error, time_out=time_out,
-            background=background, group=owner, on_accepted=on_accepted,
-            on_has_error=on_has_error, on_error=on_error, on_cancelled=on_cancelled,
+        qualified_events = tuple(f"{module}.{event_name}" for event_name in event_names)
+        qualified_filters = (
+            [f"{module}.{pattern}" for pattern in filter_event]
+            if filter_event is not None else None
         )
+        qualified_name = None if name is None else _handler_name(owner, name)
+        qualified_boundaries = (
+            tuple(
+                None if boundary is None else _handler_name(owner, boundary)
+                for boundary in between_handlers
+            )
+            if between_handlers is not None else None
+        )
+
+        def register(handler: Handler) -> Handler:
+            return apixis.subscribe(
+                *qualified_events,
+                name=(
+                    _handler_name(owner, handler.__name__)
+                    if qualified_name is None else qualified_name
+                ),
+                exist_ok=exist_ok, priority=priority,
+                between_handlers=qualified_boundaries,
+                filter_event=qualified_filters,
+                stop_when_error=stop_when_error, time_out=time_out,
+                background=background, group=owner, on_accepted=on_accepted,
+                on_has_error=on_has_error, on_error=on_error, on_cancelled=on_cancelled,
+            )(handler)
+
+        return register
 
     def unsubscribe(
         self, handler_name: str | None = None, *, missing_ok: bool = True,
     ) -> None:
-        """Remove one global handler name, or this caller's whole module group.
+        """Remove one handler in the caller's namespace, or its whole module group.
 
         Args:
-            handler_name: Exact registration name. None removes subscriptions
+            handler_name: Local registration name. None removes subscriptions
                 grouped under the call site's registered module name.
             missing_ok: Ignore missing registrations/groups; otherwise propagate
                 Apixis's EventHandlerNotRegisteredError.
@@ -108,11 +140,11 @@ class ComlinkBus:
         admitted work or temporary expect_event/wait_event listeners. Modules
         must cancel/join their own tasks during shutdown.
         """
+        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
         if handler_name is None:
-            owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
             apixis.unsubscribe(group=owner, missing_ok=missing_ok)
         else:
-            apixis.unsubscribe(handler_name, missing_ok=missing_ok)
+            apixis.unsubscribe(_handler_name(owner, handler_name), missing_ok=missing_ok)
 
     def post_event(
         self, *, event_type: apixis.EventType = apixis.EventType.DEFAULT,
@@ -233,8 +265,28 @@ class ComlinkBus:
             predicate=predicate, time_out=time_out,
         )
 
-    get_handler_meta = staticmethod(apixis.get_handler_meta)
-    is_registered = staticmethod(apixis.is_registered)
+    def get_handler_meta(self, handler_name: str, *, module: str | None = None) -> dict | None:
+        """Read a handler's metadata snapshot without creating a core.
+
+        handler_name is local to module, defaulting to the caller's registered module.
+        Pass module explicitly to inspect another module's handler. Returned
+        metadata retains fully qualified names, including between_handlers.
+        Unknown names return None; unregistered implicit callers raise ModuleLoadError.
+        """
+        if module is None:
+            module = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        return apixis.get_handler_meta(_handler_name(module, handler_name))
+
+    def is_registered(self, handler_name: str, *, module: str | None = None) -> bool:
+        """Check a local handler name in the caller's or explicitly chosen module.
+
+        This does not create a core. An implicit module requires a registered
+        call site; an explicit module supports cross-module inspection.
+        """
+        if module is None:
+            module = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        return apixis.is_registered(_handler_name(module, handler_name))
+
     get_event_runtime_status = staticmethod(apixis.get_event_runtime_status)
 
     async def start(self) -> None:

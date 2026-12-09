@@ -105,7 +105,7 @@ async def test_bound_creation_handler_returns_result_and_can_restart(host, ident
         assert get_request(event) is options
         host.stop()
         host.stop()
-        assert not bus.is_registered("agent.generation.create")
+        assert not bus.is_registered("generation.create", module="agent")
 
     assert generation.status == "pending"
 

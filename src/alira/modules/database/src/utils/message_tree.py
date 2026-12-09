@@ -10,10 +10,6 @@ class MessageNodeTree:
     def __init__(self, rows: list[dict[str, Any]]):
         self.rows = rows
 
-        self.nodes = []
-        self.node_map = {}
-        self.children_map = defaultdict(list)
-
         self._build()
 
     # Group rows by node_id
@@ -44,9 +40,6 @@ class MessageNodeTree:
         }
 
     def _build(self):
-        groups = self._group_by_node()
-        self.nodes = [self._build_node(g) for g in groups]
-
         root_node = {
             "node_id": "-",
             "parent_id": None,
@@ -56,14 +49,15 @@ class MessageNodeTree:
             "visible": True,
         }
 
-        self.nodes.insert(0, root_node)
-
-        for n in self.nodes:
-            if n["node_id"] not in self.node_map:
-                self.node_map[n["node_id"]] = n
-            else:
-                if n["last_cursor"] > self.node_map[n["node_id"]]["last_cursor"]:
-                    self.node_map[n["node_id"]] = n
+        self.nodes = [root_node]
+        self.node_map = {"-": root_node}
+        for rows in self._group_by_node():
+            node = self._build_node(rows)
+            self.nodes.append(node)
+            # Grouping already guarantees one node per ID; only the reserved
+            # root ID can also occur in the input.
+            if node["node_id"] != "-" or node["last_cursor"] > -1:
+                self.node_map[node["node_id"]] = node
 
         self.children_map = self._relink_deleted_nodes()
 

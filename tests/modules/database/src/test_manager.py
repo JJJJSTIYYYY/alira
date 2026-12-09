@@ -10,8 +10,7 @@ from sqlalchemy import text
 
 import alira.modules.database.src as store_package
 from alira.kernel.lifespan.auto_init import auto_init
-from alira.modules.database.src import StoreManager, query_store
-from alira.modules.database.src import manager as manager_module
+from alira.modules.database.src import StoreManager
 from alira.modules.database.src import runtime as runtime_module
 from alira.modules.database.src.executor import StoreExecutor
 from alira.modules.database.src.services.cache import CacheService
@@ -65,11 +64,9 @@ async def create_conversation(manager):
 
 
 def test_public_surface_and_import_safe_lifecycle_owner():
-    assert store_package.__all__ == ["StoreManager", "query_store"]
-    assert manager_module._store_manager in auto_init._services
-    assert manager_module._store_manager._state is None
+    assert store_package.__all__ == ["StoreManager"]
     assert not any(
-        isinstance(service, (CacheService, DataService))
+        isinstance(service, (StoreManager, CacheService, DataService))
         for service in auto_init._services
     )
     instance = StoreManager(db_path=":memory:")
@@ -80,7 +77,7 @@ def test_public_surface_and_import_safe_lifecycle_owner():
 
 @pytest.mark.parametrize("worker_count", [1, 2])
 @pytest.mark.parametrize("as_object", [False, True])
-async def test_query_store_round_trip_cache_isolation_and_restart(
+async def test_store_round_trip_cache_isolation_and_restart(
     tmp_path, monkeypatch, worker_count, as_object
 ):
     manager = StoreManager(
@@ -88,7 +85,6 @@ async def test_query_store_round_trip_cache_isolation_and_restart(
         cache_path=tmp_path / "cache.json",
         worker_count=worker_count,
     )
-    monkeypatch.setattr(manager_module, "_store_manager", manager)
     try:
         payload = await create_conversation(manager)
         assert UUID(payload["conversation_uid"]).version == 4
@@ -104,14 +100,14 @@ async def test_query_store_round_trip_cache_isolation_and_restart(
             from alira.modules.agent.src.shared.model.message import AliraAssistantMessage
 
             message = AliraAssistantMessage.from_record(message)
-        await query_store("append_message", {**payload, "message": message})
+        await manager.query("append_message", {**payload, "message": message})
         assert "msg_cursor" not in message
         assert not hasattr(message, "msg_cursor")
         request = {**payload, "current_node_id": "node-1"}
-        first = await query_store("list_messages", request)
+        first = await manager.query("list_messages", request)
         assert not first.get("cache_hit", False)
         assert first["messages"]["next_cursor"] == 2
-        cached = await query_store("list_messages", request)
+        cached = await manager.query("list_messages", request)
         assert set(cached) == {"success", "code", "messages"}
         assert cached["messages"]["cache_hit"]
         assert cached["messages"]["messages"] == first["messages"]["messages"]
@@ -133,12 +129,12 @@ async def test_query_store_round_trip_cache_isolation_and_restart(
         assert state.loop.is_closed()
         assert manager._state is None
         assert (tmp_path / "cache.json").exists()
-        restored = await query_store("list_messages", request)
+        restored = await manager.query("list_messages", request)
         assert set(restored) == {"success", "code", "messages"}
         assert restored["messages"]["cache_hit"]
         assert restored["messages"]["messages"] == first["messages"]["messages"]
         assert manager._state is not state
-        assert (await query_store("list_conversations", payload))["messages"]
+        assert (await manager.query("list_conversations", payload))["messages"]
     finally:
         await manager.stop()
 
@@ -346,7 +342,6 @@ async def test_embedding_sync_survives_request_timeout_and_reuses_one_store_task
         cache_path=tmp_path / "cache.json",
         worker_count=1,
     )
-    monkeypatch.setattr(manager_module, "_store_manager", manager)
     monkeypatch.setattr(data_module, "SQLITE_EMBEDDING_ENABLE", False)
     entered, release = threading.Event(), threading.Event()
     encoded = []
@@ -361,14 +356,14 @@ async def test_embedding_sync_survives_request_timeout_and_reuses_one_store_task
     response_ready = asyncio.Event()
 
     async def request_handler():
-        responses.append(await query_store("sync_messages_embedding", {}))
+        responses.append(await manager.query("sync_messages_embedding", {}))
         response_ready.set()
         # The request times out before its prepared response reaches the client.
         await asyncio.Event().wait()
 
     async def wait_completed():
         while True:
-            result = await query_store("get_messages_embedding_sync_status", {})
+            result = await manager.query("get_messages_embedding_sync_status", {})
             if result["messages"]["status"] != "running":
                 return result["messages"]
             await asyncio.sleep(0.001)
@@ -376,7 +371,7 @@ async def test_embedding_sync_survives_request_timeout_and_reuses_one_store_task
     request = None
     try:
         identity = await create_conversation(manager)
-        await query_store(
+        await manager.query(
             "append_message",
             {
                 **identity,
@@ -404,16 +399,16 @@ async def test_embedding_sync_survives_request_timeout_and_reuses_one_store_task
         # Even with one request worker, an active sync cannot hold up these calls.
         duplicates = await asyncio.wait_for(
             asyncio.gather(
-                *(query_store("sync_messages_embedding", {}) for _ in range(20))
+                *(manager.query("sync_messages_embedding", {}) for _ in range(20))
             ),
             timeout=2,
         )
         assert all(result == responses[0] for result in duplicates)
         assert encoded == [["history body"]]
-        running = await query_store("get_messages_embedding_sync_status", {})
+        running = await manager.query("get_messages_embedding_sync_status", {})
         assert running["messages"]["status"] == "running"
         assert running["messages"]["task_id"] == responses[0]["messages"]["task_id"]
-        assert (await query_store("verify_user", {"user_name": "alice"}))["success"]
+        assert (await manager.query("verify_user", {"user_name": "alice"}))["success"]
         release.set()
         completed = await asyncio.wait_for(wait_completed(), timeout=3)
         assert completed["status"] == "completed"
