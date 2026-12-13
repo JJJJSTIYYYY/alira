@@ -4,6 +4,7 @@ Event ownership follows the source file that applies the decorator, matched
 against source locations recorded by runtime module discovery.
 """
 
+import asyncio
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -15,7 +16,7 @@ from typing import Any, Literal
 from apixis import ApixEvent, EventType
 
 from alira.kernel.comlink.bus import bus
-from alira.kernel.comlink.event import ReqRespDTO
+from alira.kernel.comlink.event import ReqRespDTO, check_event
 from alira.kernel.module import module_manager
 from alira.shared import logger
 
@@ -49,17 +50,17 @@ def _completed_data(
     fallback: ComlinkData,
 ) -> ComlinkData:
     """Return the processed payload, logging cancelled or failed events."""
-    if event is None:
-        logger.exception(
-            RuntimeError(
-                f"Comlink {point} extension point was timeout, cancelled or the event core closed."
-            )
+    try:
+        event = check_event(
+            event,
+            error_message=f"Comlink {point} extension point failed",
+            cancelled_message=f"Comlink {point} extension point was cancelled or the event core closed",
         )
+    except asyncio.CancelledError as error:
+        logger.exception(RuntimeError(str(error)))
         return fallback
-    if event.has_error:
-        logger.warning(
-            RuntimeError(f"Comlink {point} extension point failed: {event.error_stack}")
-        )
+    except RuntimeError as error:
+        logger.warning(error)
     else:
         logger.debug(f"Comlink {point} extension point completed by: {event.seen}")
     if not isinstance(event.context, ReqRespDTO):

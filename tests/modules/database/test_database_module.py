@@ -12,7 +12,7 @@ from alira._version import __version__
 from alira.kernel.comlink import ReqRespDTO, bus, get_result
 from alira.kernel.module import BaseModule
 from alira.kernel.module.discovery.catalog import ModuleSpec
-from alira.modules.agent.src.shared.events import AGENT_GENERATION_CREATE
+from alira.modules.agent.src.shared.events import AGENT_GENERATION_CREATE, GenerationCreateRequest
 from alira.modules.database.main import DatabaseModule
 from alira.modules.database.src import StoreManager
 from alira.modules.database.src.database_host import DatabaseHost
@@ -157,18 +157,20 @@ async def test_loading_agent_starts_database_before_generation_requests(
         ))["messages"]
         event = await bus.post_and_wait(
             event_name=AGENT_GENERATION_CREATE,
-            context=ReqRespDTO(request={
-                "config": {"sandbox": None},
-                "identity": {
+            context=ReqRespDTO(request=GenerationCreateRequest(
+                config={"sandbox": None},
+                identity={
                     "id": user["user_uid"], "name": user["user_name"], "platform": "test",
                     "conversation_uid": conversation["conversation_uid"],
                 },
-            }),
+            )),
             time_out=2,
         )
-        assert get_result(event).status == "pending"
-        assert bus.is_registered("context.load.messages", module="database")
-        assert bus.is_registered("generation.create", module="agent")
+        assert get_result(event).generation.status == "pending"
+        database_host = manager.modules["database"]._runtime
+        agent_host = manager.modules["agent"]._runtime
+        assert bus.is_registered(database_host.handle_query)
+        assert bus.is_registered(agent_host.handle_generation_create)
     assert not store.is_running
-    assert not bus.is_registered("context.load.messages", module="database")
-    assert not bus.is_registered("generation.create", module="agent")
+    assert not bus.is_registered(database_host.handle_query)
+    assert not bus.is_registered(agent_host.handle_generation_create)

@@ -57,11 +57,15 @@ for name in ("COMPUTER_POOL_SIZE", "COMPUTER_KEEP_ALIVE_MS"):
     assert getattr(shared, name) == getattr(shared.config, name)
 assert kernel.module_manager is import_module("alira.kernel.module").module_manager
 assert kernel.lifespan is import_module("alira.kernel.initialize").lifespan
+assert not hasattr(kernel, "BaseHost")
+assert not hasattr(comlink, "BaseHost")
+assert not hasattr(comlink, "as_event_handler")
 assert kernel.bus is comlink.bus
 assert kernel.ComlinkBus is comlink.ComlinkBus
-assert comlink.as_event_handler is import_module("alira.kernel.comlink.event").as_event_handler
+for name in ("handles", "subscriber", "handle", "unhandle", "aunhandle", "aunsubscribe"):
+    assert callable(getattr(comlink.bus, name))
 assert comlink.get_result is import_module("alira.kernel.comlink.event").get_result
-for name in ("EventDTO", "ReqRespDTO", "NotificationDTO", "get_request", "set_request", "set_result"):
+for name in ("Request", "Response", "Notification", "EventDTO", "ReqRespDTO", "NotificationDTO", "check_event", "get_request", "set_request", "set_result"):
     assert getattr(comlink, name) is getattr(import_module("alira.kernel.comlink.event"), name)
 assert not hasattr(comlink, "get_event_result")
 assert not hasattr(kernel, "ApixisCore")

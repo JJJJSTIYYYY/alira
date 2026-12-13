@@ -18,7 +18,9 @@ from my_llm import ToolCall
 
 from alira.kernel import auto_init
 from alira.kernel.comlink import ReqRespDTO, bus, get_result
-from alira.modules.database.src.shared.events import DATABASE_QUERY
+from alira.modules.database.src.shared.events import (
+    DATABASE_QUERY, DatabaseQueryRequest, DatabaseQueryResponse,
+)
 from alira.modules.tool.src.base import BaseTool
 from alira.modules.tool.src.mcp.base import McpMetaSchema
 from alira.modules.tool.src.mcp.mcp_tool import MCPTool
@@ -164,17 +166,15 @@ class MCPToolManager(ToolManager):
     async def get_mcp_meta(self) -> list[McpMetaSchema]:
         event = await bus.post_and_wait(
             event_name=DATABASE_QUERY,
-            context=ReqRespDTO(request={
-                "action": "list_enabled_mcp_servers", "payload": {},
-            }),
+            context=ReqRespDTO(request=DatabaseQueryRequest(action="list_enabled_mcp_servers")),
         )
-        result = get_result(event)
+        result: DatabaseQueryResponse = get_result(event)
         if result is None:
             raise ModuleNotLoadedError("database")
-        if result["code"] != 0:
-            logger.warning("Failed to fetch MCP meta: %s", result["messages"])
+        if result.code != 0:
+            logger.warning("Failed to fetch MCP meta: %s", result.messages)
             return []
-        return result["messages"]
+        return result.messages
 
     @staticmethod
     def _resolve_endpoint(mcp_meta: McpMetaSchema, config_key: str) -> str:

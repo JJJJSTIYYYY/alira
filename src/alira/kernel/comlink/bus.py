@@ -1,14 +1,22 @@
 """Module-scoped communication over the kernel-owned Apixis runtime."""
 
 import sys
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Literal
+from functools import wraps
+from inspect import getmembers_static, isclass, iscoroutinefunction, isfunction, ismethod
+from pathlib import Path
+from typing import Any, Literal, overload
 
 import apixis
 
 from alira.kernel.comlink.event import EventDTO, _prepare_context
 from alira.kernel.module import module_manager
+
+type HandlerReference = str | Callable[..., Awaitable[None]]
+
+_HANDLES = "__alira_handles__"
+_SUBSCRIBER = "__alira_subscriber__"
 
 
 def _patterns(
@@ -27,6 +35,11 @@ def _handler_name(module: str, name: str) -> str:
     if not name:
         raise ValueError("Handler name must be non-empty")
     return f"{module}.{name}"
+
+
+def _boundary(module: str, reference: HandlerReference | None) -> HandlerReference | None:
+    """Qualify local names and preserve Apixis method references."""
+    return _handler_name(module, reference) if isinstance(reference, str) else reference
 
 
 class ComlinkBus:
@@ -55,7 +68,7 @@ class ComlinkBus:
         name: str | None = None,
         exist_ok: bool = True,
         priority: float | None = None,
-        between_handlers: tuple[str | None, str | None] | None = None,
+        between_handlers: tuple[HandlerReference | None, HandlerReference | None] | None = None,
         filter_event: list[str] | None = None,
         stop_when_error: bool | None = None,
         time_out: float | None = None,
@@ -76,7 +89,8 @@ class ComlinkBus:
             exist_ok: Allow replacing an existing handler with the same name.
             priority: Higher values run first; exclusive with between_handlers.
             between_handlers: Existing local handler names in the caller's module
-                defining placement. None preserves an open boundary.
+                or automatically registered bound methods defining placement.
+                None preserves an open boundary.
             filter_event: Local exclusion patterns, qualified with module.
             stop_when_error: Upstream preceding-error dispatch policy.
             time_out: Per-handler/callback execution timeout, not an event TTL.
@@ -102,7 +116,7 @@ class ComlinkBus:
         qualified_name = None if name is None else _handler_name(owner, name)
         qualified_boundaries = (
             tuple(
-                None if boundary is None else _handler_name(owner, boundary)
+                _boundary(owner, boundary)
                 for boundary in between_handlers
             )
             if between_handlers is not None else None
@@ -125,6 +139,190 @@ class ComlinkBus:
 
         return register
 
+    def handles[Handler: Callable[..., Awaitable[None]]](
+        self,
+        *event_names: str,
+        module: str,
+        priority: float | None = None,
+        between_handlers: tuple[HandlerReference | None, HandlerReference | None] | None = None,
+        filter_event: list[str] | None = None,
+        stop_when_error: bool | None = None,
+        time_out: float | None = None,
+        background: bool | None = None,
+        on_accepted: Callable[..., Awaitable[None]] | None = None,
+        on_has_error: Callable[..., Awaitable[None]] | None = None,
+        on_error: Callable[..., Awaitable[None]] | None = None,
+        on_cancelled: Callable[..., Awaitable[None]] | None = None,
+    ) -> Callable[[Handler], Handler]:
+        """Declare an instance method using module-local event patterns.
+
+        Args:
+            event_names: Local case-sensitive patterns, each prefixed by module.
+            module: Publisher module name or glob, also applied to filter_event.
+            priority: Higher values run first; exclusive with between_handlers.
+            between_handlers: Local names in the declaring module, functions on
+                this class, or bound methods on other registered subscribers.
+                Method references retain Apixis binding and dependency rules.
+            filter_event: Local exclusion patterns, captured at declaration.
+            stop_when_error: Skip the core function after preceding errors.
+            time_out: Per-callback execution timeout; None means unlimited.
+            background: Run without waiting during foreground completion.
+            on_accepted: Async callback for accepted events.
+            on_has_error: Async callback for preceding handler failures.
+            on_error: Async callback(event, error) for this handler's failure.
+            on_cancelled: Async callback for cancellation cleanup.
+
+        The declaring source file determines the group; group and name cannot
+        be supplied. Ownership is resolved on the first handle() call, allowing
+        imports before module discovery. Later registration callers do not change
+        that ownership. The original function is returned unchanged. This neither
+        accesses the core nor wraps method execution. Use bus.subscriber on the
+        concrete class and bus.handle after resource startup.
+
+        Raises:
+            TypeError: The target is not an ordinary async function.
+            ValueError: The function already has a declaration.
+            ModuleLoadError: At first registration if the declaration is unowned.
+                It can be retried after module registration.
+
+        Execution options, callbacks, registration rollback and generated object
+        names are provided by Apixis. No separate handler registry is maintained.
+        """
+        source = Path(sys._getframe(1).f_code.co_filename).resolve()
+        qualified_events = tuple(f"{module}.{name}" for name in event_names)
+        qualified_filters = (
+            [f"{module}.{name}" for name in filter_event]
+            if filter_event is not None else None
+        )
+
+        def declare(function: Handler) -> Handler:
+            if not isfunction(function) or not iscoroutinefunction(function):
+                raise TypeError("handles requires an ordinary async instance method.")
+            if _HANDLES in vars(function):
+                raise ValueError("Each method supports only one handles declaration.")
+            bound = False
+
+            def bind() -> None:
+                nonlocal bound
+                if bound:
+                    return
+                owner = module_manager.module_name_for_path(source)
+                boundaries = (
+                    tuple(_boundary(owner, reference) for reference in between_handlers)
+                    if between_handlers is not None else None
+                )
+                apixis.handles(
+                    *qualified_events, group=owner, priority=priority,
+                    between_handlers=boundaries, filter_event=qualified_filters,
+                    stop_when_error=stop_when_error, time_out=time_out,
+                    background=background, on_accepted=on_accepted,
+                    on_has_error=on_has_error, on_error=on_error,
+                    on_cancelled=on_cancelled,
+                )(function)
+                bound = True
+
+            setattr(function, _HANDLES, bind)
+            return function
+
+        return declare
+
+    @overload
+    def subscriber[Class: type](self, cls: Class, *, init: bool = False) -> Class: ...
+
+    @overload
+    def subscriber[Class: type](
+        self, cls: None = None, *, init: bool = False,
+    ) -> Callable[[Class], Class]: ...
+
+    def subscriber[Class: type](
+        self, cls: Class | None = None, *, init: bool = False,
+    ) -> Class | Callable[[Class], Class]:
+        """Declare a subscriber without requiring discovery or an event core.
+
+        Args:
+            cls: Concrete class, supplied by @bus.subscriber or its factory.
+            init: If True, call bus.handle after successful initialization;
+                defaults to False so async resources can be started first.
+
+        Returns the same class. The first registration qualifies declarations
+        and prepares the class through apixis.subscriber. Apixis owns inheritance,
+        method ordering, callback binding and registration rollback. Each concrete
+        class must be decorated; inherited unmarked overrides suppress handlers.
+        With dataclasses, place this decorator outside @dataclass.
+
+        With init=True, registration failure is initialization failure. Discovery
+        and core creation must precede construction. Decorated base initializers
+        do not register before the concrete initializer finishes. Without init,
+        neither imports nor construction access discovery or the event core.
+
+        Raises:
+            TypeError: cls is not a class, or unsupported method decorators are
+                detected during first registration.
+            ValueError: The exact class is decorated twice.
+            ModuleLoadError: First registration cannot resolve a declaration.
+            Exception: Apixis validation and registration errors propagate.
+        """
+        if cls is None:
+            return lambda cls: self.subscriber(cls, init=init)
+        if not isclass(cls):
+            raise TypeError("subscriber requires a class.")
+        if _SUBSCRIBER in vars(cls):
+            raise ValueError("This class already has a subscriber decorator.")
+        prepared = False
+
+        def prepare() -> None:
+            nonlocal prepared
+            if prepared:
+                return
+            for _, member in getmembers_static(cls):
+                if isinstance(member, (staticmethod, classmethod)):
+                    functions = (member.__func__,)
+                elif isinstance(member, property):
+                    functions = (member.fget, member.fset, member.fdel)
+                else:
+                    functions = (member,)
+                for function in functions:
+                    if isfunction(function):
+                        bind = vars(function).get(_HANDLES)
+                        if bind is not None:
+                            bind()
+            apixis.subscriber(cls)
+            prepared = True
+
+        setattr(cls, _SUBSCRIBER, prepare)
+        if init:
+            original_init = cls.__init__
+
+            @wraps(original_init)
+            def init_and_subscribe(instance, *args, **kwargs):
+                result = original_init(instance, *args, **kwargs)
+                if result is None and type(instance) is cls:
+                    self.handle(instance)
+                return result
+
+            cls.__init__ = init_and_subscribe
+        return cls
+
+    def handle(self, target: object) -> None:
+        """Register an initialized subscriber object or one declared bound method.
+
+        Qualifies declarations against their captured source files on first use,
+        then delegates registration to Apixis. Caller location does not change
+        the group. Call after discovery, core creation and async resource startup.
+        Registration errors propagate; this does not acquire or release business
+        resources. Apixis supplies idempotency, per-method restoration and rollback.
+        """
+        instance = target.__self__ if ismethod(target) else target
+        prepare = vars(type(instance)).get(_SUBSCRIBER)
+        if prepare is not None:
+            prepare()
+        apixis.handle(target)
+
+    # Explicit object/method references need no local-name or group translation.
+    # Keep Apixis's signatures, documentation, and synchronous/async semantics.
+    unhandle = staticmethod(apixis.unhandle)
+    aunhandle = staticmethod(apixis.aunhandle)
+
     def unsubscribe(
         self, handler_name: str | None = None, *, missing_ok: bool = True,
     ) -> None:
@@ -145,6 +343,29 @@ class ComlinkBus:
             apixis.unsubscribe(group=owner, missing_ok=missing_ok)
         else:
             apixis.unsubscribe(_handler_name(owner, handler_name), missing_ok=missing_ok)
+
+    def aunsubscribe(
+        self, handler_name: str | None = None, *, missing_ok: bool = True,
+    ) -> Coroutine[Any, Any, None]:
+        """Remove a local handler or the caller's group and await captured work.
+
+        Args:
+            handler_name: Local registration name; None selects the caller's
+                module group, including its declared object subscriptions.
+            missing_ok: Ignore absent current/removed registrations by default.
+
+        Captures the caller's module before returning the upstream coroutine.
+        Await it in a lifecycle task while consumption is running, then release
+        resources. It waits for captured chains, cancellation cleanup and selected
+        background handlers, including previously removed in-flight registrations.
+        Cancellation retains removal; retry the wait before releasing resources.
+        Never await a handler's own unregistration from that handler or its child.
+        Does not join independent business tasks. Apixis errors propagate.
+        """
+        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        if handler_name is None:
+            return apixis.aunsubscribe(group=owner, missing_ok=missing_ok)
+        return apixis.aunsubscribe(_handler_name(owner, handler_name), missing_ok=missing_ok)
 
     def post_event(
         self, *, event_type: apixis.EventType = apixis.EventType.DEFAULT,
@@ -265,24 +486,40 @@ class ComlinkBus:
             predicate=predicate, time_out=time_out,
         )
 
-    def get_handler_meta(self, handler_name: str, *, module: str | None = None) -> dict | None:
+    def get_handler_meta(
+        self, handler_name: HandlerReference, *, module: str | None = None,
+    ) -> dict | None:
         """Read a handler's metadata snapshot without creating a core.
 
         handler_name is local to module, defaulting to the caller's registered module.
         Pass module explicitly to inspect another module's handler. Returned
         metadata retains fully qualified names, including between_handlers.
         Unknown names return None; unregistered implicit callers raise ModuleLoadError.
+        A bound automatic method directly identifies its registration; omit module
+        for method references. Invalid references retain Apixis TypeError behavior.
         """
+        if not isinstance(handler_name, str):
+            if module is not None:
+                raise TypeError("module only applies to local handler names.")
+            return apixis.get_handler_meta(handler_name)
         if module is None:
             module = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
         return apixis.get_handler_meta(_handler_name(module, handler_name))
 
-    def is_registered(self, handler_name: str, *, module: str | None = None) -> bool:
+    def is_registered(
+        self, handler_name: HandlerReference, *, module: str | None = None,
+    ) -> bool:
         """Check a local handler name in the caller's or explicitly chosen module.
 
         This does not create a core. An implicit module requires a registered
         call site; an explicit module supports cross-module inspection.
+        Bound automatic methods identify registrations directly without source
+        lookup; module is only accepted with string names.
         """
+        if not isinstance(handler_name, str):
+            if module is not None:
+                raise TypeError("module only applies to local handler names.")
+            return apixis.is_registered(handler_name)
         if module is None:
             module = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
         return apixis.is_registered(_handler_name(module, handler_name))

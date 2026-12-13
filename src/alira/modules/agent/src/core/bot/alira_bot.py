@@ -17,6 +17,7 @@ from alira.modules.agent.src.core.context import get_generation
 from alira.modules.agent.src.helper.context_helper import cut_compressed_context
 from alira.modules.agent.src.shared.model.controller import RoleDefinition
 from alira.modules.agent.src.shared.model.message import *
+from alira.modules.agent.src.shared.model.message import Decision
 from alira.modules.agent.src.shared.model.tools import *
 from alira.modules.agent.src.shared.prompt.compressor import (
     SYSTEM_COMPRESS_NO_STRUCTURE,
@@ -620,6 +621,14 @@ class AliraBot:
         )])
         self._fill_business_extension(compressed_message, parent_id, role="user")
         return compressed_message
+
+    async def decide(
+        self,
+        messages: list[AliraMessage],
+        system_prompt: list[AliraMessage] | None = None,
+    ) -> Decision:
+        ...
+        # Todo
 
     def get_last_completed_message(self) -> AliraAssistantMessage | None:
         """Return the last successful result, or None before completion.

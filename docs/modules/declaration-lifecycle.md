@@ -60,6 +60,27 @@ Python 包依赖写入模块的 `requirements.txt`；运行时模块依赖写入
 当前运行时每个进程只尝试一次模块加载；成功发现后不持续扫描目录，不提供运行时单独卸载或重新加载。
 `shutdown()` 不会卸载 Python 包、删除源码或清除 Python import 缓存。
 
+## 请求订阅的归属
+
+事件登记和注销统一放在模块 `main.py` 的 `startup()` / `shutdown()` 中。
+Host 使用 `@bus.subscriber` 声明类、`@bus.handles(..., module=...)` 声明接收 `ApixEvent` 的异步方法，
+显式读取请求并写入响应。事件名传模块内名称，来源模块通过 `module` 指定，group 按声明处自动设置。
+`@bus.subscriber` 默认不在构造时登记，创建对象不需要事件核心或已完成的模块发现。
+数据结构定义在所属模块的
+`src/shared/events.py`，继承内核的 `Request`、`Response` 或 `Notification`，见[通信接口](communication.md)。
+
+启动时先 `await host.start()` 等待资源就绪，再调用 `bus.handle(host)` 登记声明的前台处理器。
+关闭时先 `await bus.aunhandle(host)`，再 `await host.stop()` 释放资源。
+`bus.aunhandle` 仅移除该对象的声明订阅，并等待已捕获的处理链、取消回调和该处理器的后台任务结束；
+等待期间资源保持可用，已经捕获但尚未进入方法的调用也能完成。
+Host 无需自行维护在途请求计数或关闭期间的入口拦截，模块也无需保存处理器名称列表。
+重复启动不重复注册；启动失败或取消后，先执行关闭清理再重试。
+
+AgentModule 与 DatabaseModule 按此顺序管理各自的 Host。
+直接业务调用、独立后台任务和另外手工登记的处理器不在对象注销的等待范围内，仍由模块自行管理。
+清理应由模块生命周期任务执行，不在处理器内部等待自身注销。
+若 `bus.aunhandle` 被取消，资源尚不能释放；保留对象，重新等待注销完成后再关闭资源。
+
 ## 健康与状态
 
 `ModuleStatus` 包含 `health: bool`、`message: str`。基类 `health()` 返回不健康并说明未实现检查，

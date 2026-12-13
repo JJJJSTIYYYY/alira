@@ -1,22 +1,70 @@
-"""Agent event names and foreground request results.
+"""Public Agent event names and typed payloads.
 
-generation.create carries ReqRespDTO whose request contains the keyword
-arguments of AgentHost.create_generation. Its handler assigns result to the
-returned Generation, retaining the request for observers.
-
-context.load.messages accepts user_uid, conversation_uid, platform and
-previous_response_id in ReqRespDTO.request. Its handler assigns result to the
-branch-ordered AliraMessage list; an empty list is a valid result. Callers use
-get_result to propagate processing errors and cancellation.
-
-context.save.messages accepts user_uid, conversation_uid, platform and an
-ordered messages list in ReqRespDTO.request. Messages carry prepared node and
-parent IDs; request plugins may modify them before storage. Compressed messages
-use parent_id to identify the last ordinary node of their compressed prefix and
-are stored separately.
-The result is the number saved, including zero for an empty list. Each message
-commits independently; a later failure does not roll back earlier messages.
+Creation and context requests use ReqRespDTO and the request/response pairs
+below. Other names reserve inactive lifecycle/loop integration points; they
+have no active publication contract.
 """
+
+from dataclasses import dataclass
+
+from alira.kernel.comlink import Request, Response
+from alira.modules.agent.src.shared.model.controller import Config
+from alira.modules.agent.src.shared.model.generation import Generation
+from alira.modules.agent.src.shared.model.identity import ConversationIdentity
+from alira.modules.agent.src.shared.model.message import AliraMessage
+
+
+@dataclass(slots=True)
+class GenerationCreateRequest(Request):
+    """Prepare a generation; config is required unless resuming a cached one."""
+
+    inputs: list[AliraMessage] | AliraMessage | None = None
+    previous_response_id: str | None = None
+    identity: ConversationIdentity | None = None
+    config: Config | None = None
+    unsuspend: bool = False
+
+
+@dataclass(slots=True)
+class GenerationCreateResponse(Response):
+    """Prepared pending generation, without starting execution."""
+
+    generation: Generation
+
+
+@dataclass(slots=True)
+class ContextLoadMessagesRequest(Request):
+    """Select an existing user's conversation and optional history branch."""
+
+    user_uid: str
+    conversation_uid: str
+    platform: str
+    previous_response_id: str | None = None
+
+
+@dataclass(slots=True)
+class ContextLoadMessagesResponse(Response):
+    """Branch-ordered history including anchored summaries; may be empty."""
+
+    messages: list[AliraMessage]
+
+
+@dataclass(slots=True)
+class ContextSaveMessagesRequest(Request):
+    """Prepared message delta, shared with plugins before persistence."""
+
+    user_uid: str
+    conversation_uid: str
+    platform: str
+    messages: list[AliraMessage]
+
+
+@dataclass(slots=True)
+class ContextSaveMessagesResponse(Response):
+    """Number saved; each message commits independently, without batch rollback."""
+
+    saved: int
+
 
 AGENT_GENERATION_CREATE = "generation.create"
 AGENT_GENERATION_RUN = "generation.run"

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import os
 import subprocess
 import sys
 from io import BytesIO
@@ -15,6 +16,11 @@ from alira.modules.agent.src.helper import image_helper
 from alira.modules.agent.src.helper.image_helper import load_image
 from alira.shared.application import config
 from alira.shared.computer import Computer
+
+
+def _image_payload(image: ImageSource) -> tuple:
+    """Compare encoded content independently of changing source access times."""
+    return image.type, image.media_type, image.data
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -59,7 +65,10 @@ async def test_load_image_dimensions(tmp_path, dimensions, threshold, expected):
     assert isinstance(result, ImageSource)
     assert result.type == "base64"
     assert result.media_type == "image/png"
-    assert result.metadata == path.stat()
+    source_stat = path.stat()
+    assert result.metadata.st_ino == source_stat.st_ino
+    assert result.metadata.st_size == source_stat.st_size
+    assert result.metadata.st_mtime_ns == source_stat.st_mtime_ns
     data = base64.b64decode(result.data, validate=True)
 
     with Image.open(BytesIO(data)) as image:
@@ -79,7 +88,7 @@ async def test_load_image_media_type_matches_encoded_bytes(tmp_path, threshold, 
     assert result.media_type == expected_media_type
     with Image.open(BytesIO(base64.b64decode(result.data))) as image:
         assert Image.MIME[image.format] == result.media_type
-    assert await load_image(path, threshold) == result
+    assert _image_payload(await load_image(path, threshold)) == _image_payload(result)
 
 
 async def test_load_image_reuses_output_and_refreshes_changed_files(
@@ -91,7 +100,12 @@ async def test_load_image_reuses_output_and_refreshes_changed_files(
     cached, = normalized_directory.iterdir()
     assert cached.read_bytes() == base64.b64decode(first.data)
     cached_stat = cached.stat()
-    assert await load_image(str(path.parent / "." / path.name)) == first
+    # Reading a source may update atime; that must not invalidate its cached image.
+    os.utime(path, ns=(first.metadata.st_atime_ns + 1_000_000_000, first.metadata.st_mtime_ns))
+    repeated = await load_image(str(path.parent / "." / path.name))
+    assert _image_payload(repeated) == _image_payload(first)
+    assert repeated.metadata.st_atime_ns != first.metadata.st_atime_ns
+    assert list(normalized_directory.iterdir()) == [cached]
     assert cached.stat().st_mtime_ns == cached_stat.st_mtime_ns
 
     # A different threshold must not reuse the previously resized result.
@@ -101,7 +115,7 @@ async def test_load_image_reuses_output_and_refreshes_changed_files(
 
     Image.new("RGB", (100, 50), "blue").save(path)
     updated = await load_image(path)
-    assert updated != first
+    assert updated.data != first.data
     with Image.open(BytesIO(base64.b64decode(updated.data))) as image:
         assert image.size == (100, 50)
 
@@ -130,7 +144,7 @@ async def test_load_image_rebuilds_deleted_cache(tmp_path, normalized_directory)
     cached, = normalized_directory.iterdir()
     cached.unlink()
 
-    assert await load_image(path) == expected
+    assert _image_payload(await load_image(path)) == _image_payload(expected)
     assert cached.read_bytes() == base64.b64decode(expected.data)
 
 
@@ -148,7 +162,7 @@ async def test_load_image_concurrent_calls_publish_complete_cache(tmp_path, norm
     path = tmp_path / "image.png"
     Image.new("RGB", (1024, 512)).save(path)
     results = await asyncio.gather(*(load_image(path) for _ in range(4)))
-    assert all(result == results[0] for result in results)
+    assert all(_image_payload(result) == _image_payload(results[0]) for result in results)
     cached, = normalized_directory.iterdir()
     assert cached.read_bytes() == base64.b64decode(results[0].data)
 

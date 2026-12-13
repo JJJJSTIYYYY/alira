@@ -7,7 +7,7 @@
 模块统一从 `alira.kernel.comlink` 导入 `bus`、`ApixEvent`、`EventType` 以及公开 Apixis 能力。
 `ComlinkBus` 为发布事件添加调用模块前缀，为订阅添加来源模块前缀和调用模块的订阅组；
 队列、调度、事件关联和等待器清理由 Apixis 提供。`bus` 是内核使用的实例。
-当前安装的 Apixis 为 3.0.0；升级依赖时应重新核对上游签名和完成语义。
+项目要求 Apixis >=3.1.1，支持声明对象订阅及异步注销等待。
 
 内核在模块启动前创建并启动共享事件核心，模块在 `startup()` 注册处理器或编译图，
 在 `shutdown()` 注销订阅、停止并等待自己的任务。构造另一个 `ComlinkBus` 不会获得独立总线。
@@ -21,8 +21,8 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 
 | 模型 | 字段 | 用途 |
 | --- | --- | --- |
-| `ReqRespDTO(request=arguments, result=None)` | `request` 为共享可变的参数字典，`result` 为业务结果 | 请求响应；处理器和插件可修改请求，请求与结果分别保留 |
-| `NotificationDTO(data=payload)` | `data` 为任意业务对象，可为 `None` | 普通通知；没有请求或响应通道 |
+| `ReqRespDTO(request=arguments, result=None)` | `request` 为模块的 Request 对象，`result` 为对应 Response | 请求响应；处理器和插件可修改请求，请求与结果分别保留 |
+| `NotificationDTO(data=payload)` | `data` 为模块的 Notification 对象，可为 `None` | 普通通知；没有请求或响应通道 |
 
 `EventDTO` 是这两类模型的联合类型。`post_event` 和 `post_and_wait` 都要求传入 `context`，
 不自动包装或猜测用途；其他类型同步抛出 `TypeError`。
@@ -33,16 +33,22 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 
 | 接口 | 行为 |
 | --- | --- |
-| `get_request(event)` | 返回共享请求字典，供插件读取或修改；处理失败后仍可读取 |
-| `set_request(event, request)` | 替换请求字典，保留 result 和 DTO 实例 |
+| `get_request(event)` | 返回共享请求对象，供插件读取或修改；处理失败后仍可读取 |
+| `set_request(event, request)` | 替换请求对象，保留 result 和 DTO 实例 |
 | `get_result(event)` | 检查失败和取消后返回 result；自身不等待处理 |
 | `set_result(event, result)` | 写入结果，保留请求、context 实例和错误状态 |
 
 四个接口只适用于 `ReqRespDTO`；通知处理器读取 `event.context.data`。
-`ReqRespDTO` 不限制 request 的修改。处理器和插件可以通过 `get_request` 就地修改字典及嵌套对象，
-也可以通过 `set_request` 替换整个请求字典。数据保持共享引用，不复制或冻结；
+只检查执行状态时使用 `check_event(event)`，它根据 `cancelled` 和 `error_stack` 传播取消或错误，
+成功时返回原事件，不读取响应。诊断保留事件名、`seen`、错误栈和取消标记。
+可通过关键字参数 `error_message`、`cancelled_message` 设置执行失败和取消的报错正文；
+事件可用时仍附带上述诊断信息。
+`seen` 记录已进入核心函数的处理器；等待前台完成后，可据此判断是否有处理器执行。
+`accepted` 用于阻断后续核心处理函数，不用于判断成功或失败。
+`ReqRespDTO` 不限制 request 的修改。处理器和插件可以通过 `get_request` 就地修改字段及嵌套对象，
+也可以通过 `set_request` 替换整个请求对象。数据保持共享引用，不复制或冻结；
 后续处理器读取当前请求，持有原对象引用的调用者和插件也能看到就地修改。
-替换字典不会改变已持有的旧字典引用，也不会重新执行之前的处理器。
+替换请求不会改变已持有的旧对象引用，也不会重新执行之前的处理器。
 调整请求的插件应通过优先级或 `between_handlers` 安排在消费请求的处理器之前。
 写入 result 不会替换 request；等待者继续只观察事件，不承担请求处理职责。
 `NotificationDTO` 在调用 `post_event` 或 `post_and_wait` 时对整个 DTO 及嵌套数据进行深拷贝，
@@ -70,7 +76,7 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 | `name` | 模块内注册名；默认取函数名，始终自动添加订阅调用模块前缀，不应手写该前缀 |
 | `exist_ok=True` | 默认允许替换同名注册；需要发现意外重复时设为 `False` |
 | `priority` | 数值越大越先执行，同优先级保留注册顺序 |
-| `between_handlers` | 使用同模块已有处理器的局部名称相对插入，None 保留开放边界；不能同时指定 `priority` |
+| `between_handlers` | 使用同模块已有处理器的局部名称或对象订阅的绑定方法相对插入，None 保留开放边界；不能同时指定 `priority` |
 | `filter_event` | 模块内排除模式，同样添加 `module` 前缀 |
 | `background` | 为真时不等待处理器结束就继续后续派发 |
 | `stop_when_error` | 控制已有错误时是否跳过当前核心处理函数，不等于阻止全部错误通知 |
@@ -86,6 +92,9 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 默认 `missing_ok=True`，未知注册不报错；两种注销方式均要求调用点属于已注册模块。
 注销完成会影响后续出队事件，已经出队并捕获处理器链的事件仍可能执行原处理器。
 因此注销不能代替任务停止、资源协调和模块自有任务的等待。
+需要等待所选处理器的已捕获调用及取消清理时，使用 `await bus.aunsubscribe(handler_name)`；
+省略名称则注销并等待调用模块的整组订阅，包括该组的对象订阅。模块归属在调用时解析，
+延后 await 或创建任务不会改变它。等待成功后再释放所选处理器独占使用的资源。
 临时等待器的监听由 Apixis 单独管理，不属于这种模块订阅组；应退出等待上下文或取消并等待其任务。
 
 `bus.get_handler_meta(handler_name)` 和 `bus.is_registered(handler_name)` 默认查询调用模块的局部名称。
@@ -94,27 +103,70 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 名称中的点只是局部名称的一部分，传入已经带模块前缀的名称仍会再加一次前缀。
 订阅的模块归属在调用 `subscribe` 时确定，延后应用装饰器或适配其他模块的方法不会改变它。
 
-## 订阅普通异步方法
+## 对象订阅
 
-`as_event_handler(method)` 将异步函数或已经绑定实例的异步方法适配为 Apixis 处理器。
-在模块的 `startup()` 中注册：
+类方法通过 `bus` 声明，使用与 `bus.subscribe` 相同的局部事件名和来源模块参数：
 
 ```python
-from alira.kernel.comlink import as_event_handler, bus
+from alira.kernel.comlink import ApixEvent, bus
+from alira.modules.agent.src.shared.events import AGENT_CONTEXT_LOAD_MESSAGES
 
-bus.subscribe(EVENT_NAME, module=SOURCE_MODULE)(as_event_handler(service.operation))
+
+@bus.subscriber
+class ContextListener:
+    def __init__(self, service):
+        self.service = service
+
+    @bus.handles(AGENT_CONTEXT_LOAD_MESSAGES, module="agent", background=False)
+    async def handle_load(self, event: ApixEvent) -> None:
+        await self.service.handle_load(event)
 ```
 
-`EVENT_NAME` 和 `SOURCE_MODULE` 使用业务已经定义的事件常量与来源模块。
-适配器不生成或修改事件名，也不自动注册、启动核心或推断实例。
-仍由 `bus.subscribe` 处理来源限定、订阅组和注册选项，模块关闭时照常注销。
+`@bus.subscriber` 默认只声明类，`@bus.handles` 只标记方法；导入类和创建对象均不登记订阅，
+也不要求模块已经发现。模块在 `startup()` 中等待资源就绪，再调用 `bus.handle(listener)`；
+在 `shutdown()` 中先 `await bus.aunhandle(listener)`，再关闭资源。
+对象登记失败时，本次新增订阅回滚，已打开的业务资源仍由模块的 `shutdown()` 清理。
 
-请求使用 `ReqRespDTO(request=arguments)`，方法默认参数照常生效。
-处理器执行时读取当前 request，再调用 `await method(**request)`，因此能消费前置插件修改或替换后的参数。
-成功后只写入 DTO 的 `result`，包括有效的 `None`，不会自行替换 request 或 DTO；
-后续插件可以继续修改请求，也可以同时调用 `get_request` 和 `get_result`。
-参数错误和方法异常由 Apixis 记录；失败或取消时适配器不写入结果。
-通知事件及需要直接控制事件的处理器使用普通 `bus.subscribe`。
+`module` 是事件来源模块名或 glob，自动加到事件名和 `filter_event` 模式之前；
+例如 `module="agent"` 与局部名 `context.load.messages` 组成 `agent.context.load.messages`。
+订阅组由调用 `bus.handles` 的源码归属自动确定，不接受手工 `group` 或 `name`。
+归属在首次 `bus.handle` 时解析，以支持发现前导入；解析失败可在模块登记后重试。
+以后从其他模块登记同一类或对象不会改变声明归属。继承的方法保留其声明模块的订阅组。
+
+`between_handlers` 的字符串按声明模块补齐处理器名称；同类的未绑定方法与其他对象的绑定方法
+直接交给 Apixis 解析。处理器名称由 Apixis 按对象生成，不需要维护本地名称列表。
+`bus.is_registered(listener.handle_load)` / `bus.get_handler_meta(listener.handle_load)`
+直接按绑定方法查询，此时不传 `module`；传字符串时仍使用模块内局部名称。
+
+`bus.unhandle(listener)` 同步移除对象的声明订阅，已捕获的调用仍可执行；
+`await bus.aunhandle(listener)` 还会等待已捕获的处理链、取消通知和该处理器的后台任务结束。
+等待成功返回后才能释放这些声明独占使用的资源。注销也可只传入一个绑定方法。
+`bus.handle(listener.handle_load)` 可重新登记单个声明，其他方法的订阅保持独立。
+手工 `subscribe` 的注册和业务自行创建的任务不在对象注销范围内。
+不要在处理器内部等待自身注销；注销等待被取消时，应重试等待，完成后再释放资源。
+
+需要构造后自动登记时可使用 `@bus.subscriber(init=True)`，此时构造前必须完成模块发现并创建核心；
+登记失败视为初始化失败。需要异步资源的 Host 使用默认的延迟登记方式。
+每个具体子类都需要声明 `@bus.subscriber`；未标记的覆写方法会屏蔽父类订阅。
+对象归属、登记和清理由 Apixis 管理。直接从 `alira.kernel.comlink` 导入的同名 Apixis 函数
+保留上游行为，需要完整事件名和显式 group；模块业务使用这里的 `bus` 封装。
+
+## 标准处理器与公开类型
+
+内核提供 dataclass 基类 `Request`、`Response`、`Notification`。
+每个模块在 `src/shared/events.py` 中定义具体事件的数据结构；请求与响应使用可变 dataclass，
+通知使用 `@dataclass(frozen=True, slots=True)`。基类不执行字段校验或字典到对象的自动转换。
+`ReqRespDTO[RequestType, ResponseType]` 和 `NotificationDTO[NotificationType]` 提供泛型类型提示。
+`method_comlink` 的通用扩展点仍使用自身的参数字典及 `ComlinkData`，不属于模块业务事件。
+
+handler 是接收 `ApixEvent` 的普通异步函数或绑定方法，显式读取 Request 和写入 Response。
+例如 database 的 [DatabaseHost](../../src/alira/modules/database/src/database_host.py)
+在 `handle_load_messages` 中读取 `ContextLoadMessagesRequest`，通过 `_execute` 调用本模块拥有的
+`StoreManager.query("list_messages", ...)` 并统一检查错误，再写入 `ContextLoadMessagesResponse`。
+订阅声明和生命周期见[对象订阅](#对象订阅)。
+其他模块的插件可导入相同 Request/Response 类型，用显式变量注解获得字段提示；
+需要替换请求时使用 `set_request`，可用 `dataclasses.replace` 保留其他字段。
+标准 handler 读取执行时的当前请求，异常与取消直接交给 Apixis，不写入成功响应。
 
 ## 发布与完成确认
 
@@ -158,12 +210,12 @@ async def request(event_name: str, arguments: dict):
     return get_result(event)
 ```
 
-返回事件为 `None` 时抛出 `asyncio.CancelledError`；前台处理失败时抛出 `RuntimeError`，
-错误信息保留完整事件名和 Apixis `error_stack`。成功时原样返回 DTO 的 `result`，
+返回事件为 `None` 或事件已标记 `cancelled` 时抛出 `asyncio.CancelledError`；前台处理失败时抛出 `RuntimeError`，
+错误信息保留完整事件名、`seen`、Apixis `error_stack` 和取消标记。成功时原样返回 DTO 的 `result`，
 空列表、空字典和 `None` 均有效。调用方负责业务结果的类型检查。
 该方法只读取事件，不修改它、不重试，也不改变总线原有的返回契约或超时行为。
 响应默认值为 `None`，它也可以是有效结果；业务契约需要判断是否有消费者响应时，应自行约定结果类型，
-不能仅用结果真假判断成功。比如历史加载要求列表，空列表表示已成功加载空历史。
+不能仅用结果真假判断成功。比如历史加载要求 `ContextLoadMessagesResponse`，其中 messages 为空列表表示已成功加载空历史。
 
 普通通知按下列方式发布；如果需要等待前台处理，将 `post_event` 改为 `post_and_wait`，仍使用同一模型：
 
@@ -256,7 +308,7 @@ request 最初描述该扩展点的参数和返回值，插件可以修改或替
 返回的 DTO 或扩展响应类型不符时抛 `TypeError`。
 
 底层 `post_and_wait` 的超时向外抛 `TimeoutError`，不自动重试。
-返回事件为 `None` 时记录异常说明并使用该扩展点原 payload 继续；事件有处理错误时记录警告，
+返回事件为 `None` 或已标记取消时记录异常说明并使用该扩展点原 payload 继续；事件有处理错误时记录警告，
 仍读取处理后的 payload。因此扩展错误不保证阻止原方法执行，不能将此装饰器当作强制鉴权边界。
 
 实现依据：[通信 facade](../../src/alira/kernel/comlink/bus.py)、

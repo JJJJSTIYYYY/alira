@@ -15,8 +15,8 @@ from alira.kernel.comlink import (
     ComlinkData,
     NotificationDTO,
     ReqRespDTO,
-    as_event_handler,
     bus,
+    check_event,
     get_request,
     get_result,
     method_comlink,
@@ -68,44 +68,6 @@ async def test_lifecycle_delegates_to_apixis(monkeypatch):
     assert core.get_version() == VERSION
 
 
-@pytest.mark.parametrize("bound", [False, True])
-async def test_method_handler_supports_functions_and_bound_methods(bound):
-    calls = []
-
-    async def compute(value, *, factor=3):
-        """Compute a result using an optional factor."""
-        calls.append((value, factor))
-        return value * factor
-
-    class Service:
-        async def compute(self, value, *, factor=3):
-            return await compute(value, factor=factor)
-
-    method = Service().compute if bound else compute
-    handler = as_event_handler(method)
-    assert handler.__name__ == method.__name__
-    assert handler.__doc__ == method.__doc__
-    bus.subscribe("method.custom", module="kernel")(handler)
-    observations = []
-
-    @bus.subscribe("method.custom", module="kernel", priority=0)
-    async def observe_after_method(event):
-        observations.append((get_request(event), get_result(event), event.context))
-
-    request = {"value": 2}
-    payload = ReqRespDTO(request=request)
-    event = await bus.post_and_wait(
-        event_name="method.custom", context=payload, time_out=1,
-    )
-    assert event.event_name == "kernel.method.custom"
-    assert get_result(event) == 6
-    assert calls == [(2, 3)]
-    assert request == {"value": 2}
-    assert get_request(event) is request
-    assert event.context is payload
-    assert observations == [(request, 6, payload)]
-
-
 async def test_request_and_result_setters_preserve_the_other_field():
     original = {"value": 1}
     replacement = {"value": 4}
@@ -140,11 +102,11 @@ async def test_plugins_can_modify_shared_requests_before_the_method_runs(replace
         if replace_request:
             set_request(event, replacement)
 
-    async def compute(*, items, factor):
-        observed.append((items, factor))
-        return sum(items) * factor
-
-    bus.subscribe("request.mutable", module="kernel")(as_event_handler(compute))
+    @bus.subscribe("request.mutable", module="kernel")
+    async def compute(event):
+        data = get_request(event)
+        observed.append((data["items"], data["factor"]))
+        set_result(event, sum(data["items"]) * data["factor"])
     payload = ReqRespDTO(request=request)
     event = await bus.post_and_wait(
         event_name="request.mutable", context=payload, time_out=1,
@@ -199,49 +161,25 @@ async def test_request_response_accessors_reject_notifications():
             accessor(event, *arguments)
 
 
-async def test_multiple_bound_methods_keep_their_arguments_and_results_separate():
-    class Service:
-        def __init__(self, prefix):
-            self.prefix = prefix
-
-        async def add(self, value, *, increment=1):
-            return value + increment
-
-        async def label(self, *, text):
-            return f"{self.prefix}:{text}"
-
-    service = Service("result")
-    bus.subscribe("math.add", module="kernel")(as_event_handler(service.add))
-    bus.subscribe("text.label", module="kernel")(as_event_handler(service.label))
-    for name, arguments, result in (
-        ("math.add", {"value": 3, "increment": 4}, 7),
-        ("text.label", {"text": "ready"}, "result:ready"),
-    ):
-        event = await bus.post_and_wait(event_name=name, context=ReqRespDTO(request=arguments), time_out=1)
-        assert event.event_name == f"kernel.{name}"
-        assert get_result(event) == result
-
-
 @pytest.mark.parametrize("result", [None, [], {}, False, 0])
 async def test_method_handler_and_result_reader_preserve_empty_results(result):
-    async def operation():
-        return result
-
-    bus.subscribe("empty.result", module="kernel")(as_event_handler(operation))
+    @bus.subscribe("empty.result", module="kernel")
+    async def operation(event):
+        set_result(event, result)
     event = await bus.post_and_wait(event_name="empty.result", context=ReqRespDTO(request={}), time_out=1)
     assert get_result(event) is result
 
 
 async def test_method_handler_preserves_failed_request_and_all_error_details():
-    async def operation(*, value):
-        raise ValueError(f"invalid value: {value}")
+    async def operation(event):
+        raise ValueError(f"invalid value: {get_request(event)['value']}")
 
     @bus.subscribe("method.failure", module="kernel", stop_when_error=False)
     async def another_failure(event):
         raise RuntimeError("second failure")
 
     bus.subscribe("method.failure", module="kernel", stop_when_error=False)(
-        as_event_handler(operation)
+        operation
     )
     request = {"value": 3}
     event = await bus.post_and_wait(
@@ -256,16 +194,6 @@ async def test_method_handler_preserves_failed_request_and_all_error_details():
     assert "second failure" in message
 
 
-async def test_method_handler_uses_python_argument_validation():
-    async def operation(*, required):
-        return required
-
-    bus.subscribe("method.arguments", module="kernel")(as_event_handler(operation))
-    event = await bus.post_and_wait(event_name="method.arguments", context=ReqRespDTO(request={}), time_out=1)
-    with pytest.raises(RuntimeError, match="required"):
-        get_result(event)
-
-
 def test_result_reader_propagates_cancelled_request():
     import asyncio
 
@@ -273,10 +201,81 @@ def test_result_reader_propagates_cancelled_request():
         get_result(None)
 
 
+def test_event_checker_ignores_response_and_accepted_signal():
+    from alira.kernel.comlink import EventType
+
+    event = ApixEvent(
+        event_id="checked", event_type=EventType.DEFAULT,
+        event_name="kernel.checked", timestamp=0,
+        context=NotificationDTO("payload"),
+    )
+    event.accept()
+    assert check_event(event) is event
+    assert event.seen == []
+
+
+def test_cancelled_event_diagnostics_take_precedence_over_handler_errors():
+    import asyncio
+
+    from alira.kernel.comlink import ApixEventError, EventType
+
+    event = ApixEvent(
+        event_id="cancelled", event_type=EventType.DEFAULT,
+        event_name="kernel.cancelled", timestamp=0,
+        context=ReqRespDTO(request={}, result="partial result"),
+    )
+    event.seen.append("kernel.operation")
+    event.error_stack.append(ApixEventError(
+        handler_name="kernel.operation", phase="core_func",
+        exception_type="ValueError", message="recorded failure", traceback="",
+    ))
+    event.cancelled = True
+    for accessor in (check_event, get_result):
+        with pytest.raises(asyncio.CancelledError) as caught:
+            accessor(event)
+        diagnostic = str(caught.value)
+        assert "kernel.cancelled" in diagnostic
+        assert "seen=['kernel.operation']" in diagnostic
+        assert "recorded failure" in diagnostic
+        assert "cancelled=True" in diagnostic
+
+
 def test_runtime_status_remains_an_upstream_alias():
     import apixis
 
     assert bus.get_event_runtime_status is apixis.get_event_runtime_status
+
+
+@pytest.mark.parametrize("state", ["missing", "cancelled", "failed"])
+def test_event_checker_uses_custom_messages_and_keeps_diagnostics(state):
+    import asyncio
+
+    from alira.kernel.comlink import ApixEventError, EventType
+
+    event = None
+    if state != "missing":
+        event = ApixEvent(
+            event_id="custom", event_type=EventType.DEFAULT,
+            event_name="kernel.custom", timestamp=0,
+            context=ReqRespDTO(request={}), cancelled=state == "cancelled",
+            seen=["kernel.operation"],
+        )
+        if state == "failed":
+            event.error_stack.append(ApixEventError(
+                handler_name="kernel.operation", phase="core_func",
+                exception_type="ValueError", message="handler detail", traceback="",
+            ))
+    exception_type = RuntimeError if state == "failed" else asyncio.CancelledError
+    with pytest.raises(exception_type) as caught:
+        check_event(event, error_message="Custom failure", cancelled_message="Custom cancellation")
+    diagnostic = str(caught.value)
+    assert diagnostic.startswith("Custom failure" if state == "failed" else "Custom cancellation")
+    if event is not None:
+        assert "kernel.custom" in diagnostic
+        assert "seen=['kernel.operation']" in diagnostic
+        assert f"cancelled={event.cancelled}" in diagnostic
+        if state == "failed":
+            assert "handler detail" in diagnostic
 
 
 async def test_stop_closes_even_when_consumption_stop_fails(monkeypatch):
@@ -652,3 +651,119 @@ async def test_comlink_keeps_original_data_when_event_is_cancelled(monkeypatch):
     assert any("entry" in message for message in messages)
     assert any("exit" in message for message in messages)
     debug.assert_not_called()
+
+
+async def test_comlink_uses_fallback_for_events_marked_cancelled(monkeypatch):
+    from alira.kernel.comlink import EventType
+
+    exception = Mock()
+    debug = Mock()
+    monkeypatch.setattr("alira.kernel.comlink.decorator.logger.exception", exception)
+    monkeypatch.setattr("alira.kernel.comlink.decorator.logger.debug", debug)
+    events = [
+        ApixEvent(
+            event_id=point, event_type=EventType.WORKFLOW,
+            event_name=f"kernel.compute.{point}", timestamp=0, cancelled=True,
+            context=ReqRespDTO(
+                request={}, result=ComlinkData(point, args=(999,), returns=999),
+            ),
+        )
+        for point in ("entry", "exit")
+    ]
+    monkeypatch.setattr(
+        "alira.kernel.comlink.decorator.bus._post_and_wait", AsyncMock(side_effect=events),
+    )
+
+    @method_comlink("both")
+    async def compute(value):
+        return value + 1
+
+    assert await compute(1) == 2
+    assert exception.call_count == 2
+    for point, logged in zip(("entry", "exit"), exception.call_args_list):
+        diagnostic = str(logged.args[0])
+        assert f"Comlink {point} extension point was cancelled" in diagnostic
+        assert "cancelled=True" in diagnostic
+    debug.assert_not_called()
+
+
+async def test_comlink_keeps_modified_response_after_logging_execution_failure(monkeypatch):
+    warning = Mock()
+    monkeypatch.setattr("alira.kernel.comlink.decorator.logger.warning", warning)
+
+    @bus.subscribe("operation.exit", module="kernel")
+    async def failing(event):
+        event.context.result.returns = "modified"
+        raise ValueError("extension failed after modification")
+
+    @method_comlink("exit")
+    async def operation():
+        return "original"
+
+    assert await operation() == "modified"
+    warning.assert_called_once()
+    diagnostic = str(warning.call_args.args[0])
+    assert "Comlink exit extension point failed" in diagnostic
+    assert "extension failed after modification" in diagnostic
+    assert "seen=['kernel.failing']" in diagnostic
+    assert "cancelled=False" in diagnostic
+
+
+async def test_typed_request_replacement_preserves_shared_data_and_response():
+    from dataclasses import dataclass, replace
+
+    from alira.kernel.comlink import Request, Response
+
+    @dataclass(slots=True)
+    class AddRequest(Request):
+        values: list[int]
+        increment: int = 1
+
+    @dataclass(slots=True)
+    class AddResponse(Response):
+        total: int
+
+    request = AddRequest([1])
+    payload = ReqRespDTO[AddRequest, AddResponse](request=request)
+
+    @bus.subscribe("typed.add", module="kernel", priority=10)
+    async def plugin(event):
+        current: AddRequest = get_request(event)
+        current.values.append(2)
+        set_request(event, replace(current, increment=4))
+
+    @bus.subscribe("typed.add", module="kernel")
+    async def add(event):
+        current: AddRequest = get_request(event)
+        set_result(event, AddResponse(sum(current.values) + current.increment))
+
+    event = await bus.post_and_wait(event_name="typed.add", context=payload, time_out=1)
+    response: AddResponse = get_result(event)
+    assert response.total == 7
+    assert payload.result is response
+    assert get_request(event) is payload.request
+    assert payload.request is not request
+    assert payload.request.values is request.values
+    assert request.values == [1, 2]
+    assert request.increment == 1
+
+
+async def test_typed_notification_keeps_its_type_and_published_snapshot():
+    from dataclasses import dataclass
+
+    from alira.kernel.comlink import Notification
+
+    @dataclass(frozen=True, slots=True)
+    class Changed(Notification):
+        names: list[str]
+
+    source = Changed(["first"])
+    publication = bus.post_and_wait(
+        event_name="typed.changed", context=NotificationDTO[Changed](source), time_out=1,
+    )
+    source.names.append("later")
+    event = await publication
+    received: Changed = event.context.data
+    assert isinstance(received, Changed)
+    assert received.names == ["first"]
+    assert received is not source

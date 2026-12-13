@@ -127,17 +127,17 @@ def publish(name):
     assert meta["filter_event"] == ["publisher.work.internal"]
 
 
-async def test_method_adapter_keeps_subscription_owner_and_declared_event_name(sources):
+async def test_standard_handler_keeps_subscription_owner_and_declared_event_name(sources):
     _, load = sources
 
     class Service:
-        async def operation(self, *, value):
-            return value + 1
+        async def operation(self, event):
+            from alira.kernel.comlink import get_request, set_result
+            set_result(event, get_request(event)["value"] + 1)
 
     registration = load("consumer", """
-from alira.kernel.comlink import as_event_handler
 def register(method):
-    bus.subscribe('job.create', module='publisher')(as_event_handler(method))
+    bus.subscribe('job.create', module='publisher')(method)
 """)
     registration["register"](Service().operation)
     producer = load("publisher", """
@@ -373,3 +373,186 @@ def test_invalid_local_handler_names_are_rejected_before_qualification(sources, 
     _, load = sources
     with pytest.raises((TypeError, ValueError)):
         load("consumer", "bus.subscribe('ready', module='publisher', name=name)", name=name)
+
+
+async def test_object_declarations_qualify_patterns_filters_and_group_at_the_declaration(sources):
+    _, load = sources
+    seen = []
+    consumer = load("consumer", """
+@bus.subscriber
+class Worker:
+    @bus.handles('job.*', module='publisher', filter_event=['job.internal'])
+    async def process(self, event):
+        seen.append(event.event_name)
+worker = Worker()
+""", seen=seen)
+    worker = consumer["worker"]
+    assert not bus.is_registered(worker.process)
+    registration = load("other", "def register(worker):\n    bus.handle(worker)\n")
+    registration["register"](worker)
+    original = bus.get_handler_meta(worker.process)
+    assert original["group"] == "consumer"
+    assert original["subscribe"] == ["publisher.job.*"]
+    assert original["filter_event"] == ["publisher.job.internal"]
+    registration["register"](worker)
+    assert bus.get_handler_meta(worker.process)["name"] == original["name"]
+    producer = load("publisher", """
+def publish(name):
+    return bus.post_and_wait(event_name=name, context=NotificationDTO(), time_out=1)
+""")
+    await producer["publish"]("job.internal")
+    await producer["publish"]("job.ready")
+    assert seen == ["publisher.job.ready"]
+    bus.unhandle(worker.process)
+    assert not bus.is_registered(worker.process)
+    bus.handle(worker.process)
+    assert bus.is_registered(worker.process)
+    await bus.aunhandle(worker)
+    assert bus.get_handler_meta(worker.process) is None
+
+
+def test_object_declarations_can_precede_module_discovery_and_retry(sources, tmp_path):
+    manager, _ = sources
+    namespace = {"bus": bus}
+    source = """
+@bus.subscriber
+class Worker:
+    @bus.handles('ready', module='publisher')
+    async def process(self, event):
+        pass
+worker = Worker()
+"""
+    exec(compile(source, str(tmp_path / "late" / "entry.py"), "exec"), namespace)
+    worker = namespace["worker"]
+    with pytest.raises(ModuleLoadError, match="No registered module owns"):
+        bus.handle(worker)
+    assert not bus.is_registered(worker.process)
+    manager.register(BaseModule("late", "1"))
+    bus.handle(worker)
+    assert bus.get_handler_meta(worker.process)["group"] == "late"
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_object_inheritance_and_callbacks_survive_deferred_preparation(sources, automatic):
+    _, load = sources
+    seen = []
+    parent = load("consumer", """
+@bus.subscriber(init=True)
+class Parent:
+    def __init__(self):
+        self.ready = False
+    @bus.handles('ready', module='publisher', priority=10)
+    async def inherited(self, event):
+        assert self.ready
+        seen.append('inherited')
+    @bus.handles('ready', module='publisher')
+    async def removed(self, event):
+        seen.append('removed')
+""", seen=seen)
+    child = load("other", """
+@bus.subscriber(init=automatic)
+class Child(Parent):
+    def __init__(self):
+        super().__init__()
+        self.ready = True
+    async def removed(self, event):
+        pass
+    async def on_error(self, event, error):
+        seen.append(str(error))
+    @bus.handles('ready', module='publisher', on_error=on_error)
+    async def own(self, event):
+        assert self.ready
+        raise ValueError('child failure')
+worker = Child()
+""", Parent=parent["Parent"], automatic=automatic, seen=seen)
+    worker = child["worker"]
+    assert bus.is_registered(worker.own) is automatic
+    if not automatic:
+        bus.handle(worker)
+    assert bus.get_handler_meta(worker.inherited)["group"] == "consumer"
+    assert bus.get_handler_meta(worker.own)["group"] == "other"
+    assert not bus.is_registered(worker.removed)
+    producer = load("publisher", """
+def publish():
+    return bus.post_and_wait(event_name='ready', context=NotificationDTO(), time_out=1)
+""")
+    await producer["publish"]()
+    assert seen == ["inherited", "child failure"]
+
+
+async def test_declared_and_manual_handler_boundaries_support_names_and_methods(sources):
+    _, load = sources
+    seen = []
+    consumer = load("consumer", """
+@bus.subscribe('ready', module='publisher', name='first')
+async def first(event):
+    seen.append('first')
+@bus.subscribe('ready', module='publisher', name='last')
+async def last(event):
+    seen.append('last')
+@bus.subscriber
+class Worker:
+    @bus.handles('ready', module='publisher', between_handlers=('first', 'last'))
+    async def middle(self, event):
+        seen.append('middle')
+    @bus.handles('ready', module='publisher', between_handlers=(middle, None))
+    async def after(self, event):
+        seen.append('after')
+worker = Worker()
+bus.handle(worker)
+@bus.subscribe('ready', module='publisher', between_handlers=(worker.middle, worker.after))
+async def plugin(event):
+    seen.append('plugin')
+""", seen=seen)
+    producer = load("publisher", """
+def publish():
+    return bus.post_and_wait(event_name='ready', context=NotificationDTO(), time_out=1)
+""")
+    await producer["publish"]()
+    assert seen == ["first", "middle", "plugin", "after", "last"]
+    meta = bus.get_handler_meta(consumer["worker"].middle)
+    assert meta["between_handlers"] == ("consumer.first", "consumer.last")
+
+
+async def test_async_group_removal_captures_caller_and_drains_object_handlers(sources):
+    _, load = sources
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    consumer = load("consumer", """
+@bus.subscriber
+class Worker:
+    @bus.handles('ready', module='publisher')
+    async def process(self, event):
+        entered.set()
+        await release.wait()
+worker = Worker()
+bus.handle(worker)
+def stop():
+    return bus.aunsubscribe()
+""", entered=entered, release=release)
+    load("other", """
+@bus.subscribe('ready', module='publisher')
+async def independent(event):
+    pass
+""")
+    producer = load("publisher", """
+def publish():
+    return bus.post_and_wait(event_name='ready', context=NotificationDTO(), time_out=1)
+""")
+    pending = asyncio.create_task(producer["publish"]())
+    await asyncio.wait_for(entered.wait(), 1)
+    stopping = asyncio.create_task(consumer["stop"]())
+    try:
+        await asyncio.sleep(0)
+        assert not stopping.done()
+        assert not bus.is_registered(consumer["worker"].process)
+        assert bus.is_registered("independent", module="other")
+    finally:
+        release.set()
+        await pending
+        await stopping
+
+
+def test_object_subscription_group_is_automatic():
+    with pytest.raises(TypeError, match="group"):
+        bus.handles("ready", module="publisher", group="manual")

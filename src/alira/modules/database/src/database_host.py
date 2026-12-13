@@ -1,19 +1,22 @@
 """Own database event handlers and their store-thread lifecycle."""
 
-import asyncio
-from collections.abc import Awaitable, Callable
-
-from alira.kernel.comlink import ApixEvent, as_event_handler, bus
+from alira.kernel.comlink import ApixEvent, bus, get_request, set_result
 from alira.modules.agent.src.shared.events import (
     AGENT_CONTEXT_LOAD_MESSAGES,
     AGENT_CONTEXT_SAVE_MESSAGES,
+    ContextLoadMessagesRequest,
+    ContextLoadMessagesResponse,
+    ContextSaveMessagesRequest,
+    ContextSaveMessagesResponse,
 )
-from alira.modules.agent.src.shared.model.message import AliraMessage
 from alira.modules.database.src.manager import StoreManager
-from alira.modules.database.src.shared.events import DATABASE_QUERY
+from alira.modules.database.src.shared.events import (
+    DATABASE_QUERY, DatabaseQueryRequest, DatabaseQueryResponse,
+)
 from alira.modules.database.src.utils.errors import StoreCode, StoreError
 
 
+@bus.subscriber
 class DatabaseHost:
     """Register foreground requests and close their store after handlers finish.
 
@@ -25,150 +28,93 @@ class DatabaseHost:
     def __init__(self, store: StoreManager | None = None):
         self._store = StoreManager() if store is None else store
         self._started = False
-        self._handlers: list[str] = []
-        self._active = 0
-        self._idle = asyncio.Event()
-        self._idle.set()
 
     @property
     def is_running(self) -> bool:
-        """Whether requests are accepted and the owned store has finished startup."""
+        """Whether storage startup has completed and the store is running."""
         return self._started and self._store.is_running
 
     async def start(self) -> None:
-        """Start storage, then register agent context and general store requests.
-
-        Call after module discovery and event-core startup. Repeated successful
-        calls preserve registrations. Errors propagate; the module's shutdown
-        hook must close any store and handlers acquired before a startup failure.
-        """
+        """Start storage before DatabaseModule registers the declared handlers."""
         if self._started:
             return
         await self._store.start()
-        self._subscribe(
-            AGENT_CONTEXT_LOAD_MESSAGES, "agent", "context.load.messages",
-            self.load_messages,
-        )
-        self._subscribe(
-            AGENT_CONTEXT_SAVE_MESSAGES, "agent", "context.save.messages",
-            self.save_messages,
-        )
-        self._subscribe(DATABASE_QUERY, "*", "store.query", self._store.query)
         self._started = True
 
     async def stop(self) -> None:
-        """Unregister requests, wait for active handlers, then close storage.
+        """Close storage after DatabaseModule has drained declared handlers.
 
-        Captured handlers that enter after shutdown begins fail with
-        STORE_UNAVAILABLE. Already active handlers finish before services close.
-        Repeated calls are safe, including after partial startup. The module
-        manager protects its shutdown hook from caller cancellation.
+        The module awaits aunhandle before calling this method, so captured
+        requests and cancellation cleanup finish while storage remains available.
+        Safe after partial startup and on repeated calls.
         """
         self._started = False
-        for name in self._handlers:
-            bus.unsubscribe(name)
-        self._handlers.clear()
-        await self._idle.wait()
         await self._store.stop()
 
-    def _subscribe(
-        self, event_name: str, source: str, name: str,
-        method: Callable[..., Awaitable[object]],
-    ) -> None:
-        adapted = as_event_handler(method)
+    @bus.handles(AGENT_CONTEXT_LOAD_MESSAGES, module="agent", background=False)
+    async def handle_load_messages(self, event: ApixEvent) -> None:
+        """Load a conversation branch into ContextLoadMessagesResponse.
 
-        async def handler(event: ApixEvent) -> None:
-            if not self._started:
-                raise StoreError(StoreCode.STORE_UNAVAILABLE)
-            self._active += 1
-            self._idle.clear()
-            try:
-                await adapted(event)
-            finally:
-                self._active -= 1
-                if self._active == 0:
-                    self._idle.set()
+        The request supplies user_uid, conversation_uid and previous_response_id.
+        None selects the latest branch; "-" reuses the cached branch when present.
+        platform is an agent identity field, not a storage partition. Messages
+        include summaries at their anchors; an empty history is valid.
 
-        bus.subscribe(
-            event_name, module=source, name=name, exist_ok=False, background=False,
-        )(handler)
-        self._handlers.append(name)
-
-    async def _execute(self, action: str, payload: dict):
-        result = await self._store.query(action, payload)
-        if result["code"] != StoreCode.SUCCESS:
-            raise StoreError(StoreCode(result["code"]))
-        return result["messages"]
-
-    async def load_messages(
-        self, user_uid: str, conversation_uid: str, platform: str,
-        previous_response_id: str | None = None,
-    ) -> list[AliraMessage]:
-        """Load an agent history branch, including independently stored summaries.
-
-        Args:
-            user_uid: Owning user ID.
-            conversation_uid: Conversation to read.
-            platform: Agent identity field; storage is scoped by user/conversation.
-            previous_response_id: Main-node branch selector. None selects the
-                default latest branch; "-" reuses the cached branch when present.
-
-        Returns:
-            Alira messages in branch order, including summaries at their anchors.
-            An empty history is valid. This loader does not modify its input
-            parameters or stored records.
-
-        Raises:
-            StoreError: A nonzero store result; the event records the failure.
-            asyncio.CancelledError: The admitted handler is cancelled. Waiting
-                callers own deadlines; timeout does not retract admitted work.
+        A nonzero store code raises StoreError. Errors and cancellation propagate
+        through Apixis without assigning a successful response. Waiting callers'
+        timeouts do not retract admitted work.
         """
+        request: ContextLoadMessagesRequest = get_request(event)
         result = await self._execute(
             "list_messages",
             {
-                "user_uid": user_uid,
-                "conversation_uid": conversation_uid,
-                "current_node_id": previous_response_id,
+                "user_uid": request.user_uid,
+                "conversation_uid": request.conversation_uid,
+                "current_node_id": request.previous_response_id,
             },
         )
-        return result["messages"]
+        set_result(event, ContextLoadMessagesResponse(result["messages"]))
 
-    async def save_messages(
-        self, user_uid: str, conversation_uid: str, platform: str,
-        messages: list[AliraMessage],
-    ) -> int:
-        """Persist a prepared message delta without modifying its messages.
+    @bus.handles(AGENT_CONTEXT_SAVE_MESSAGES, module="agent", background=False)
+    async def handle_save_messages(self, event: ApixEvent) -> None:
+        """Persist the requested delta into ContextSaveMessagesResponse.
 
-        Args:
-            user_uid: Owning user ID; it overrides message-level storage scope.
-            conversation_uid: Owning conversation, which must already exist.
-            platform: Agent identity field; not a separate storage partition.
-            messages: Ordered Alira messages with prepared node/parent IDs.
-                Messages named __COMPRESSOR__ go to compressed_context; their
-                parent_id is the last ordinary node of the compressed prefix.
-                Other messages go to messages and retain their main-tree parents.
+        User and conversation IDs come from the request. Messages must already
+        carry node/parent IDs; they are borrowed without modification. Messages
+        named __COMPRESSOR__ are stored separately, using parent_id as the last
+        ordinary node of their compressed prefix. platform does not partition
+        storage. An empty delta returns a saved count of zero.
 
-        Returns:
-            Number saved, including zero for an empty delta. Foreground completion
-            confirms persistent writes and their cache updates have completed.
-
-        Raises:
-            StoreError: A nonzero store result. Earlier messages may already be
-                committed: each message uses the store's own transaction. There
-                is no retry or implicit transaction spanning the entire delta.
-            asyncio.CancelledError: The admitted handler is cancelled; a write
-                already executing on the store thread may still finish.
+        Each message commits independently. A nonzero store code raises StoreError;
+        earlier writes remain committed. Cancellation propagates, and an executing
+        store write may still finish. No successful response is assigned on error.
         """
+        request: ContextSaveMessagesRequest = get_request(event)
+        user_uid, conversation_uid = request.user_uid, request.conversation_uid
+        messages = request.messages
         for message in messages:
+            action = "append_message"
             payload = {
                 "user_uid": user_uid,
                 "conversation_uid": conversation_uid,
                 "message": message,
             }
             if message.name == "__COMPRESSOR__":
-                await self._execute(
-                    "create_compressed_context", {**payload, "last_node_id": message.parent_id},
-                )
-            else:
-                await self._execute("append_message", payload)
-        return len(messages)
+                action = "create_compressed_context"
+                payload["last_node_id"] = message.parent_id
+            await self._execute(action, payload)
+        set_result(event, ContextSaveMessagesResponse(len(messages)))
+
+    @bus.handles(DATABASE_QUERY, module="*", background=False)
+    async def handle_query(self, event: ApixEvent) -> None:
+        """Execute a typed general query, preserving the store's result fields."""
+        request: DatabaseQueryRequest = get_request(event)
+        result = await self._store.query(request.action, request.payload)
+        set_result(event, DatabaseQueryResponse(**result))
+
+    async def _execute(self, action: str, payload: dict):
+        """Execute a context operation, raising on failure and returning its data."""
+        result = await self._store.query(action, payload)
+        if result["code"] != StoreCode.SUCCESS:
+            raise StoreError(StoreCode(result["code"]))
+        return result["messages"]

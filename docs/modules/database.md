@@ -6,14 +6,16 @@ database 是随 Alira 发布的内置模块。声明需要使用存储的模块�
 
 ## 上下文读写
 
-DatabaseHost 监听 agent 发布的两个请求事件，均使用 `ReqRespDTO`：
+DatabaseHost 声明标准 handler，由 DatabaseModule 在资源就绪后登记，
+消费 agent 发布的两个请求事件，均使用 `ReqRespDTO`：
 
 | 事件 | request | result |
 | --- | --- | --- |
-| `agent.context.load.messages` | `user_uid`、`conversation_uid`、`platform`、可选 `previous_response_id` | `list[AliraMessage]`，空历史返回空列表 |
-| `agent.context.save.messages` | `user_uid`、`conversation_uid`、`platform`、`messages` | 保存条数，空列表返回零 |
+| `agent.context.load.messages` | `user_uid`、`conversation_uid`、`platform`、可选 `previous_response_id` | `ContextLoadMessagesResponse(messages)`，空历史的 messages 为空列表 |
+| `agent.context.save.messages` | `user_uid`、`conversation_uid`、`platform`、`messages` | `ContextSaveMessagesResponse(saved)`，空列表的 saved 为零 |
 
-可通过 `AgentHost.create_generation` 加载历史，通过 `AgentHost.save_messages` 保存消息。
+agent 的 `GenerationManager.create_generation` 通过上下文请求加载历史，
+`message_helper.save_messages` 通过保存请求写入消息。
 `previous_response_id` 选择普通节点，省略时选择默认最新分支；显式传 `"-"` 可复用已有分支缓存。
 用户和会话必须已创建，`platform` 用于 agent 身份，不构成另一份数据库消息分区。
 
@@ -25,7 +27,7 @@ DatabaseHost 监听 agent 发布的两个请求事件，均使用 `ReqRespDTO`�
 
 存储失败通过事件错误传播；处理完成不等于无条件业务成功。
 保存按消息逐条提交，后续失败不会回滚之前的消息，也没有自动重试。
-AgentHost 的等待期限是五秒；超时或等待方取消不撤回已接纳的处理和写入。
+历史加载和消息保存的等待期限均为五秒；超时或等待方取消不撤回已接纳的处理和写入。
 
 ## 通用存储请求
 
@@ -33,16 +35,18 @@ AgentHost 的等待期限是五秒；超时或等待方取消不撤回已接纳�
 
 ```python
 from alira.kernel.comlink import ReqRespDTO, bus, get_result
-from alira.modules.database.src.shared.events import DATABASE_QUERY
+from alira.modules.database.src.shared.events import (
+    DATABASE_QUERY, DatabaseQueryRequest, DatabaseQueryResponse,
+)
 from alira.shared.type import ModuleNotLoadedError
 
 
 async def list_users():
     event = await bus.post_and_wait(
         event_name=DATABASE_QUERY,
-        context=ReqRespDTO(request={"action": "list_all_user", "payload": {}}),
+        context=ReqRespDTO(request=DatabaseQueryRequest(action="list_all_user")),
     )
-    result = get_result(event)
+    result: DatabaseQueryResponse = get_result(event)
     if result is None:
         raise ModuleNotLoadedError("database")
     return result
@@ -50,14 +54,19 @@ async def list_users():
 
 函数应位于已注册模块内。总线将事件名加上调用模块前缀，例如 `tool.store.query`；
 database 监听所有来源的 `*.store.query`，不会冒用发布方的模块身份。
-request 的 `action`、`payload` 对应 StoreExecutor 的动作和参数；result 保留
-`{"success": bool, "code": int, "messages": ...}`，调用方检查 `code == 0` 判断业务成功。
+`DatabaseQueryRequest.action`、`payload` 对应 StoreExecutor 的动作和参数；
+`DatabaseQueryResponse` 保留 `success`、`code`、`messages` 字段，调用方检查 `result.code == 0` 判断业务成功。
+这些类型定义在 database 的 `src/shared/events.py`；上下文事件类型由 agent 的同名文件拥有。
 `get_result` 传播处理器错误和取消；没有数据库监听时结果为 None。
 MCP 元数据读取使用此事件，不直接访问数据库内部服务。
 
 ## 生命周期
 
-DatabaseHost 启动存储后注册前台处理器。关闭时先注销、等待正在处理的请求结束，再释放存储线程。
-关闭开始后才进入的已捕获处理器报告存储不可用，不会重新启动服务。
-健康检查只报告存储和请求入口是否就绪，不发出 SQL 查询。
+DatabaseHost 使用 `@bus.subscriber` 声明类，三个处理方法分别通过 `@bus.handles` 声明局部事件名：
+上下文读写的 `module="agent"`，通用存储请求的 `module="*"`；事件前缀和 database 订阅组自动设置。
+构造不登记处理器，也不启动存储。DatabaseModule 在 `main.py` 的 `startup()` 中先启动存储，
+再调用 `bus.handle(host)` 登记前台处理器。
+`shutdown()` 先 `await bus.aunhandle(host)` 注销该对象并等待已捕获的调用结束，再释放存储线程。
+已经捕获但尚未进入方法的请求仍在存储可用时完成，关闭过程不重新启动服务。
+健康检查同时检查存储和对象订阅是否就绪，注销等待期间报告不健康，不发出 SQL 查询。
 表结构、锚点外键、删除事务和索引见[消息树与压缩消息存储](../development/database-messages.md)。

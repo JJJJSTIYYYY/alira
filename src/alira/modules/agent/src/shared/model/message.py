@@ -279,6 +279,14 @@ class CompressedContext(BaseModel):
         )
 
 
+@dataclass(slots=True)
+class Decision:
+    """A single decision with its rationale."""
+
+    decision: str
+    rationale: str
+
+
 __all__ = [
     "AliraMessageStream",
     "AliraMessageEvent",
