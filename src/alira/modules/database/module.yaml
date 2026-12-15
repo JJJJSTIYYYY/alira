@@ -1,0 +1,14 @@
+name: database
+version: 3.0.1
+description: Alira database service
+required_modules: []
+required_kernel: '>=3.0.0'
+requirements:
+- aiosqlite>=0.21.0
+- my-llm-py>=2.3.5
+- pydantic>=2.12
+- sqlalchemy[asyncio]>=2.0.44,<3
+author: JJJJSTIYYYY
+email: ''
+repository: https://github.com/JJJJSTIYYYY/alira
+issue: https://github.com/JJJJSTIYYYY/alira/issues

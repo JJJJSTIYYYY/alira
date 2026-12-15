@@ -20,13 +20,11 @@
 
 ## 声明校验和解析
 
-requirements 指纹计算遍历本地 `-r` / `-c` 包含，每个文件只处理一次；嵌套最多 100 层，根文件不计入层数。超限时以 `DependencyError` 报告根文件、超限文件及简化嵌套的处理建议。
-
 [ModuleCatalog](../../src/alira/kernel/module/discovery/catalog.py)读取选中模块闭包，公共图解析器验证模块名、每个消费者的 PEP 440 约束、内核版本和环。静态管理与运行注册表共用该图算法；它使用迭代遍历，不枚举所有依赖路径。
 
-[requirements.py](../../src/alira/kernel/module/dependencies/requirements.py)对 requirements 的字节、相对路径及本地 `-r` / `-c` 包含文件计算指纹。重复或循环包含只访问一次；远端 URL 作为父文件文本参与指纹，不在检查新鲜度时下载远端内容。深度上限及处理建议见[审查结论](review-notes.md#requirements-文件嵌套包含最多-100-层)。
+[requirements.py](../../src/alira/kernel/module/dependencies/requirements.py) 对清单中按行拼接的 Python 依赖计算 SHA-256，空列表不产生指纹。源码摘要单独覆盖整个清单。
 
-[ModuleDependencies.resolve](../../src/alira/kernel/module/dependencies/deployment.py)先固定已安装内核运行依赖版本，再调用 uv 联合求解。随后用联合结果作为约束，计算每个 requirements 文件的完整包闭包和模块拥有关系。多个独立文件的闭包解析可在 TaskGroup 内并发；相同文件复用一次求解结果。
+[ModuleDependencies.resolve](../../src/alira/kernel/module/dependencies/deployment.py) 固定已安装的内核运行依赖版本，将各模块的非空依赖列表写入临时工作目录，交给 uv 联合求解。随后以联合版本为约束，并发计算各模块的完整包闭包和归属。只有一个模块声明 Python 依赖时直接复用联合结果。临时文件随工作目录清理。
 
 上一次模块锁用于优先保留可用版本，不是不可变约束。声明、源码摘要、requirements、解析器策略版本、Alira 版本和 Python 完整版本共同影响锁的新鲜度。无需解析时复用已有锁，不自动追逐仓库的新发行版本。
 

@@ -8,11 +8,9 @@ from tempfile import TemporaryDirectory
 from alira.kernel.module.dependencies.types import DependencyError
 from alira.kernel.module.discovery.catalog import module_directory
 
-_MAIN_TEMPLATE = '''"""Module declaration and lifecycle hooks."""
+_MAIN_TEMPLATE = '''"""Module lifecycle hooks."""
 
 from alira.kernel.module import BaseModule, ModuleStatus
-
-__version__ = "0.1.0"
 
 
 class Module(BaseModule):
@@ -25,14 +23,18 @@ class Module(BaseModule):
     async def health(self) -> ModuleStatus:
         """Inspect owned resources and report the module's current health here."""
         return await super().health()
+'''
 
-
-module = Module(
-    name={name!r},
-    version=__version__,
-    required_modules=[],
-    required_kernel=">=3.0.0",
-)
+_MANIFEST_TEMPLATE = '''name: "{name}"
+version: "0.1.0"
+description: ""
+required_modules: []
+required_kernel: ">=3.0.0"
+requirements: []
+author: ""
+email: ""
+repository: ""
+issue: ""
 '''
 
 
@@ -44,7 +46,7 @@ def initialize_module(modules_dir: Path, name: str) -> Path:
         name: Python module identifier accepted by module_directory.
 
     Returns:
-        The new module directory with main.py, README.md, an empty requirements.txt,
+        The new module directory with main.py, README.md, module.yaml,
         src/shared/events.py and an empty src/shared/model package, with package
         markers throughout. The shared package re-exports event definitions.
         Includes .gitignore and an initialized Git repository without commits.
@@ -72,8 +74,8 @@ def initialize_module(modules_dir: Path, name: str) -> Path:
         (staged / "src/shared/model").mkdir(parents=True)
         files = {
             "__init__.py": "",
-            "main.py": _MAIN_TEMPLATE.format(name=name),
-            "requirements.txt": "",
+            "main.py": _MAIN_TEMPLATE,
+            "module.yaml": _MANIFEST_TEMPLATE.format(name=name),
             "README.md": f"Hello from {name}!",
             "src/__init__.py": "",
             "src/shared/__init__.py": "from .events import *\n",
@@ -85,6 +87,7 @@ def initialize_module(modules_dir: Path, name: str) -> Path:
             (staged / relative).write_text(content, encoding="utf-8")
         result = subprocess.run(
             ["git", "init", "--quiet", str(staged)],
+            check=False,
             capture_output=True,
             text=True,
             env={

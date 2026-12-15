@@ -21,7 +21,6 @@ def declaration(names):
                 "version": "1.0",
                 "source": {"type": "builtin"},
                 "required-modules": [],
-                "requirements": None,
                 "requirements-hash": None,
             }
             for name in names
@@ -90,7 +89,10 @@ async def test_commands_reject_invalid_graphs_before_state_or_package_mutation(
             "from pathlib import Path\nfrom alira.kernel.module import BaseModule\n"
             "class Module(BaseModule):\n"
             f"    async def startup(self): Path({str(marker)!r}).touch()\n"
-            f"module=Module({name!r},{version!r},required_modules={required!r},required_kernel={kernel!r})\n"
+        )
+        (folder / "module.yaml").write_text(
+            f"name: {name!r}\nversion: {version!r}\n"
+            f"required_modules: {required!r}\nrequired_kernel: {kernel!r}\n"
         )
     manager = module_manager_factory(root, package=package)
     manager._dependencies.ledger.write_declaration(declaration(definitions))
@@ -124,9 +126,10 @@ async def test_commands_reject_invalid_graphs_before_state_or_package_mutation(
         prerequisites = [] if command == "manifest-unrelated" else ["web"]
         with ZipFile(archive, "w") as stream:
             stream.writestr(
-                "main.py",
-                f"from alira.kernel.module import BaseModule\nmodule=BaseModule('incoming','1',required_modules={prerequisites!r})",
+                "module.yaml",
+                f"name: incoming\nversion: '1'\nrequired_modules: {prerequisites!r}",
             )
+            stream.writestr("main.py", "")
             stream.writestr("src/__init__.py", "")
         if command == "install":
             arguments = ["install", str(archive)]
@@ -154,11 +157,12 @@ async def test_removing_broken_source_is_allowed_when_retained_graph_is_valid(
     manager = module_manager_factory(tmp_path)
     for name, text in [
         ("bad", "invalid syntax !!!"),
-        ("good", "module=BaseModule('good','1.0')"),
+        ("good", "name: good\nversion: '1.0'"),
     ]:
         folder = tmp_path / name
         folder.mkdir()
-        (folder / "main.py").write_text(text)
+        (folder / "main.py").touch()
+        (folder / "module.yaml").write_text(text)
     manager._dependencies.ledger.write_declaration(declaration(["bad", "good"]))
     monkeypatch.setattr(entrypoint, "module_manager", manager)
     monkeypatch.setattr(
@@ -177,7 +181,8 @@ async def test_damaged_declarations_require_user_repair(
     manager = module_manager_factory(tmp_path)
     folder = tmp_path / "good"
     folder.mkdir()
-    (folder / "main.py").write_text("module=BaseModule('good','1.0')")
+    (folder / "main.py").touch()
+    (folder / "module.yaml").write_text("name: good\nversion: '1.0'")
     ledger = manager._dependencies.ledger
     ledger.path.parent.mkdir(parents=True)
     ledger.path.write_text("{interrupted write")
@@ -197,7 +202,8 @@ async def test_damaged_generated_lock_can_be_rebuilt_from_valid_declarations(
     manager = module_manager_factory(tmp_path)
     folder = tmp_path / "good"
     folder.mkdir()
-    (folder / "main.py").write_text("module=BaseModule('good','1.0')")
+    (folder / "main.py").touch()
+    (folder / "module.yaml").write_text("name: good\nversion: '1.0'")
     ledger = manager._dependencies.ledger
     ledger.write_declaration(declaration(["good"]))
     ledger.lockfile.write_text("{broken lock")
@@ -223,8 +229,9 @@ async def test_default_run_synchronizes_before_source_import_and_releases_writer
         "from pathlib import Path\n"
         f"assert Path({str(synchronized)!r}).exists(), 'entry imported before sync'\n"
         "from alira.kernel.module import BaseModule\n"
-        "module=BaseModule('demo','1.0')\n"
+        "class Module(BaseModule): pass\n"
     )
+    (folder / "module.yaml").write_text("name: demo\nversion: '1.0'")
     manager = module_manager_factory(root, package=package)
     ledger = manager._dependencies.ledger
     ledger.write_declaration(declaration(["demo"]))

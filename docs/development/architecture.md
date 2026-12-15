@@ -25,17 +25,19 @@
 | 组件 | 源码 | 负责的事情 |
 | --- | --- | --- |
 | ModuleManager | [module_manager.py](../../src/alira/kernel/module/module_manager.py) | 串行化公开管理操作，组合来源、依赖与运行阶段 |
-| ModuleCatalog / ModuleSpec | [discovery/catalog.py](../../src/alira/kernel/module/discovery/catalog.py) | 通过 AST 读取静态声明，不执行入口代码 |
+| ModuleCatalog / ModuleSpec | [discovery/catalog.py](../../src/alira/kernel/module/discovery/catalog.py) | 读取和校验 `module.yaml`，选择传递依赖 |
 | resolve_module_graph | [discovery/resolution.py](../../src/alira/kernel/module/discovery/resolution.py) | 迭代收集选中闭包，验证版本、缺失依赖和环 |
-| ModuleRegistry | [runtime/registry.py](../../src/alira/kernel/module/runtime/registry.py) | 导入入口并登记初始化后的 BaseModule 实例 |
+| ModuleRegistry | [runtime/registry.py](../../src/alira/kernel/module/runtime/registry.py) | 先登记源码归属，再导入入口并构造 BaseModule 子类 |
 | ModuleDependencies / DependencyLedger | [dependencies/](../../src/alira/kernel/module/dependencies/) | Python 依赖、持久声明与模块锁、事务恢复 |
 | ModuleRuntime | [runtime/lifecycle.py](../../src/alira/kernel/module/runtime/lifecycle.py) | 已校验图的启动与逆序清理 |
 | sources | [sources/](../../src/alira/kernel/module/sources/) | 来源准备、校验、原子发布、脚手架和源码移除 |
 
 ## 静态声明与运行实例
 
-依赖命令使用 ModuleSpec，不能以“能够读出静态 metadata”推断入口可以正常导入或模块服务可以启动。AST 只读取支持的构造形式、字面量和顶层常量，不求值任意 Python 表达式；缺少可识别声明时仍可产生后备静态 metadata。
+依赖命令和运行时共用 `ModuleCatalog.select` 与 `ModuleSpec.read`。`module.yaml` 是模块元数据的唯一来源。管理命令无需导入入口，无法由清单推断服务健康状态。
 
-运行发现阶段才执行 `main.py`。ModuleRegistry 首次成功发现后缓存注册结果；同名不同实例、登记名与声明不匹配等情况报错。外部仓库通过登记路径导入，内置模块留在原目录。失败发现会释放本次导入查找器，重试不会累积全局导入钩子；已导入的声明按 Python 的导入缓存保留。入口不应做业务初始化或导入依赖未就绪的业务实现。入口导入异常会传播，运行时对 `startup()` 的失败隔离不涵盖入口导入阶段。
+`run` 不带模块名时只启动内核。有选择时，`discover(names=...)` 先校验所选模块及其前置闭包的清单，再一次性登记这些源码目录。外部仓库通过 ModuleFinder 挂接，入口按前置顺序导入。入口顶层执行的 `@bus.handles` 已能解析自己的订阅组。Apixis 负责声明收集、对象注册和注销。
+
+内核查找每个 `main.py` 本地定义的唯一 `BaseModule` 子类，用清单字段构造实例。没有实现类的入口记入 `unavailable`。成功发现后复用同一批实例。入口导入或构造失败会释放本次查找器并撤销待登记的路径和实例。Python 已成功导入的模块仍可能被缓存。入口异常直接传播，`startup()` 的失败隔离仅适用于启动钩子。
 
 `modules` 是只读映射视图，所含实例仍可变；`loaded` 是运行状态快照；`deployments` 是持久声明中的期望成员；`dependencies` 来自模块锁，不是实时安装验证。这些视图承担不同职责，不能互相替代。

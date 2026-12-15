@@ -1,0 +1,16 @@
+name: agent
+version: 3.0.1
+description: Alira agent service
+required_modules:
+- database
+required_kernel: '>=3.0.0'
+requirements:
+- httpx[socks]>=0.28.1
+- inflect>=7.5.0
+- my-llm-py[all]>=2.3.5
+- pydantic>=2.12
+- pillow>=12.0
+author: ''
+email: ''
+repository: https://github.com/JJJJSTIYYYY/alira
+issue: https://github.com/JJJJSTIYYYY/alira/issues

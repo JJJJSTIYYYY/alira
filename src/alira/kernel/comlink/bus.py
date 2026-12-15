@@ -3,10 +3,7 @@
 import sys
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import AbstractAsyncContextManager
-from functools import wraps
-from inspect import getmembers_static, isclass, iscoroutinefunction, isfunction, ismethod
-from pathlib import Path
-from typing import Any, Literal, overload
+from typing import Any, Literal
 
 import apixis
 
@@ -14,9 +11,6 @@ from alira.kernel.comlink.event import EventDTO, _prepare_context
 from alira.kernel.module import module_manager
 
 type HandlerReference = str | Callable[..., Awaitable[None]]
-
-_HANDLES = "__alira_handles__"
-_SUBSCRIBER = "__alira_subscriber__"
 
 
 def _patterns(
@@ -172,154 +166,32 @@ class ComlinkBus:
             on_error: Async callback(event, error) for this handler's failure.
             on_cancelled: Async callback for cancellation cleanup.
 
-        The declaring source file determines the group; group and name cannot
-        be supplied. Ownership is resolved on the first handle() call, allowing
-        imports before module discovery. Later registration callers do not change
-        that ownership. The original function is returned unchanged. This neither
-        accesses the core nor wraps method execution. Use bus.subscriber on the
-        concrete class and bus.handle after resource startup.
-
-        Raises:
-            TypeError: The target is not an ordinary async function.
-            ValueError: The function already has a declaration.
-            ModuleLoadError: At first registration if the declaration is unowned.
-                It can be retried after module registration.
-
-        Execution options, callbacks, registration rollback and generated object
-        names are provided by Apixis. No separate handler registry is maintained.
+        The kernel records source ownership before importing entries. The
+        declaring source determines the group and local string boundaries.
+        An unowned source raises ModuleLoadError at decoration. Apixis validates
+        the method, collects inherited declarations and binds callbacks. Use
+        bus.subscriber on each concrete class, then bus.handle(instance) after
+        starting asynchronous resources. Declaration requires no event core.
         """
-        source = Path(sys._getframe(1).f_code.co_filename).resolve()
-        qualified_events = tuple(f"{module}.{name}" for name in event_names)
-        qualified_filters = (
-            [f"{module}.{name}" for name in filter_event]
-            if filter_event is not None else None
+        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        return apixis.handles(
+            *(f"{module}.{name}" for name in event_names),
+            group=owner, priority=priority,
+            between_handlers=(
+                tuple(_boundary(owner, ref) for ref in between_handlers)
+                if between_handlers is not None else None
+            ),
+            filter_event=(
+                [f"{module}.{name}" for name in filter_event]
+                if filter_event is not None else None
+            ),
+            stop_when_error=stop_when_error, time_out=time_out, background=background,
+            on_accepted=on_accepted, on_has_error=on_has_error,
+            on_error=on_error, on_cancelled=on_cancelled,
         )
 
-        def declare(function: Handler) -> Handler:
-            if not isfunction(function) or not iscoroutinefunction(function):
-                raise TypeError("handles requires an ordinary async instance method.")
-            if _HANDLES in vars(function):
-                raise ValueError("Each method supports only one handles declaration.")
-            bound = False
-
-            def bind() -> None:
-                nonlocal bound
-                if bound:
-                    return
-                owner = module_manager.module_name_for_path(source)
-                boundaries = (
-                    tuple(_boundary(owner, reference) for reference in between_handlers)
-                    if between_handlers is not None else None
-                )
-                apixis.handles(
-                    *qualified_events, group=owner, priority=priority,
-                    between_handlers=boundaries, filter_event=qualified_filters,
-                    stop_when_error=stop_when_error, time_out=time_out,
-                    background=background, on_accepted=on_accepted,
-                    on_has_error=on_has_error, on_error=on_error,
-                    on_cancelled=on_cancelled,
-                )(function)
-                bound = True
-
-            setattr(function, _HANDLES, bind)
-            return function
-
-        return declare
-
-    @overload
-    def subscriber[Class: type](self, cls: Class, *, init: bool = False) -> Class: ...
-
-    @overload
-    def subscriber[Class: type](
-        self, cls: None = None, *, init: bool = False,
-    ) -> Callable[[Class], Class]: ...
-
-    def subscriber[Class: type](
-        self, cls: Class | None = None, *, init: bool = False,
-    ) -> Class | Callable[[Class], Class]:
-        """Declare a subscriber without requiring discovery or an event core.
-
-        Args:
-            cls: Concrete class, supplied by @bus.subscriber or its factory.
-            init: If True, call bus.handle after successful initialization;
-                defaults to False so async resources can be started first.
-
-        Returns the same class. The first registration qualifies declarations
-        and prepares the class through apixis.subscriber. Apixis owns inheritance,
-        method ordering, callback binding and registration rollback. Each concrete
-        class must be decorated; inherited unmarked overrides suppress handlers.
-        With dataclasses, place this decorator outside @dataclass.
-
-        With init=True, registration failure is initialization failure. Discovery
-        and core creation must precede construction. Decorated base initializers
-        do not register before the concrete initializer finishes. Without init,
-        neither imports nor construction access discovery or the event core.
-
-        Raises:
-            TypeError: cls is not a class, or unsupported method decorators are
-                detected during first registration.
-            ValueError: The exact class is decorated twice.
-            ModuleLoadError: First registration cannot resolve a declaration.
-            Exception: Apixis validation and registration errors propagate.
-        """
-        if cls is None:
-            return lambda cls: self.subscriber(cls, init=init)
-        if not isclass(cls):
-            raise TypeError("subscriber requires a class.")
-        if _SUBSCRIBER in vars(cls):
-            raise ValueError("This class already has a subscriber decorator.")
-        prepared = False
-
-        def prepare() -> None:
-            nonlocal prepared
-            if prepared:
-                return
-            for _, member in getmembers_static(cls):
-                if isinstance(member, (staticmethod, classmethod)):
-                    functions = (member.__func__,)
-                elif isinstance(member, property):
-                    functions = (member.fget, member.fset, member.fdel)
-                else:
-                    functions = (member,)
-                for function in functions:
-                    if isfunction(function):
-                        bind = vars(function).get(_HANDLES)
-                        if bind is not None:
-                            bind()
-            apixis.subscriber(cls)
-            prepared = True
-
-        setattr(cls, _SUBSCRIBER, prepare)
-        if init:
-            original_init = cls.__init__
-
-            @wraps(original_init)
-            def init_and_subscribe(instance, *args, **kwargs):
-                result = original_init(instance, *args, **kwargs)
-                if result is None and type(instance) is cls:
-                    self.handle(instance)
-                return result
-
-            cls.__init__ = init_and_subscribe
-        return cls
-
-    def handle(self, target: object) -> None:
-        """Register an initialized subscriber object or one declared bound method.
-
-        Qualifies declarations against their captured source files on first use,
-        then delegates registration to Apixis. Caller location does not change
-        the group. Call after discovery, core creation and async resource startup.
-        Registration errors propagate; this does not acquire or release business
-        resources. Apixis supplies idempotency, per-method restoration and rollback.
-        """
-        instance = target.__self__ if ismethod(target) else target
-        prepare = vars(type(instance)).get(_SUBSCRIBER)
-        if prepare is not None:
-            prepare()
-        apixis.handle(target)
-
-    # Explicit object/method references need no local-name or group translation.
-    # Keep Apixis's signatures, documentation, and synchronous/async semantics.
+    subscriber = staticmethod(apixis.subscriber)
+    handle = staticmethod(apixis.handle)
     unhandle = staticmethod(apixis.unhandle)
     aunhandle = staticmethod(apixis.aunhandle)
 

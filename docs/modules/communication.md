@@ -123,14 +123,14 @@ class ContextListener:
 ```
 
 `@bus.subscriber` 默认只声明类，`@bus.handles` 只标记方法；导入类和创建对象均不登记订阅，
-也不要求模块已经发现。模块在 `startup()` 中等待资源就绪，再调用 `bus.handle(listener)`；
+均无需访问事件核心。模块在 `startup()` 中等待资源就绪，再调用 `bus.handle(listener)`；
 在 `shutdown()` 中先 `await bus.aunhandle(listener)`，再关闭资源。
 对象登记失败时，本次新增订阅回滚，已打开的业务资源仍由模块的 `shutdown()` 清理。
 
 `module` 是事件来源模块名或 glob，自动加到事件名和 `filter_event` 模式之前；
 例如 `module="agent"` 与局部名 `context.load.messages` 组成 `agent.context.load.messages`。
 订阅组由调用 `bus.handles` 的源码归属自动确定，不接受手工 `group` 或 `name`。
-归属在首次 `bus.handle` 时解析，以支持发现前导入；解析失败可在模块登记后重试。
+内核在导入入口前登记所有选中模块的源码目录。`@bus.handles` 执行时立即解析归属，未登记的源码会抛出 `ModuleLoadError`。
 以后从其他模块登记同一类或对象不会改变声明归属。继承的方法保留其声明模块的订阅组。
 
 `between_handlers` 的字符串按声明模块补齐处理器名称；同类的未绑定方法与其他对象的绑定方法
@@ -286,11 +286,11 @@ async def compute(value: int) -> int:
     return value * 2
 ```
 
-归属在首次调用时确定并固定，后续调用复用事件名。可以在 `main.py` 中提前装饰函数，
-完成模块发现后即可在 `startup()` 中调用，不必等待模块被标记为已加载。
-归属由应用装饰器的位置决定：在 A 模块中装饰从 B 模块导入的函数，事件归属 A；
+归属在装饰时确定并固定，调用时复用事件名。内核读取选中模块的 `module.yaml` 并登记源码目录后，
+才导入入口，因此可直接在 `main.py` 中装饰函数。装饰不需要事件核心，函数可在 `startup()` 中调用。
+归属由应用装饰器的位置决定，在 A 模块中装饰从 B 模块导入的函数，事件归属 A。
 被装饰函数定义在哪里、之后由谁调用都不改变归属。嵌套仓库取最内层已注册模块。
-装饰处源码不属于任何已注册模块时，首次调用抛出 `ModuleLoadError`，不会发布事件或执行函数。
+装饰处源码不属于任何已注册模块时，装饰即抛出 `ModuleLoadError`，不会发布事件或执行函数。
 
 处理器收到的 `event.context` 同样是 `ReqRespDTO`，请求与扩展响应分开保存：
 

@@ -10,7 +10,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import wraps
 from inspect import iscoroutinefunction
-from pathlib import Path
 from typing import Any, Literal
 
 from apixis import ApixEvent, EventType
@@ -97,19 +96,21 @@ def method_comlink(
     Raises:
         ValueError: If ``extension_point`` is unsupported.
         TypeError: If the decorated object is not an async function.
-        ModuleLoadError: On invocation, the decorator's source is not owned by a
-            registered module. Discovery must complete before calling the function.
+        ModuleLoadError: On decoration, the decorator's source is not owned by a
+            registered module. The kernel records selected source directories
+            before importing their entries.
 
     Notes:
-        The first invocation binds event names to the module owning the source
+        Decoration binds event names to the module owning the source
         file that applies this decorator, using runtime-registered repository
         locations. Ownership follows the ``@method_comlink`` line, not the
         decorated function's definition, so decorating a function imported from
         another repository binds the decorating module. Nested repositories use
         the innermost owner; later callers do not change ownership. No fixed
-        source directory or Python package prefix is required. Binding is
-        deferred so functions may be decorated in main.py before their module
-        instance is registered and invoked during startup or shutdown.
+        source directory or Python package prefix is required. Source ownership
+        comes from module.yaml and is available while main.py is imported,
+        before the kernel constructs the module instance. Decoration requires
+        no event core.
         This decorator publishes events and registers no handlers. Handler names
         and their automatic module prefixes are managed by bus.subscribe.
     """
@@ -127,17 +128,12 @@ def method_comlink(
                 f"method_comlink can only decorate async functions, got {func!r}."
             )
 
-        source = Path(sys._getframe(1).f_code.co_filename).resolve()
-        events: tuple[str, str] | None = None
+        module_name = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        event_name = f"{module_name}.{extension_name or func.__name__}"
+        entry_event, exit_event = f"{event_name}.entry", f"{event_name}.exit"
 
         @wraps(func)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            nonlocal events
-            if events is None:
-                module_name = module_manager.module_name_for_path(source)
-                event_name = f"{module_name}.{extension_name or func.__name__}"
-                events = f"{event_name}.entry", f"{event_name}.exit"
-            entry_event, exit_event = events
             if dispatch_entry:
                 response = ComlinkData("entry", args, dict(kwargs))
                 payload = ReqRespDTO(

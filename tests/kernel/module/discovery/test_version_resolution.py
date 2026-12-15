@@ -15,9 +15,10 @@ def declarations(tmp_path, module_manager_factory, definitions):
     for name, version, required, kernel in definitions:
         folder = tmp_path / name
         folder.mkdir()
-        (folder / "main.py").write_text(
-            f"module = BaseModule({name!r}, {version!r}, "
-            f"required_modules={required!r}, required_kernel={kernel!r})\n"
+        (folder / "main.py").touch()
+        (folder / "module.yaml").write_text(
+            f"name: {name!r}\nversion: {version!r}\n"
+            f"required_modules: {required!r}\nrequired_kernel: {kernel!r}\n"
         )
         module = BaseModule(
             name, version, required_modules=required, required_kernel=kernel
@@ -151,7 +152,6 @@ async def test_added_consumer_must_also_satisfy_retained_deployment_constraints(
                     "version": spec.version,
                     "source": {"type": "builtin"},
                     "required-modules": list(spec.required_modules),
-                    "requirements": None,
                     "requirements-hash": None,
                 }
                 for name, spec in catalog.select(["web"]).items()
@@ -177,9 +177,8 @@ def test_kernel_requirement_defaults_and_static_version_fields(tmp_path):
     assert BaseModule("demo", "1").required_kernel == ">=3.0.0"
     folder = tmp_path / "demo"
     folder.mkdir()
-    (folder / "main.py").write_text(
-        "VERSION='1.2.3'\nmodule=BaseModule('demo', VERSION, required_kernel='>=3,<4')"
-    )
+    (folder / "main.py").touch()
+    (folder / "module.yaml").write_text("name: demo\nversion: 1.2.3\nrequired_kernel: '>=3,<4'")
     spec = ModuleSpec.read(folder)
     assert spec.version == "1.2.3"
     assert spec.required_kernel == ">=3,<4"

@@ -1,5 +1,6 @@
 """Generated modules follow the documented structure and declaration contract."""
 
+import asyncio
 import subprocess
 import sys
 from importlib import import_module
@@ -39,7 +40,7 @@ async def test_init_creates_importable_minimal_module_without_deployment(manager
     } == {
         "__init__.py",
         "main.py",
-        "requirements.txt",
+        "module.yaml",
         "README.md",
         "src/__init__.py",
         "src/shared/__init__.py",
@@ -47,7 +48,7 @@ async def test_init_creates_importable_minimal_module_without_deployment(manager
         "src/shared/model/__init__.py",
         ".gitignore",
     }
-    assert (directory / "requirements.txt").read_text() == ""
+    assert not (directory / "requirements.txt").exists()
     assert ledger.path.read_text() == "{broken records"
     assert not ledger.lockfile.exists()
     assert (directory / ".git").is_dir()
@@ -56,7 +57,8 @@ async def test_init_creates_importable_minimal_module_without_deployment(manager
 
     spec = ModuleSpec.read(directory, name=name)
     assert spec.name == name
-    assert spec.required_modules == ()
+    assert spec.required_modules == []
+    assert spec.requirements == []
     ledger.path.unlink()
     assert manager.list() == {}
     module = manager.discover()[name]
@@ -160,7 +162,8 @@ async def test_init_does_not_reuse_git_environment_paths(
     assert (directory / ".git").is_dir()
     assert not outside.exists()
     monkeypatch.delenv("GIT_DIR")
-    result = subprocess.run(
+    result = await asyncio.to_thread(
+        subprocess.run,
         ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,

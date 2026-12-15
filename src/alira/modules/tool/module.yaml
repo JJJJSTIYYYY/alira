@@ -1,0 +1,13 @@
+name: tool
+version: 0.0.0
+description: ''
+required_modules: []
+required_kernel: '>=3.0.0'
+requirements:
+- fastmcp-slim[client]==3.4.7
+- my-llm-py>=2.3.5
+- pydantic>=2.12
+author: ''
+email: ''
+repository: https://github.com/JJJJSTIYYYY/alira
+issue: https://github.com/JJJJSTIYYYY/alira/issues

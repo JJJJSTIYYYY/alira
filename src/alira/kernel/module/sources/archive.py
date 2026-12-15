@@ -422,7 +422,7 @@ async def prepare_module_source(
         ref: Optional GitHub revision, rejected for local archives.
 
     Returns:
-        ModuleSpec pointing to extracted sources containing main.py and src/.
+        ModuleSpec pointing to extracted sources containing module.yaml, main.py and src/.
 
     Raises:
         DependencyError: Unsafe/invalid source structure or static declaration.
@@ -442,8 +442,5 @@ async def prepare_module_source(
         await asyncio.gather(preparing, return_exceptions=True)
         raise
     if not (root / "src").is_dir():
-        raise DependencyError("Module source must contain main.py and src/")
-    fallback = Path(urlsplit(source).path).stem
-    if root.name != "contents" and root.name.isidentifier():
-        fallback = root.name
-    return ModuleSpec.read(root, default_name=fallback)
+        raise DependencyError("Module source must contain module.yaml, main.py and src/")
+    return ModuleSpec.read(root)

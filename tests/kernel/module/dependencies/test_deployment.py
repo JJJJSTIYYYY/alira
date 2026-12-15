@@ -12,7 +12,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from alira._version import __version__
-from alira.kernel.module.dependencies.requirements import requirements_fingerprint
+from alira.kernel.module.dependencies.requirements import (
+    legacy_requirements_fingerprint,
+    requirements_hash,
+)
 from alira.kernel.module.dependencies.types import (
     DependencyError,
     DependencyInstallError,
@@ -67,8 +70,10 @@ def deployment(tmp_path, monkeypatch):
     for name in ("left", "right"):
         source = root / name
         source.mkdir()
-        (source / "main.py").write_text(f"module = BaseModule({name!r}, '1.0')\n")
-        (source / "requirements.txt").write_text(f"{name}-pkg\n")
+        (source / "main.py").touch()
+        (source / "module.yaml").write_text(
+            f"name: {name}\nversion: '1.0'\nrequirements: [{name}-pkg]\n"
+        )
     specs = ModuleCatalog(root).select(["left", "right"])
     declaration = {
         "format": 2,
@@ -78,9 +83,7 @@ def deployment(tmp_path, monkeypatch):
                 "version": spec.version,
                 "source": {"type": "builtin"},
                 "required-modules": [],
-                "requirements": "requirements.txt",
-                "requirements-hash": "sha256:"
-                + requirements_fingerprint(spec.requirements),
+                "requirements-hash": requirements_hash(spec.requirements),
             }
             for name, spec in specs.items()
         },
@@ -220,7 +223,7 @@ async def test_changed_inputs_use_previous_lock_as_preference(deployment):
     assert env.calls[-1][2] == lock
 
 
-async def test_current_check_detects_recursive_requirement_and_source_changes(
+async def test_current_check_detects_requirement_and_source_changes(
     deployment,
 ):
     env = deployment
@@ -229,9 +232,7 @@ async def test_current_check_detects_recursive_requirement_and_source_changes(
     (env.root / "left" / "new_source.py").write_text("value = 1\n")
     assert not env.dependency.lock_is_current(env.declaration, env.specs, lock=lock)
     (env.root / "left" / "new_source.py").unlink()
-    requirement = env.root / "left" / "requirements.txt"
-    requirement.write_text("-r extra.txt\n")
-    (requirement.parent / "extra.txt").write_text("different-package\n")
+    env.specs["left"].requirements.append("different-package")
     assert not env.dependency.lock_is_current(env.declaration, env.specs, lock=lock)
 
 
@@ -293,7 +294,7 @@ async def test_install_consumes_only_exact_hashed_lock_and_temp_artifact(
     env = deployment
     lock = await env.dependency.resolve(env.declaration, env.specs, cwd=env.root)
     for spec in env.specs.values():
-        spec.requirements.unlink()
+        (spec.directory / "module.yaml").unlink()
     paths = []
 
     async def uv(*arguments, **kwargs):
@@ -416,7 +417,7 @@ async def test_legacy_migration_preserves_artifacts_and_ownership_without_resolv
                 package: lock["packages"][package]["version"]
                 for package in record["packages"]
             },
-            "requirements_hash": requirements_fingerprint(env.specs[name].requirements),
+            "requirements_hash": legacy_requirements_fingerprint(env.specs[name].requirements),
             "version": env.specs[name].version,
             "required_modules": list(env.specs[name].required_modules),
         }
@@ -443,14 +444,14 @@ async def test_legacy_migration_rejects_changed_inputs_instead_of_blessing_old_r
                 package: lock["packages"][package]["version"]
                 for package in record["packages"]
             },
-            "requirements_hash": requirements_fingerprint(env.specs[name].requirements),
+            "requirements_hash": legacy_requirements_fingerprint(env.specs[name].requirements),
             "version": env.specs[name].version,
             "required_modules": list(env.specs[name].required_modules),
         }
         for name, record in lock["modules"].items()
     }
     if changed == "requirements":
-        env.specs["left"].requirements.write_text("new-package-never-resolved==1.0\n")
+        env.specs["left"].requirements.append("new-package-never-resolved==1.0")
     elif changed == "version":
         records["left"]["version"] = "0.9"
     else:
@@ -486,7 +487,7 @@ async def test_legacy_kernel_pins_must_match_current_kernel_before_exclusion(
                 package: lock["packages"][package]["version"]
                 for package in record["packages"]
             },
-            "requirements_hash": requirements_fingerprint(env.specs[name].requirements),
+            "requirements_hash": legacy_requirements_fingerprint(env.specs[name].requirements),
         }
         for name, record in lock["modules"].items()
     }

@@ -41,7 +41,7 @@ namespaces = false
 version = {attr = "alira._version.__version__"}
 
 [tool.setuptools.package-data]
-"alira.modules" = ["*/requirements.txt"]
+"alira.modules" = ["*/module.yaml"]
 
 [tool.uv]
 cache-keys = [{file = "pyproject.toml"}, {file = "src/alira/_version.py"}]

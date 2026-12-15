@@ -64,15 +64,15 @@ def test_management_never_imports_entries_or_enters_kernel_lifecycle(
         (folder / "main.py").write_text(
             "raise AssertionError('module entry executed')\n"
             "from alira.kernel.module import BaseModule\n"
-            f"module=BaseModule({name!r},'1')\n"
         )
+        (folder / "module.yaml").write_text(f"name: {name}\nversion: '1'")
     with ZipFile(tmp_path / "plugin.zip", "w") as archive:
         archive.writestr(
             "main.py",
             "raise AssertionError('installed entry executed')\n"
             "from alira.kernel.module import BaseModule\n"
-            "module=BaseModule('plugin','1')\n",
         )
+        archive.writestr("module.yaml", "name: plugin\nversion: '1'")
         archive.writestr("src/__init__.py", "")
     (tmp_path / "package.yml").write_text("modules:\n  - source: plugin.zip\n")
     state = tmp_path / "state"
@@ -86,7 +86,6 @@ def test_management_never_imports_entries_or_enters_kernel_lifecycle(
                     "version": "1",
                     "source": {"type": "builtin"},
                     "required-modules": [],
-                    "requirements": None,
                     "requirements-hash": None,
                 }
             },

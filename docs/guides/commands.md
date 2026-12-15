@@ -64,7 +64,7 @@ dev 组来自内置模块根向上最近的 `pyproject.toml`，支持引用组�
 `sync`、`remove` 和 `uninstall` 均保留这些已安装的开发依赖；这项保护不会安装缺失的开发依赖，也不统一项目锁与模块锁的版本。
 补齐项目环境使用 `uv sync --locked --inexact`；版本反复切换的处理见[常见问题](faq.md#为什么每次运行都卸载并重新安装同一个包)。
 
-requirements 中的本地 wheel、`--find-links` 等制品路径应使用绝对路径。Alira 直接复用 uv 的 requirements 语义；这些选项的相对路径按解析命令工作目录解释，不能假定各独立仓库同时是工作目录。`-r` / `-c` 的文件包含仍按 requirements 文件位置解析。
+Python 依赖来自 [`module.yaml` 的 requirements 列表](../modules/declaration-lifecycle.md#两种依赖)。每项写一条包依赖，索引地址等解析选项由 uv 环境配置提供。
 
 `remove` 按移除前后的模块锁释放不再被引用的受管包，并保留内核包和 dev 依赖闭包；手动安装的包不因此获得永久保留标记。
 如果保留模块仍声明依赖待移除模块，移除会被拒绝。移除声明但保留源码后，再次 `sync` 不会重新启用它。
@@ -72,7 +72,7 @@ requirements 中的本地 wheel、`--find-links` 等制品路径应使用绝对�
 ## 源码来源
 
 支持本地 ZIP、本地目录和 GitHub 仓库 URL；GitHub 来源可通过 `--ref` 指定分支、标签或提交。
-不接受任意站点的下载 URL。源码须符合模块声明结构，压缩包拒绝路径穿越、符号链接和特殊文件。
+不接受任意站点的下载 URL。源码根目录须包含 `module.yaml`、`main.py` 和 `src/`，压缩包拒绝路径穿越、符号链接和特殊文件。
 已安装目标有不同内容时不会覆盖用户文件。
 
 本地目录使用绝对路径原地登记，保留独立仓库与 Git 历史；仓库目录名可以不同于 `BaseModule.name`。
@@ -101,7 +101,7 @@ modules:
 崩溃残留 journal 的处理、`--repair` 参数及退出码见[状态恢复](configuration.md#中断后的恢复)。
 `add`、`install`、`remove`、`uninstall`、`sync` 支持 `--repair`；`lock --repair` 与 `lock --check` 互斥。
 
-`migrate` 的输入是 `~/.alira/modules.json` 与 `~/.alira/pylock.toml`，要求记录对应的源码和 requirements 输入一致。
+`migrate` 的输入是 `~/.alira/modules.json` 与 `~/.alira/pylock.toml`，要求对应模块已有清单，版本和依赖与原记录一致。依赖指纹按每行一项、末尾换行的普通依赖文件核对，无法匹配时须通过 `add` 重新求解。
 它保留原文件及 `.v1.bak` 备份，不覆盖已经存在的项目声明或锁；失败或输入已变化时，不能复用该解析结果。
 
 实现依据：[参数定义](../../src/alira/cli/parser.py)、[命令实现](../../src/alira/cli/commands)、

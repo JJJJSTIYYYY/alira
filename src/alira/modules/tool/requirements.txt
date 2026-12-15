@@ -1,3 +1,0 @@
-fastmcp-slim[client]==3.4.7
-my-llm-py>=2.3.5
-pydantic>=2.12

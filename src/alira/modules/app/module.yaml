@@ -1,0 +1,10 @@
+name: app
+version: 3.0.1
+description: ''
+required_modules: []
+required_kernel: '>=3.0.0'
+requirements: []
+author: ''
+email: ''
+repository: https://github.com/JJJJSTIYYYY/alira
+issue: https://github.com/JJJJSTIYYYY/alira/issues

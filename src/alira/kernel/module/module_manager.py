@@ -7,7 +7,7 @@ import os
 import platform
 import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType
@@ -123,7 +123,7 @@ class ModuleManager:
 
     @property
     def unavailable(self) -> frozenset[str]:
-        """Return entry names without initialized instances during discovery."""
+        """Return discovered entries without a local lifecycle class."""
         return frozenset(self._registry.unavailable)
 
     @property
@@ -177,10 +177,9 @@ class ModuleManager:
                 if relative. Symlinks are resolved before matching registered roots.
 
         Returns:
-            The owning BaseModule.name. For nested repositories, the innermost
+            The owning module.yaml name. For nested repositories, the innermost
             registered source directory owns the file, regardless of Python import
-            names or the caller. Modules are eligible as soon as they are registered,
-            including while their startup hook is running.
+            names or the caller. Selected sources are eligible before the first entry import.
 
         Raises:
             ModuleLoadError: The file is outside every registered source directory,
@@ -196,27 +195,28 @@ class ModuleManager:
         """
         return self._registry.module_name_for_path(path)
 
-    def discover(self, *, frozen: bool = False) -> Mapping[str, BaseModule]:
-        """Import main entries once and register their initialized module instances.
+    def discover(
+        self, *, names: Collection[str] | None = None, frozen: bool = False,
+    ) -> Mapping[str, BaseModule]:
+        """Prepare one runtime selection without starting services.
 
         Args:
-            frozen: Read external source locations from the existing lock instead
-                of the declaration; used after a frozen launch preflight.
+            names: Module names whose transitive prerequisites should also be
+                prepared. None selects all sources. An empty list selects none.
+            frozen: Use external source locations from the deployment lock.
 
         Returns:
-            Live, read-only mapping of registered modules. Entries without valid
-            instances are exposed through unavailable. Once discovery succeeds,
-            subsequent calls return this mapping without rescanning. Configure the
-            module directory and package before discovery.
+            The live, read-only registry. Subsequent calls reuse the initial
+            selection. Entries without a lifecycle class appear in unavailable.
 
         Raises:
-            ModuleLoadError: An entry has multiple instances, a directory/name
-                mismatch or a duplicate name.
-            Exception: Importing an entry failed; the original import error propagates.
+            ModuleLoadError: Invalid manifest, dependency graph or ambiguous entry.
+            DependencyError: Missing lock or conflicting source locations.
+            Exception: Entry import or module initialization failed.
 
-        Notes:
-            Does not start services, resolve dependency graphs or install packages.
-            Entry imports must restrict themselves to metadata declarations.
+        All selected manifests are checked and their directories recorded
+        before importing main.py. The kernel constructs each module with the
+        fields from its manifest. Business resources are acquired by load().
         """
         if self._registry.discovered:
             return self.modules
@@ -227,21 +227,14 @@ class ModuleManager:
             locations = self._locations(lock["modules"])
         else:
             locations = self._locations()
-        self._registry.discover(locations)
+        self._registry.discover(locations, names)
         return self.modules
 
     async def start(self) -> None:
-        """Ensure declarations are discovered as the kernel lifecycle start hook.
+        """Enter the kernel lifecycle without importing unselected modules.
 
-        Returns:
-            None after discovery, reusing declarations from a prior preflight scan.
-            Services remain unloaded until load is called.
-
-        Raises:
-            ModuleLoadError: Discovery rejected a declaration.
-            Exception: An entry import failed.
+        Discovery runs explicitly during CLI preflight or on first load.
         """
-        self.discover()
 
     async def check_health(self, *names: str) -> dict[str, ModuleStatus]:
         """Collect health reports from selected registered modules.
@@ -263,7 +256,7 @@ class ModuleManager:
                 before invoking health hooks.
 
         Notes:
-            Call discover or start first if declarations have not been registered.
+            Call discover first if declarations have not been registered.
             This method does not discover, load or stop modules, read deployment
             records or install packages. Checks run in order under the manager's
             operation lock, so startup and application shutdown wait until they finish.
@@ -370,8 +363,8 @@ class ModuleManager:
                 The generated declaration uses this name and version "0.1.0".
 
         Returns:
-            Path to a Git repository containing main.py, README.md, an empty
-            requirements.txt, src/shared/events.py and an empty src/shared/model
+            Path to a Git repository containing main.py, README.md,
+            module.yaml, src/shared/events.py and an empty src/shared/model
             package, with package markers throughout. The shared package re-exports
             event definitions. The declaration includes editable startup, shutdown
             and health hooks.
@@ -408,9 +401,6 @@ class ModuleManager:
             if source["type"] == "directory"
             else source | {"directory": str(spec.directory.resolve())},
             "required-modules": list(spec.required_modules),
-            "requirements": os.path.relpath(spec.requirements, spec.directory)
-            if spec.requirements is not None
-            else None,
             "requirements-hash": requirements_hash(spec.requirements),
         }
 
@@ -496,7 +486,7 @@ class ModuleManager:
 
         ``check`` only reads inputs and raises DependencyError for a stale/missing
         lock. ``repair`` restores an interrupted transaction's persisted snapshot
-        before resolving. Declared versions must match main.py exactly.
+        before resolving. Declared versions must match module.yaml exactly.
         """
         async with self._lock:
             self._check_idle()
@@ -646,7 +636,7 @@ class ModuleManager:
                         name = spec.name
                         if not (directory / "src").is_dir():
                             raise DependencyError(
-                                "Module source must contain main.py and src/"
+                                "Module source must contain module.yaml, main.py and src/"
                             )
                         origin = {"type": "directory", "path": str(directory)}
                         prepared[name] = spec
@@ -1039,13 +1029,12 @@ class ModuleManager:
             ModuleLoadError: A module or prerequisite is unknown or the graph cycles.
             DependencyError: Recorded requirements changed, a package version is wrong
                 or missing, or explicit dependency installation fails.
-            FileNotFoundError: An explicitly declared requirements file is missing.
             RuntimeError: Runtime modules have already been started in this process.
             asyncio.CancelledError: Loading was cancelled; partial startup is cleaned up.
 
         Notes:
-            Call discovery or start first. This is the only runtime load for the
-            application; later calls, including after stop, are rejected. Independent
+            Named loads discover their prerequisites before importing entries.
+            The application loads only once; later calls, including after stop, are rejected. Independent
             startups run concurrently and dependents wait for readiness.
             Startup failure skips dependent modules while independent branches finish.
             Each startup exception is logged immediately by the kernel and does not
@@ -1057,18 +1046,21 @@ class ModuleManager:
             does not start the kernel's other lifecycle services on its own.
         """
         async with self._lock:
+            if not self._registry.discovered and (
+                not self.modules or any(name not in self.modules for name in names)
+            ):
+                self.discover(names=names or None)
             graph = self._registry.graph(names or self._registry.modules.keys())
-            requirements = {}
             if verify_dependencies:
-                for name in graph:
-                    path = self._registry.requirements_path(name)
-                    if path is not None:
-                        requirements[name] = path
-            if requirements:
-                self._dependencies.restore()
-                installed = self._dependencies.installed()
-                for name in sorted(requirements):
-                    self._dependencies.verify(name, requirements[name], installed)
+                requirements = {
+                    name: self._registry.modules[name].requirements
+                    for name in graph if self._registry.modules[name].requirements
+                }
+                if requirements:
+                    self._dependencies.restore()
+                    installed = self._dependencies.installed()
+                    for name in sorted(requirements):
+                        self._dependencies.verify(name, requirements[name], installed)
             await self._runtime.load(graph)
 
     async def stop(self) -> None:

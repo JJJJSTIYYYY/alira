@@ -28,9 +28,9 @@ def module_zip(path, *, name="plugin", wrapper="", entry=None):
     with ZipFile(path, "w") as archive:
         archive.writestr(
             prefix + "main.py",
-            entry or f"module=BaseModule({name!r}, '1.0')\n",
+            entry or "# lifecycle entry\n",
         )
-        archive.writestr(prefix + "requirements.txt", "package==1\n")
+        archive.writestr(prefix + "module.yaml", f"name: {name!r}\nversion: '1.0'\nrequirements: [package==1]\n")
         archive.writestr(prefix + "src/__init__.py", "")
         archive.writestr(prefix + "src/service.py", "value = 42\n")
     return path
@@ -50,7 +50,7 @@ async def test_publication_inspects_without_executing_source(
     source = module_zip(
         tmp_path / "plugin.zip",
         wrapper=wrapper,
-        entry="raise AssertionError('entry executed')\nmodule=BaseModule('plugin','1.0')\n",
+        entry="raise AssertionError('entry executed')\n",
     )
     published = []
     name, metadata = await publish_source(
@@ -209,7 +209,7 @@ async def test_local_directory_symlinks_cannot_import_external_content(
 ):
     root = tmp_path / "source"
     root.mkdir()
-    (root / "main.py").write_text("module=BaseModule('plugin','1')\n")
+    (root / "main.py").write_text("# entry\n")
     (root / "src").mkdir()
     target = tmp_path / "outside"
     if is_directory:
@@ -481,7 +481,7 @@ async def test_receipt_retry_skips_extraction_and_download(
 async def test_modified_archive_invalidates_retry_receipt(modules_root, tmp_path):
     archive = module_zip(tmp_path / "plugin.zip")
     await publish_source(str(archive), modules_root)
-    module_zip(archive, entry="module=BaseModule('plugin','2')\n")
+    module_zip(archive, entry="# modified entry\n")
     with pytest.raises(DependencyError, match="different content"):
         await publish_source(str(archive), modules_root)
-    assert "'1.0'" in (modules_root / "plugin/main.py").read_text()
+    assert (modules_root / "plugin/main.py").read_text() == "# lifecycle entry\n"

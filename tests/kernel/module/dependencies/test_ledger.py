@@ -22,7 +22,6 @@ def declaration():
                 "version": "1.0",
                 "source": {"type": "builtin"},
                 "required-modules": [],
-                "requirements": None,
                 "requirements-hash": None,
             }
         },

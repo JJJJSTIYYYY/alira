@@ -198,7 +198,7 @@ async def _compile(
 
 
 async def resolve_requirements(
-    sources: dict[str, Path | None],
+    sources: dict[str, list[str]],
     pins: dict[str, str],
     directory: Path,
     cwd: Path,
@@ -208,11 +208,10 @@ async def resolve_requirements(
     """Jointly solve module requirements, then compute each exact pinned closure.
 
     Args:
-        sources: Module names mapped to requirements files or None.
+        sources: Module names mapped to Python requirements from module.yaml.
         pins: Canonical distribution/version constraints, normally the kernel closure.
         directory: Existing empty caller-owned workspace for generated locks and pins.
-        cwd: Working directory for the combined resolution. Per-file closure
-            resolution uses each requirements file's parent directory.
+        cwd: Working directory for the joint and individual resolutions.
 
     Returns:
         Module-name-to-ModuleRequirements mapping. Modules without requirements get
@@ -227,14 +226,17 @@ async def resolve_requirements(
     Notes:
         Does not install/update/remove packages or write the persistent ledger.
         Generated lock paths are valid only while the caller retains directory.
-        Resolution may use the network and honors requirement include directives.
+        Input files exist only in the temporary resolution workspace.
     """
-    plans = {
-        name: ModuleRequirements(None, {})
-        for name, path in sources.items()
-        if path is None
-    }
-    files = list(dict.fromkeys(path for path in sources.values() if path is not None))
+    plans = {}
+    files = {}
+    for name, requirements in sources.items():
+        if not requirements:
+            plans[name] = ModuleRequirements(None, {})
+            continue
+        path = directory / f"requirements-{len(files)}.txt"
+        path.write_text("\n".join(requirements), encoding="utf-8")
+        files[name] = path
     combined_path = directory / "combined" / "pylock.toml"
     if not files:
         combined_path.parent.mkdir()
@@ -247,7 +249,7 @@ async def resolve_requirements(
     if previous_lock is not None:
         combined_path.parent.mkdir()
         combined_path.write_bytes(installation_lock(previous_lock))
-    combined = await _compile(files, constraints, directory / "combined", cwd)
+    combined = await _compile(list(files.values()), constraints, directory / "combined", cwd)
     constraints.write_text(
         "".join(
             f"{name}=={version}\n"
@@ -255,25 +257,22 @@ async def resolve_requirements(
         )
     )
     if len(files) == 1:
-        resolved = {files[0]: combined}
+        plans[next(iter(files))] = combined
     else:
         try:
             async with asyncio.TaskGroup() as group:
                 tasks = {
-                    path: group.create_task(
+                    name: group.create_task(
                         _compile(
-                            [path], constraints, directory / str(index), path.parent
+                            [path], constraints, directory / str(index), cwd
                         )
                     )
-                    for index, path in enumerate(files)
+                    for index, (name, path) in enumerate(files.items())
                 }
         except ExceptionGroup as exc:
             raise DependencyError(
                 "Dependency closure resolution failed:\n"
                 + "\n".join(str(error) for error in exc.exceptions)
             ) from exc
-        resolved = {path: task.result() for path, task in tasks.items()}
-    plans.update(
-        {name: resolved[path] for name, path in sources.items() if path is not None}
-    )
+        plans.update({name: task.result() for name, task in tasks.items()})
     return plans

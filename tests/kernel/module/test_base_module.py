@@ -1,18 +1,16 @@
-from pathlib import Path
-
 from alira.kernel.module import BaseModule, ModuleStatus
 
 
-def test_declaration_is_independent_of_requirements_file_existence(tmp_path):
+def test_manual_module_accepts_inline_requirements():
     module = BaseModule(
         "example",
         "1.0",
         required_modules=["database"],
-        requirements_txt=tmp_path / "not-yet-validated.txt",
+        requirements=["httpx>=0.28"],
     )
     assert module.name == "example"
     assert module.required_modules == ["database"]
-    assert isinstance(module.requirements_txt, Path)
+    assert module.requirements == ["httpx>=0.28"]
     assert not hasattr(module, "install")
     assert not hasattr(module, "uninstall")
 

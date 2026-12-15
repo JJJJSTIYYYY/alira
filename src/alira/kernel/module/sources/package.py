@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from alira.kernel.module.dependencies.types import DependencyError
+from alira.kernel.module.manifest import ManifestLoader
 
 
 @dataclass(frozen=True)
@@ -20,19 +21,6 @@ class PackageSource:
 
     source: str
     ref: str | None = None
-
-
-class _PackageLoader(yaml.SafeLoader):
-    """Safe YAML loader that rejects duplicate mapping keys instead of silently overwriting."""
-
-    def construct_mapping(self, node, deep=False):
-        """Construct a safe mapping and reject a key count reduced by duplicate keys."""
-        mapping = super().construct_mapping(node, deep=deep)
-        if len(mapping) != len(node.value):
-            raise yaml.constructor.ConstructorError(
-                None, None, "Duplicate package key", node.start_mark
-            )
-        return mapping
 
 
 def read_package(path: Path) -> list[PackageSource]:
@@ -57,7 +45,7 @@ def read_package(path: Path) -> list[PackageSource]:
     """
     path = path.expanduser().resolve()
     try:
-        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_PackageLoader)
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=ManifestLoader)
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise DependencyError(
             "Cannot read package.yml; check the file and YAML syntax"

@@ -115,9 +115,14 @@ class Installation:
         (folder / "__init__.py").write_text("")
         (folder / "main.py").write_text(
             "from alira.kernel.module import BaseModule\n"
-            f"module=BaseModule({name!r}, '1', required_modules={list(required_modules)!r})\n"
+            "class Module(BaseModule): pass\n"
         )
-        (folder / "requirements.txt").write_text(requirements)
+        (folder / "module.yaml").write_text(json.dumps({
+            "name": name,
+            "version": "1",
+            "required_modules": list(required_modules),
+            "requirements": requirements.splitlines(),
+        }))
         return folder
 
 
@@ -214,7 +219,7 @@ def local_requirements(installation):
     wheel(wheels, "left-pkg", "1.0", ["shared-pkg<2"])
     wheel(wheels, "left-pkg", "2.0", ["shared-pkg>=2"])
     wheel(wheels, "orphan-pkg", "1.0")
-    return f"--no-index\n--find-links {wheels}\n"
+    installation.env.update(UV_FIND_LINKS=str(wheels), UV_NO_INDEX="1")
 
 
 def uv_wrapper(app, body):
@@ -232,7 +237,7 @@ def uv_wrapper(app, body):
     return {"PATH": str(scripts) + os.pathsep + app.env["PATH"]}
 
 
-def package_manifest(app, requirements):
+def package_manifest(app):
     """Archive dependent modules in reverse order; never execute their entries."""
     archives = app.root / "archives"
     archives.mkdir()
@@ -240,7 +245,7 @@ def package_manifest(app, requirements):
         ("child", "shared-pkg==1.0\n", ("base",)),
         ("base", "left-pkg==1.0\n", ()),
     ):
-        folder = app.declare(name, requirements + dependency, required_modules=required)
+        folder = app.declare(name, dependency, required_modules=required)
         with ZipFile(archives / f"{name}.zip", "w") as package:
             for path in folder.rglob("*"):
                 if path.is_file():
@@ -256,7 +261,7 @@ def test_manifest_add_locks_then_installs_and_reuses_sources(
 ):
     app = installation
     core = app.packages()
-    manifest = package_manifest(app, local_requirements)
+    manifest = package_manifest(app)
     app.run("add", "--manifest", manifest, "--no-sync")
     assert app.packages() == core
     declaration = json.loads(app.records()["modules.json"])
@@ -289,7 +294,7 @@ def test_failed_install_retains_sources_and_packages_but_restores_state(
 ):
     app = installation
     core = app.packages()
-    manifest = package_manifest(app, local_requirements)
+    manifest = package_manifest(app)
     records = app.records()
     fault = uv_wrapper(
         app,
@@ -319,10 +324,10 @@ def test_resolution_failure_restores_state_and_keeps_published_source(
     installation, local_requirements, invalid
 ):
     app = installation
-    app.declare("existing", local_requirements + "shared-pkg==1.0\n")
+    app.declare("existing", "shared-pkg==1.0\n")
     app.run("add", "existing")
     before, records = app.packages(), app.records()
-    folder = app.declare("bad", local_requirements + invalid)
+    folder = app.declare("bad", invalid)
     archive = app.root / "bad.zip"
     with ZipFile(archive, "w") as package:
         for path in folder.rglob("*"):
@@ -331,7 +336,7 @@ def test_resolution_failure_restores_state_and_keeps_published_source(
     shutil.rmtree(folder)
     failure = app.run("add", archive, success=False)
     assert failure.returncode == 1
-    assert (app.state / "sources/bad").exists()
+    assert (app.state / "sources/bad").exists() == invalid.startswith("shared-pkg")
     assert app.packages() == before
     assert app.records() == records
     app.run("sync", "--locked")
@@ -343,7 +348,7 @@ def test_remove_keeps_sources_and_sync_never_readds_them(
 ):
     app = installation
     core = app.packages()
-    folder = app.declare("demo", local_requirements + "left-pkg==1.0\n")
+    folder = app.declare("demo", "left-pkg==1.0\n")
     app.run("add", "demo")
     app.run("remove", "demo")
     assert folder.exists()
@@ -357,9 +362,9 @@ def test_stale_locked_sync_and_lock_check_are_read_only(
     installation, local_requirements
 ):
     app = installation
-    folder = app.declare("demo", local_requirements + "left-pkg==1.0\n")
+    app.declare("demo", "left-pkg==1.0\n")
     app.run("add", "demo", "--no-sync")
-    (folder / "requirements.txt").write_text(local_requirements + "left-pkg==2.0\n")
+    app.declare("demo", "left-pkg==2.0\n")
     before = app.records()
     for arguments in [("sync", "--locked"), ("lock", "--check")]:
         failure = app.run(*arguments, success=False)
@@ -386,7 +391,7 @@ def test_sync_repairs_incomplete_distribution_metadata(
 ):
     app = installation
     core = app.packages()
-    app.declare("demo", local_requirements + "left-pkg==1.0\n")
+    app.declare("demo", "left-pkg==1.0\n")
     app.run("add", "demo")
     site = Path(
         app.python_run("import sysconfig; print(sysconfig.get_path('purelib'))")
@@ -430,9 +435,7 @@ def test_checkouts_with_shared_home_keep_independent_declarations(installation):
     original = app.modules
     app.modules = second_modules
     app.declare("same")
-    (second_modules / "same/main.py").write_text(
-        "from alira.kernel.module import BaseModule\nmodule=BaseModule('same','2')\n"
-    )
+    (second_modules / "same/module.yaml").write_text("name: same\nversion: '2'")
     result = subprocess.run(
         [str(app.cli), "add", "same", "--no-sync"],
         check=False,
@@ -460,7 +463,7 @@ def test_force_kill_requires_repair_and_resumes_source_receipts(
 ):
     app = installation
     core = app.packages()
-    manifest = package_manifest(app, local_requirements)
+    manifest = package_manifest(app)
     marker = app.root / "interrupted"
     if phase == "publish":
         injected = app.root / "fault-injection"
@@ -682,14 +685,12 @@ def test_uv_run_sync_preserves_kernel_files_shared_with_removed_distribution(
     if sys.platform != "win32":
         ready = app.root / "ready"
         folder = app.declare("demo")
-        (folder / "requirements.txt").unlink()
         (folder / "__init__.py").write_text("")
         (folder / "main.py").write_text(
             "from pathlib import Path\nfrom alira.kernel.module import BaseModule\n"
             "class Demo(BaseModule):\n"
             "    async def startup(self):\n"
             f"        Path({str(ready)!r}).touch()\n"
-            "module=Demo('demo','1')\n"
         )
         run("add", "demo", "--no-sync")
         process = subprocess.Popen(
@@ -724,7 +725,7 @@ def test_installed_cli_init_creates_a_deployable_module(installation):
     assert initialized.stdout.strip() == f"Initialized module: {directory}"
     assert (directory / "src/shared/events.py").is_file()
     assert (directory / "src/shared/model/__init__.py").is_file()
-    assert (directory / "requirements.txt").read_text() == ""
+    assert (directory / "module.yaml").is_file()
     assert app.packages() == packages
     assert app.records() == records
     original = tree_snapshot(directory)
@@ -777,8 +778,8 @@ def test_global_command_loads_external_repository_from_any_directory_without_uv(
         "    async def shutdown(self):\n"
         "        bus.unsubscribe()\n"
         f"        Path({str(stopped)!r}).touch()\n"
-        "module = Module('external', '1')\n"
     )
+    (repository / "module.yaml").write_text("name: external\nversion: '1'")
     app.run("add", repository)
     app.python_run(
         "import builtins, sys\n"
@@ -822,7 +823,7 @@ def test_concurrent_cli_times_out_with_owner_and_preserves_state(
     installation, local_requirements
 ):
     app = installation
-    app.declare("demo", local_requirements + "left-pkg==1.0\n")
+    app.declare("demo", "left-pkg==1.0\n")
     marker = app.root / "resolving"
     fault = uv_wrapper(
         app,
@@ -883,11 +884,13 @@ def test_explicit_modules_root_works_outside_checkout(installation, tmp_path_fac
 def test_migrate_preserves_locked_artifacts_without_running_resolver(
     installation, local_requirements
 ):
-    from alira.kernel.module.dependencies.requirements import requirements_fingerprint
+    from alira.kernel.module.dependencies.requirements import (
+        legacy_requirements_fingerprint,
+    )
     from alira.kernel.module.dependencies.uv import installation_lock
 
     app = installation
-    app.declare("demo", local_requirements + "left-pkg==1.0\n")
+    app.declare("demo", "left-pkg==1.0\n")
     app.run("add", "demo", "--no-sync")
     lock = json.loads(app.records()["modules.lock.json"])
     artifact = installation_lock(lock)
@@ -902,9 +905,7 @@ def test_migrate_preserves_locked_artifacts_without_running_resolver(
                     },
                     "required_modules": [],
                     "requirements": str(app.modules / "demo/requirements.txt"),
-                    "requirements_hash": requirements_fingerprint(
-                        app.modules / "demo/requirements.txt"
-                    ),
+                    "requirements_hash": legacy_requirements_fingerprint(["left-pkg==1.0"]),
                 }
             },
         }

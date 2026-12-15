@@ -1,6 +1,6 @@
 """Module declarations and application lifecycle hooks."""
 
-from pathlib import Path
+from dataclasses import KW_ONLY, dataclass, field
 from typing import TypedDict
 
 
@@ -17,70 +17,41 @@ class ModuleStatus(TypedDict):
     message: str
 
 
-class BaseModule:
-    """Declarative module metadata and asynchronous runtime hooks.
+@dataclass(eq=False)
+class ModuleMetadata:
+    """Fields shared by module.yaml declarations and runtime instances.
 
-    Create exactly one initialized instance in a module's ``main.py``. Its name
-    identifies its registered Python package. Constructors declare metadata only;
-    defer business imports, event subscriptions and resource allocation to
-    ``startup``. Override ``health`` to report the module's runtime health.
-    ModuleManager owns source and Python dependency installation.
-
-    Attributes:
-        name: Module identifier used in dependency declarations and CLI commands.
-        version: Module version supplied by its author.
-        description: Human-readable purpose of the module.
-        required_modules: Module requirements such as "agent>=1.0,<2.0".
-        required_kernel: Kernel version constraint, default ">=3.0.0".
-        requirements_txt: Explicit requirements path, or None for automatic lookup.
-        author: Optional author attribution.
+    Name and version identify the module. required_modules contains Alira
+    identifiers with optional PEP 440 constraints. required_kernel constrains
+    the kernel version. requirements lists Python distribution requirements.
+    Description and contact fields are for module authors and consumers.
     """
 
-    _initialized: bool = False
+    name: str
+    version: str
+    _: KW_ONLY
+    description: str = ""
+    required_modules: list[str] = field(default_factory=list)
+    required_kernel: str = ">=3.0.0"
+    requirements: list[str] = field(default_factory=list)
+    author: str | None = None
+    email: str | None = None
+    repository: str | None = None
+    issue: str | None = None
 
-    def __init__(
-        self,
-        name: str,
-        version: str,
-        *,
-        description: str = "",
-        required_modules: list[str] | None = None,
-        required_kernel: str = ">=3.0.0",
-        requirements_txt: str | Path | None = None,
-        author: str | None = None,
-    ):
-        """Store metadata and mark the declaration initialized.
 
-        Args:
-            name: Module name, a valid Python identifier independent of the repository name.
-            version: Module version string.
-            description: Optional human-readable description.
-            required_kernel: PEP 440 kernel version constraint, default ">=3.0.0".
-                Validated during dependency resolution before any startup hook.
-            required_modules: Module names with optional PEP 440 version constraints.
-                None or an empty list means no prerequisites. A nonempty list is stored
-                by reference; callers should not mutate it while modules are running.
-            requirements_txt: Absolute path or path relative to this module's directory.
-                None selects ``requirements.txt`` beside ``main.py``; absence of that
-                default file means no Python requirements. An explicit missing file
-                fails when the manager resolves or loads the module.
-            author: Optional author attribution.
+class BaseModule(ModuleMetadata):
+    """Lifecycle hooks for one kernel-created module.
 
-        Notes:
-            This constructor performs no imports, dependency resolution or file I/O.
-            Metadata is validated by discovery and deployment boundaries. For static
-            CLI inspection, declare names, prerequisites and requirements paths as
-            literals or supported top-level constants; use a string for an explicit
-            requirements path in ``main.py``.
-        """
-        self.name = name
-        self.version = version
-        self.description = description
-        self.required_modules = [] if required_modules is None else required_modules
-        self.required_kernel = required_kernel
-        self.requirements_txt = requirements_txt
-        self.author = author
-        self._initialized = True
+    Define one subclass in main.py and inherit the metadata constructor. The
+    kernel reads module.yaml before importing entries and supplies its fields
+    as keyword arguments. No module-level instance is needed. For example,
+    BaseModule("demo", "1.0", requirements=["httpx>=0.28"]) creates a manual
+    instance without reading files, installing packages or starting services.
+
+    Put business imports, resource acquisition and subscriptions in startup.
+    Override shutdown to release them and health to report readiness.
+    """
 
     async def startup(self) -> None:
         """Acquire runtime resources and return once the module is ready.

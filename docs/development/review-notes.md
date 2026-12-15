@@ -70,26 +70,11 @@
 
 **实现位置与待修复要求。** [prepare_module_source](../../src/alira/kernel/module/sources/archive.py)首次以 shield 等待准备任务，捕获取消后改为无保护的 `gather(preparing, return_exceptions=True)`；第二次取消会取消这个等待及准备任务。`publish_source` 持有的 `TemporaryDirectory` 此时已可退出。修复应在重复取消下仍等待实际线程退出，再释放它使用的目录；只增加一次 shield 不能形成完整的完成保证。
 
-### P2：首次发现的声明校验失败后，修正源码仍会读到缓存中的错误对象
+## 历史问题
 
-**业务场景与触发条件。** 自定义宿主或开发工具调用 `manager.discover()`，某个入口可以完成 Python 导入，但声明不符合框架要求。例如，注册名称为 `example`，`main.py` 却创建了 `BaseModule("wrong", "1")`。宿主捕获错误，用户修正文件中的名称，再在同一进程、同一管理器上重试发现。类似风险也涉及入口导入完成后的其他声明校验失败；本次直接复现的是名称不一致。
-
-**实际行为与影响。** 第二次发现仍读到旧的 `module.name == "wrong"`，继续报告原错误，即使文件已修正并调用 `importlib.invalidate_caches()` 也没有效果。第一次失败尚未形成一次成功发现，这与已声明的“失败发现可以重试”语义不符。普通 CLI 失败退出后重新执行会创建新进程，因此本问题的直接影响范围是同进程重试，不能据此声称重新启动 CLI 也无法恢复，更不涉及已成功启动后的热重载支持。
-
-**复现证据。** 第一次写入可正常导入但名称错误的入口，确认 `discover()` 抛出 `ModuleLoadError`；随后将声明改为 `BaseModule("example", "1")`，失效导入查找缓存并重试，仍得到指向 `wrong` 的错误。对照入口在导入过程中直接抛出异常，修正后重试能够成功：Python 会移除导入未完成的入口，但不会自动移除已导入、随后才被框架拒绝的入口。
-
-**实现位置与待修复要求。** [ModuleRegistry.discover](../../src/alira/kernel/module/runtime/registry.py)先 `import_module`，再校验声明；失败路径只卸载本次 `ModuleFinder`，没有处理已缓存的无效入口。[ModuleFinder](../../src/alira/kernel/module/runtime/imports.py)的钩子释放和 `invalidate_caches()` 都不等于移除 `sys.modules` 中的对象。修复需要明确失败入口的导入对象归属和重试清理边界，保留此前有效注册，不能简单清空整个模块命名空间或顺带引入热重载。
+过去运行发现先导入入口，再校验实例名称。名称不匹配时，修正后在同一进程重试仍可能读到 Python 缓存的错误实例。当前 [模块目录](../../src/alira/kernel/module/discovery/catalog.py) 在导入前校验清单名称，修正清单后可重试。已导入的 Python 代码仍受导入缓存约束，修改实现代码后应重新启动进程。
 
 ## 已知限制
-
-### 本地制品路径按 uv 的命令工作目录解释
-
-模块可以位于不同仓库，联合解析仍使用一个命令工作目录。requirements 中的本地 wheel、`--find-links` 等制品路径需使用绝对路径；Alira 直接传递 requirements，不重写 uv 的输入语法。`-r` / `-c` 的本地文件包含按 requirements 文件位置解析。使用方式见[命令与依赖管理](../guides/commands.md#python-包的保留范围)。
-
-### requirements 文件嵌套包含最多 100 层
-
-[requirements_fingerprint](../../src/alira/kernel/module/dependencies/requirements.py)对本地 `-r` / `-c` 包含设置 100 层上限，根文件记为第 0 层。重复和循环引用的文件只处理一次。
-超限时抛出 `DependencyError`，指出上限、超限文件和根文件，并提示简化嵌套包含；CLI 按依赖错误报告，不输出递归栈溢出的 traceback。此限制针对文件包含深度，不限制同层文件数量或模块依赖图深度。
 
 ### 项目锁和模块锁未统一共享包版本
 

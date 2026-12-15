@@ -12,21 +12,27 @@ from alira._version import __version__
 from alira.kernel.comlink import ReqRespDTO, bus, get_result
 from alira.kernel.module import BaseModule
 from alira.kernel.module.discovery.catalog import ModuleSpec
-from alira.modules.agent.src.shared.events import AGENT_GENERATION_CREATE, GenerationCreateRequest
+from alira.modules.agent.src.shared.events import (
+    AGENT_GENERATION_CREATE,
+    GenerationCreateRequest,
+)
 from alira.modules.database.main import DatabaseModule
 from alira.modules.database.src import StoreManager
-from alira.modules.database.src.database_host import DatabaseHost
-from alira.modules.database.src import database_host as host_module
 from alira.modules.database.src.services.data import DataService
 
 
 @pytest.fixture
-async def store(tmp_path, monkeypatch):
+async def store(tmp_path, monkeypatch, module_manager_factory):
+    sources = module_manager_factory()
+    sources.discover(names=["database"])
+    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", sources)
+    from alira.modules.database.src import database_host as host_module
+
     manager = StoreManager(
         db_path=tmp_path / "store.sqlite3",
         cache_path=tmp_path / "cache.json",
     )
-    host = DatabaseHost(manager)
+    host = host_module.DatabaseHost(manager)
     monkeypatch.setattr(host_module, "DatabaseHost", lambda: host)
     try:
         yield manager
@@ -41,8 +47,9 @@ import threading
 from alira.kernel.lifespan import auto_init
 
 threads = set(threading.enumerate())
-from alira.modules.database.main import module
-from alira.modules.agent.main import module as agent
+from alira.kernel.module import module_manager
+modules = module_manager.discover(names=["agent"])
+module, agent = modules["database"], modules["agent"]
 assert module.name == "database"
 assert agent.required_modules == ["database"]
 assert module.required_modules == []
@@ -60,8 +67,8 @@ assert not any(name in sys.modules for name in ('sqlalchemy', 'my_llm', 'pydanti
     directory = Path(__file__).resolve().parents[3] / "src/alira/modules/database"
     spec = ModuleSpec.read(directory, name="database")
     assert spec.version == __version__
-    assert spec.requirements == directory / "requirements.txt"
-    assert spec.required_modules == ()
+    assert "aiosqlite>=0.21.0" in spec.requirements
+    assert spec.required_modules == []
 
 
 def test_shared_store_event_can_be_imported_without_business_implementations():
@@ -84,6 +91,7 @@ async def test_builtin_discovery_load_health_and_kernel_shutdown(
 ):
     manager = module_manager_factory()
     monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
+    manager.discover(names=["database"])
     core_lifecycle.register(manager)
     async with kernel_lifecycle.lifespan():
         assert "database" in manager.modules
@@ -120,7 +128,7 @@ async def test_failed_startup_cleans_partial_store_and_reports_unhealthy(
 
     monkeypatch.setattr(DataService, "start", fail_start)
     manager = module_manager_factory(tmp_path)
-    module = DatabaseModule()
+    module = DatabaseModule("database", "1")
     manager.register(module)
     try:
         await manager.load("database", verify_dependencies=False)

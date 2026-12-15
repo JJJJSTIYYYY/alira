@@ -411,29 +411,16 @@ def publish(name):
     assert bus.get_handler_meta(worker.process) is None
 
 
-def test_object_declarations_can_precede_module_discovery_and_retry(sources, tmp_path):
-    manager, _ = sources
-    namespace = {"bus": bus}
-    source = """
-@bus.subscriber
-class Worker:
-    @bus.handles('ready', module='publisher')
-    async def process(self, event):
-        pass
-worker = Worker()
-"""
-    exec(compile(source, str(tmp_path / "late" / "entry.py"), "exec"), namespace)
-    worker = namespace["worker"]
+def test_unowned_declaration_fails_at_import(sources, tmp_path):
     with pytest.raises(ModuleLoadError, match="No registered module owns"):
-        bus.handle(worker)
-    assert not bus.is_registered(worker.process)
-    manager.register(BaseModule("late", "1"))
-    bus.handle(worker)
-    assert bus.get_handler_meta(worker.process)["group"] == "late"
+        exec(compile(
+            "@bus.handles('ready', module='publisher')\nasync def process(self, event): pass",
+            str(tmp_path / "late" / "entry.py"), "exec",
+        ), {"bus": bus})
 
 
 @pytest.mark.parametrize("automatic", [False, True])
-async def test_object_inheritance_and_callbacks_survive_deferred_preparation(sources, automatic):
+async def test_object_inheritance_preserves_declaration_owners_and_callbacks(sources, automatic):
     _, load = sources
     seen = []
     parent = load("consumer", """

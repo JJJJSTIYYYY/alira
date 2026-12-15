@@ -7,9 +7,9 @@
 
 ## 内置模块生命周期
 
-[`main.py`](../../src/alira/modules/database/main.py)声明内置 `DatabaseModule`，版本跟随 Alira，
-Python 依赖由同目录的 `requirements.txt` 声明。源码属于 Alira 主仓库，不需要独立 Git 仓库。
-入口导入只创建模块声明，不导入存储实现、读取模块配置或启动线程。
+[`module.yaml`](../../src/alira/modules/database/module.yaml) 声明数据库模块的版本和 Python 依赖。
+[`main.py`](../../src/alira/modules/database/main.py) 定义 `DatabaseModule`，内核在导入后创建实例。
+入口导入不加载存储实现、读取模块配置或启动线程。
 
 `DatabaseHost` 通过 `@bus.subscriber` / `@bus.handles` 声明对象订阅，构造时不登记。
 事件模式按来源模块补齐前缀，订阅组按声明源码的模块归属自动设置。

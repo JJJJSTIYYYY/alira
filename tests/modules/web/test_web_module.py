@@ -37,10 +37,9 @@ async def test_web_module_serves_health_and_stops_with_core(
     core_lifecycle.register(manager)
     # Requirements are already provided by the test environment. Package
     # installation is exercised against a separate environment in kernel tests.
-    monkeypatch.setattr(manager._registry, "requirements_path", lambda name: None)
     async with kernel_lifecycle.lifespan():
         assert not manager.loaded
-        await manager.load("web")
+        await manager.load("web", verify_dependencies=False)
         assert manager.loaded == {"web"}
         web = manager.modules["web"]._runtime
         serving = web.task
@@ -64,7 +63,7 @@ async def test_failed_web_bind_does_not_leave_resources_or_package_claims(
         port = occupied.getsockname()[1]
         monkeypatch.setattr(runtime, "BASE_URL", f"http://127.0.0.1:{port}")
         manager = module_manager_factory(tmp_path)
-        module = WebModule()
+        module = WebModule("web", "1")
         manager.register(module)
         await manager.load()
         assert "Web server startup failed" in capsys.readouterr().err
@@ -91,8 +90,6 @@ async def test_process_signals_stop_web_before_core(tmp_path, exit_signal):
         "from alira import main\n"
         "from alira.modules.web.src import runtime\n"
         f"runtime.BASE_URL = 'http://127.0.0.1:{port}'\n"
-        "from alira.kernel.module import module_manager\n"
-        "module_manager._registry.requirements_path = lambda name: None\n"
         "main.main(['run', 'web', '--no-sync'])\n"
     )
     process = await asyncio.to_thread(

@@ -18,7 +18,7 @@ from tests.kernel.module.dependencies.test_uv import installed, wheel
 
 @pytest.fixture
 def deployment_cli(environment):
-    root, wheelhouse, site = environment
+    root, _, site = environment
     modules = root / "cli_modules"
     demo = modules / "demo"
     demo.mkdir(parents=True)
@@ -26,8 +26,8 @@ def deployment_cli(environment):
     (demo / "__init__.py").touch()
     (demo / "src").mkdir()
     (demo / "src/__init__.py").touch()
-    (demo / "requirements.txt").write_text(
-        f"--no-index\n--find-links {wheelhouse}\nleft-pkg==1.0\n"
+    (demo / "module.yaml").write_text(
+        "name: demo\nversion: '1.0'\nrequirements: [left-pkg==1.0]\n"
     )
     (demo / "main.py").write_text(
         "from pathlib import Path\n"
@@ -39,7 +39,6 @@ def deployment_cli(environment):
         f"        Path({str(root / 'ready')!r}).write_text('ready')\n"
         "    async def shutdown(self):\n"
         f"        Path({str(root / 'stopped')!r}).write_text('stopped')\n"
-        "module = Demo('demo', '1.0')\n"
     )
     (root / "config.yaml").write_text(
         json.dumps(
@@ -135,20 +134,14 @@ async def test_cli_deployment_and_removal_survive_process_restarts(deployment_cl
     assert json.loads(ledger.read_text())["modules"] == {}
 
 
-def test_cli_reports_excessive_requirements_nesting_without_a_traceback(deployment_cli):
+def test_cli_reports_invalid_requirement_without_a_traceback(deployment_cli):
     root, site, script = deployment_cli
-    module = root / "cli_modules/demo"
-    (module / "requirements.txt").write_text("-r 0.txt\n")
-    for index in range(101):
-        (module / f"{index}.txt").write_text(
-            f"-r {index + 1}.txt\n" if index < 100 else "left-pkg==1.0\n"
-        )
-
+    manifest = root / "cli_modules/demo/module.yaml"
+    manifest.write_text("name: demo\nversion: '1'\nrequirements: ['-r deps.txt']")
     result = run_cli(root, script, "add", "demo")
     assert result.returncode == 1
-    assert "Requirements include nesting exceeds 100 levels" in result.stderr
-    assert str(module / "100.txt") in result.stderr
-    assert "Flatten nested" in result.stderr
+    assert "Invalid Python requirement" in result.stderr
+    assert str(manifest) in result.stderr
     assert "Traceback" not in result.stderr
     assert "RecursionError" not in result.stderr
     assert not (root / "state/modules.json").exists()
@@ -180,8 +173,8 @@ async def test_sync_and_list_use_only_registered_modules(
     pending = modules / "pending"
     pending.mkdir()
     (pending / "main.py").write_text("# Pending declaration\n")
-    (pending / "requirements.txt").write_text(
-        f"--no-index\n--find-links {root / 'wheels'}\nleaf-pkg==1.0\n"
+    (pending / "module.yaml").write_text(
+        "name: pending\nversion: 0.0.0\nrequirements: [leaf-pkg==1.0]\n"
     )
     no_installer = os.environ | {"PATH": str(root / "no-executables")}
     listed = run_cli(root, script, "list", env=no_installer)

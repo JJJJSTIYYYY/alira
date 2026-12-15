@@ -9,8 +9,6 @@ import pytest
 
 from alira.kernel.comlink import ReqRespDTO, bus, get_request, get_result
 from alira.modules.agent.main import AgentModule
-from alira.modules.agent.src import agent_host as host_module
-from alira.modules.agent.src.agent_host import AgentHost
 from alira.modules.agent.src.shared.events import (
     AGENT_GENERATION_CREATE,
     GenerationCreateRequest,
@@ -18,13 +16,14 @@ from alira.modules.agent.src.shared.events import (
 from alira.modules.agent.src.shared.model.generation import Generation
 from alira.modules.agent.src.shared.model.identity import key
 
-
 pytestmark = pytest.mark.usefixtures("agent_sources")
 
 
 @pytest.fixture
 async def host(agent_module, monkeypatch):
-    instance = AgentHost._new_for_tests()
+    from alira.modules.agent.src import agent_host as host_module
+
+    instance = host_module.AgentHost._new_for_tests()
     monkeypatch.setattr(host_module, "AgentHost", lambda: instance)
     yield instance
     await agent_module.shutdown()
@@ -32,7 +31,7 @@ async def host(agent_module, monkeypatch):
 
 @pytest.fixture
 def agent_module():
-    return AgentModule()
+    return AgentModule("agent", "1")
 
 
 def test_import_does_not_register_handlers_or_load_inactive_loop():
@@ -40,6 +39,8 @@ def test_import_does_not_register_handlers_or_load_inactive_loop():
 import sys
 from alira.kernel.comlink import bus
 assert not bus.get_event_runtime_status().initialized
+from alira.kernel.module import module_manager
+module_manager.discover(names=["agent"])
 from alira.modules.agent.src.agent_host import AgentHost
 from alira.modules.agent.src.core import context, loop
 from alira.modules.agent.src.core.bot import AliraBot

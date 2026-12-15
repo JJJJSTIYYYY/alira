@@ -20,7 +20,7 @@ from packaging.version import Version
 from alira._version import __version__
 from alira.kernel.module.dependencies.ledger import DependencyLedger, inputs_hash
 from alira.kernel.module.dependencies.requirements import (
-    requirements_fingerprint,
+    legacy_requirements_fingerprint,
     requirements_hash,
 )
 from alira.kernel.module.dependencies.types import (
@@ -232,7 +232,7 @@ class ModuleDependencies:
     """Resolve declarations and install authoritative locks into the current interpreter.
 
     Resolution has no persistent or environment effects. Installation consumes only
-    a lock, never requirements files. The manager owns declaration updates, file
+    a lock, never module manifests. The manager owns declaration updates, file
     locking and rollback; partial package installations converge on a later sync.
     """
 
@@ -292,18 +292,18 @@ class ModuleDependencies:
             for name, modules in owners.items()
         }
 
-    def verify(self, name: str, path: Path | None, installed: dict[str, str]) -> None:
+    def verify(self, name: str, requirements: list[str], installed: dict[str, str]) -> None:
         """Check a loaded module's locked requirements and package versions offline.
 
         Call ``restore`` first. Missing or changed declarations and missing packages
         raise DependencyError with the owning module and a concrete sync command.
-        Modules without a requirements file need no Python-package deployment.
+        Modules without requirements need no Python-package deployment.
         """
-        if path is None:
+        if not requirements:
             return
         if name not in self.claims or self.requirement_hashes[
             name
-        ] != requirements_hash(path):
+        ] != requirements_hash(requirements):
             raise DependencyError(
                 "dependencies are not deployed or requirements changed",
                 module=name,
@@ -528,7 +528,7 @@ class ModuleDependencies:
                 record = records[name]
                 if (
                     record.get("requirements_hash")
-                    != requirements_fingerprint(spec.requirements)
+                    != legacy_requirements_fingerprint(spec.requirements)
                     or ("version" in record and record["version"] != spec.version)
                     or (
                         "required_modules" in record

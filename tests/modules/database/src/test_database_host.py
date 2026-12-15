@@ -5,14 +5,17 @@ from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 
+import apixis
 import pytest
 
 from alira.kernel.comlink import (
-    ReqRespDTO, bus, get_request, get_result, set_request,
+    ReqRespDTO,
+    bus,
+    get_request,
+    get_result,
+    set_request,
 )
 from alira.kernel.module import BaseModule
-from alira.modules.database.main import DatabaseModule
-from alira.modules.database.src import database_host as host_module
 from alira.modules.agent.src.helper.message_helper import save_messages
 from alira.modules.agent.src.manager.generation_manager import GenerationManager
 from alira.modules.agent.src.shared.model.message import (
@@ -20,9 +23,12 @@ from alira.modules.agent.src.shared.model.message import (
     AliraUserMessage,
     TextContent,
 )
-from alira.modules.database.src.database_host import DatabaseHost
+from alira.modules.database.main import DatabaseModule
 from alira.modules.database.src.manager import StoreManager
-from alira.modules.database.src.shared.events import DATABASE_QUERY, DatabaseQueryRequest
+from alira.modules.database.src.shared.events import (
+    DATABASE_QUERY,
+    DatabaseQueryRequest,
+)
 from alira.modules.tool.src.mcp.mcp_tool_manager import MCPToolManager
 from alira.shared.type import ModuleNotLoadedError
 
@@ -42,7 +48,9 @@ async def host(tmp_path, database_module, monkeypatch):
     store = StoreManager(
         db_path=tmp_path / "host.sqlite3", cache_path=tmp_path / "cache.json",
     )
-    host = DatabaseHost(store)
+    from alira.modules.database.src import database_host as host_module
+
+    host = host_module.DatabaseHost(store)
     monkeypatch.setattr(host_module, "DatabaseHost", lambda: host)
     try:
         yield host
@@ -64,7 +72,7 @@ async def query(action, payload):
 
 @pytest.fixture
 def database_module():
-    return DatabaseModule()
+    return DatabaseModule("database", "1")
 
 
 @pytest.fixture
@@ -219,12 +227,10 @@ async def test_registration_failure_preserves_other_handlers_and_closes_store(
     async def existing(event):
         pass
 
-    # Emulate an existing registration owned by database, rather than caller.
-    source = Path(__file__).resolve().parents[4] / "src/alira/modules/database/main.py"
-    exec(compile(
-        "bus.subscribe('collision', module='*', name='context.save.messages', exist_ok=False)(existing)",
-        str(source), "exec",
-    ), {"bus": bus, "existing": existing})
+    apixis.subscribe(
+        "*.collision", name="database.context.save.messages", group="database", exist_ok=False,
+    )(existing)
+
     def fail_registration(target):
         assert target is host
         assert host._store.is_running
@@ -291,11 +297,13 @@ async def test_stopping_one_database_module_preserves_another_host(
     host, database_module, tmp_path, monkeypatch,
 ):
     await database_module.startup()
-    other = DatabaseHost(StoreManager(
+    from alira.modules.database.src import database_host as host_module
+
+    other = type(host)(StoreManager(
         db_path=tmp_path / "other.sqlite3", cache_path=tmp_path / "other.json",
     ))
     monkeypatch.setattr(host_module, "DatabaseHost", lambda: other)
-    other_module = DatabaseModule()
+    other_module = DatabaseModule("database", "1")
     try:
         await other_module.startup()
         await database_module.shutdown()

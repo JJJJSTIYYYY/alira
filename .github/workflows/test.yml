@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies
         run: |
           uv sync --locked --python 3.12
-          uv pip install --python .venv/bin/python -r tests/requirements.txt
+          .venv/bin/python scripts/install_test_dependencies.py
 
       - name: Run pytest
         run: uv run --no-sync pytest

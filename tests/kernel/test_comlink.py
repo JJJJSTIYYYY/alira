@@ -493,38 +493,22 @@ def test_comlink_validates_extension_point_and_async_function():
         method_comlink("both")(lambda: None)
 
 
-async def test_comlink_can_bind_after_registration(module_manager_factory, monkeypatch):
-    directory = Path(__file__).resolve().parent
-    manager = module_manager_factory(directory.parent)
-    monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
-
-    @method_comlink("both")
-    async def operation():
-        return "ready"
-
-    with pytest.raises(ModuleLoadError, match="No registered module owns"):
-        await operation()
-    manager.register(BaseModule(directory.name, "1"))
-    assert await operation() == "ready"
-
-
-async def test_comlink_rejects_unowned_source_before_dispatch(tmp_path, monkeypatch):
+def test_comlink_rejects_unowned_source_at_decoration(tmp_path, monkeypatch):
     namespace = {"__name__": "alira.modules.kernel.fake"}
-    exec(
-        compile(
-            "from alira.kernel.comlink import method_comlink\n"
-            "@method_comlink('entry')\n"
-            "async def operation():\n"
-            "    raise AssertionError('unowned function was called')\n",
-            str(tmp_path / "outside.py"),
-            "exec",
-        ),
-        namespace,
-    )
     dispatch = AsyncMock()
     monkeypatch.setattr("alira.kernel.comlink.decorator.bus._post_and_wait", dispatch)
     with pytest.raises(ModuleLoadError, match="No registered module owns"):
-        await namespace["operation"]()
+        exec(
+            compile(
+                "from alira.kernel.comlink import method_comlink\n"
+                "@method_comlink('entry')\n"
+                "async def operation():\n"
+                "    raise AssertionError('unowned function was called')\n",
+                str(tmp_path / "outside.py"),
+                "exec",
+            ),
+            namespace,
+        )
     dispatch.assert_not_awaited()
 
 

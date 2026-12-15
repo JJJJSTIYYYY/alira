@@ -13,6 +13,7 @@ import pytest
     "alira.shared.logger", "alira.shared.type", "alira.shared.computer", "alira.kernel.module",
     "alira.kernel.comlink", "alira.kernel.comlink.bus", "alira.kernel.comlink.event",
     "alira.kernel.module.discovery.catalog", "alira.kernel.module.discovery.resolution",
+    "alira.kernel.module.manifest",
     "alira.kernel.module.runtime.registry", "alira.kernel.module.runtime.lifecycle",
     "alira.kernel.module.sources.archive", "alira.kernel.module.sources.package",
     "alira.kernel.module.sources.scaffold", "alira.kernel.module.dependencies.deployment",

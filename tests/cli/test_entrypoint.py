@@ -31,7 +31,7 @@ def application(tmp_path, monkeypatch, module_manager_factory, auto_init_factory
     manager.register(Module("base"))
     manager.register(Module("child", required_modules=["base"]))
     manager.register(
-        Module("inactive", required_modules=["missing"], requirements_txt="missing.txt")
+        Module("inactive", required_modules=["missing"], requirements=["missing-package"])
     )
 
     async def start_core():
@@ -398,9 +398,9 @@ async def test_run_prepares_environment_before_discovery_and_startup(
     manager, calls, _ = application
     prepare = AsyncMock()
     monkeypatch.setattr(manager, "prepare_run", prepare)
-    discover = manager.discover
+    discover = Mock(return_value=manager.modules)
 
-    def discover_after_preparation(**_):
+    def discover_after_preparation(**kwargs):
         prepare.assert_awaited_once_with(
             "child",
             no_sync="--no-sync" in options,
@@ -408,12 +408,13 @@ async def test_run_prepares_environment_before_discovery_and_startup(
             frozen="--frozen" in options,
             force_sync="--sync" in options,
         )
-        return discover()
+        return discover(**kwargs)
 
     monkeypatch.setattr(manager, "discover", discover_after_preparation)
     task = asyncio.create_task(cli.run(["run", "child", *options]))
     try:
         await asyncio.wait_for(manager.modules["child"].ready.wait(), 2)
+        discover.assert_called_once_with(names=["child"], frozen="--frozen" in options)
         assert calls == ["core:start", "start:base", "start:child"]
     finally:
         task.cancel()
@@ -452,13 +453,13 @@ async def test_help_does_not_import_or_initialize_unavailable_entries(
 
 
 async def test_run_rejects_unavailable_source_before_kernel_start(
-    application, monkeypatch, capsys
+    application, capsys
 ):
     manager, calls, _ = application
     directory = manager.modules_dir / "empty_entry"
     directory.mkdir(parents=True)
     (directory / "main.py").touch()
-    monkeypatch.setattr(manager, "discover", lambda: manager.modules)
+    (directory / "module.yaml").write_text("name: empty_entry\nversion: '1'\n")
     with pytest.raises(SystemExit) as caught:
         await cli.run(["run", "empty_entry", "--no-sync"])
     assert caught.value.code == 2
@@ -495,8 +496,9 @@ def test_discovery_load_error_has_clean_nonzero_cli_exit(
     (folder / "__init__.py").touch()
     (folder / "main.py").write_text(
         "from alira.kernel.module import BaseModule\n"
-        "module = BaseModule('other', '1')\n"
+        "class Module(BaseModule): pass\n"
     )
+    (folder / "module.yaml").write_text("name: other\nversion: '1'")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(
         cli, "module_manager", module_manager_factory(root, package=package)
@@ -548,7 +550,6 @@ async def test_list_reads_installed_versions_without_sources_or_dependency_check
                     "version": version,
                     "source": {"type": "directory", "path": str(tmp_path / name)},
                     "required-modules": [],
-                    "requirements": None,
                     "requirements-hash": None,
                 }
                 for name, version in (("beta", "2.0"), ("alpha", "1.2.3"))

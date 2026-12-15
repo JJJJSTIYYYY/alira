@@ -1,7 +1,7 @@
 """Check distribution metadata and packaged sources without importing the application."""
 
-import subprocess
 import shutil
+import subprocess
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -121,6 +121,10 @@ def test_wheel_contains_python_sources(tmp_path):
         path.relative_to(tmp_path / "src").as_posix()
         for path in (tmp_path / "src/alira").rglob("*.py")
     }
+    required.update(
+        path.relative_to(tmp_path / "src").as_posix()
+        for path in (tmp_path / "src/alira/modules").glob("*/module.yaml")
+    )
     built = subprocess.run(
         [sys.executable, "-c",
          "from setuptools.build_meta import build_wheel; build_wheel('dist')"],

@@ -1,14 +1,16 @@
-"""Module declarations, discovery, requirement paths and dependency graphs."""
+"""Module source ownership, entry construction and dependency graphs."""
 
 import importlib
 import os
 from collections.abc import Collection, Mapping
+from dataclasses import fields
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
 
-from alira.kernel.module.base_module import BaseModule
+from alira.kernel.module.base_module import BaseModule, ModuleMetadata
 from alira.kernel.module.dependencies.types import DependencyError, ModuleLoadError
+from alira.kernel.module.discovery.catalog import ModuleCatalog
 from alira.kernel.module.discovery.resolution import resolve_module_graph
 from alira.kernel.module.runtime.imports import ModuleFinder
 
@@ -17,11 +19,11 @@ class ModuleRegistry:
     """Own runtime declarations and discovery metadata without starting modules.
 
     Attributes:
-        directory: Root used for runtime entry lookup and default requirements.
+        directory: Root used for runtime manifest and entry lookup.
         package: Import prefix corresponding to the source root.
         modules: Registered names mapped to initialized BaseModule objects.
         directories: Registered names mapped to their actual source directories.
-        unavailable: Entries lacking initialized instances on the last discovery.
+        unavailable: Entries without a lifecycle class on the last discovery.
     """
 
     def __init__(self, directory: Path, package: str):
@@ -57,7 +59,7 @@ class ModuleRegistry:
             A new registration or source location clears this registry's bounded
             path-to-module LRU so cached parent ownership cannot hide a nested module.
         """
-        if not isinstance(module, BaseModule) or not module._initialized:
+        if not isinstance(module, BaseModule) or not hasattr(module, "version"):
             raise ModuleLoadError(
                 "Module declarations must be initialized BaseModule instances"
             )
@@ -98,85 +100,70 @@ class ModuleRegistry:
             raise ModuleLoadError(f"No registered module owns source file: {source}")
         return owner[0]
 
-    def discover(self, locations: Mapping[str, Path]) -> Mapping[str, BaseModule]:
-        """Import registered main entries once in name order and retain instances.
+    def discover(
+        self, locations: Mapping[str, Path], names: Collection[str] | None = None,
+    ) -> Mapping[str, BaseModule]:
+        """Read the selected manifests before importing any lifecycle classes.
 
-        Args:
-            locations: Module names mapped to absolute source directories. All
-                packages are exposed before importing entries, so shared contracts
-                can be imported across independently located repositories.
-
-        Returns:
-            Mutable registry mapping. Entries without instances populate unavailable.
-            After successful discovery, later calls return the existing mapping
-            without scanning or importing entries again.
-
-        Raises:
-            ModuleLoadError: Ambiguous instances, duplicate names or directory mismatch.
-            Exception: Original entry import failure. Earlier registrations may remain.
-
-        Notes:
-            Does not resolve module dependencies or start services. Failed discovery
-            can be retried; earlier registrations are retained. Configure the source
-            directory and package before the first successful discovery.
+        None selects every source, an empty selection imports nothing. All
+        selected directories are visible to decorators before the first import.
+        Entry modules define a single local BaseModule subclass. An empty entry
+        is unavailable. Import or construction failure rolls back pending
+        ownership and releases the finder so discovery can be retried.
         """
         if self.discovered:
             return self.modules
-        self.unavailable.clear()
-        if locations:
-            importlib.import_module(self.package)
+        selected = locations.keys() if names is None else names
+        unknown = set(selected) - locations.keys() - self.modules.keys()
+        if unknown:
+            name = min(unknown)
+            raise ModuleLoadError(f"Unknown module: {name}", module=name)
+        catalog = ModuleCatalog(self.directory, locations)
+        try:
+            specs = catalog.select(selected, registered=self.modules)
+        except DependencyError as exc:
+            raise ModuleLoadError(str(exc)) from exc
+        if specs:
+            roots = {name: spec.directory for name, spec in specs.items()}
             finder = ModuleFinder(self.package, locations)
             finder.install()
-            importlib.invalidate_caches()
+            self.directories.update(roots)
+            self._source_module_index.cache_clear()
+            instances = {}
+            unavailable = set()
             try:
-                for name, directory in sorted(locations.items()):
-                    path = directory / "main.py"
-                    if not path.is_file():
-                        raise ModuleLoadError(
-                            f"Module source is missing: {name}: {directory}"
-                        )
-                    declaration = importlib.import_module(f"{self.package}.{name}.main")
-                    module = self.module_instance(declaration, path)
-                    if module is None:
-                        self.unavailable.add(name)
+                importlib.invalidate_caches()
+                for name, spec in specs.items():
+                    entry = importlib.import_module(f"{self.package}.{name}.main")
+                    module_type = self.module_class(entry)
+                    if module_type is None:
+                        unavailable.add(name)
                         continue
-                    if module.name != name:
-                        raise ModuleLoadError(
-                            f"Module name {module.name!r} does not match "
-                            f"registered name {name!r}"
-                        )
-                    self.register(module, directory=path.parent)
+                    instances[name] = module_type(**{
+                        item.name: getattr(spec, item.name) for item in fields(ModuleMetadata)
+                    })
             except BaseException:
                 finder.uninstall()
+                for name in roots:
+                    del self.directories[name]
+                self._source_module_index.cache_clear()
                 raise
+            self.modules.update(instances)
+            self.unavailable = unavailable
         self.discovered = True
         return self.modules
 
     @staticmethod
-    def module_instance(declaration: ModuleType, path: Path) -> BaseModule | None:
-        """Find exactly one distinct initialized instance exported by an entry.
-
-        Args:
-            declaration: Imported module whose globals are inspected.
-            path: Entry path used for diagnostic errors.
-
-        Returns:
-            BaseModule instance, or None if absent. Multiple aliases of the same
-            instance count once; uninitialized instances and classes are ignored.
-
-        Raises:
-            ModuleLoadError: More than one distinct initialized instance is exported.
-        """
-        instances = {
-            id(value): value
-            for value in vars(declaration).values()
-            if isinstance(value, BaseModule) and value._initialized
+    def module_class(entry: ModuleType) -> type[BaseModule] | None:
+        """Find the lifecycle class defined here, ignoring imports and aliases."""
+        classes = {
+            value for value in vars(entry).values()
+            if isinstance(value, type) and value.__module__ == entry.__name__
+            and issubclass(value, BaseModule)
         }
-        if len(instances) > 1:
-            raise ModuleLoadError(
-                f"{path} must declare exactly one initialized BaseModule instance"
-            )
-        return next(iter(instances.values()), None)
+        if len(classes) > 1:
+            raise ModuleLoadError(f"{entry.__file__} must define exactly one BaseModule subclass")
+        return next(iter(classes), None)
 
     def graph(self, names: Collection[str]) -> dict[str, set[str]]:
         """Validate and return the prerequisite closure of registered names.
@@ -206,31 +193,3 @@ class ModuleRegistry:
             raise
         except DependencyError as exc:
             raise ModuleLoadError(str(exc)) from exc
-
-    def requirements_path(self, name: str) -> Path | None:
-        """Resolve a registered module's explicit or default requirements file.
-
-        Args:
-            name: Name already present in modules and directories.
-
-        Returns:
-            Resolved existing file path, or None if the default requirements.txt is absent.
-            Explicit relative paths are based on the owning module's directory.
-
-        Raises:
-            FileNotFoundError: An explicit requirements path is not an existing file.
-            KeyError: The caller supplied an unregistered name.
-        """
-        declared = self.modules[name].requirements_txt
-        path = (
-            self.directories[name] / declared
-            if declared is not None
-            else self.directories[name] / "requirements.txt"
-        ).resolve()
-        if path.is_file():
-            return path
-        if declared is not None:
-            raise FileNotFoundError(
-                f"Module {name}: requirements file not found: {path}"
-            )
-        return None

@@ -133,10 +133,6 @@ class DependencyLedger:
                     raise TypeError("required-modules must be a list")
                 for requirement in record["required-modules"]:
                     parse_module_requirement(requirement)
-                if record["requirements"] is not None and not isinstance(
-                    record["requirements"], str
-                ):
-                    raise ValueError("invalid requirements path")
                 fingerprint = record["requirements-hash"]
                 if fingerprint is not None and not isinstance(fingerprint, str):
                     raise ValueError("invalid requirements fingerprint")

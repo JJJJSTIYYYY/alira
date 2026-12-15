@@ -16,11 +16,11 @@ uv pip install --python .venv/bin/python setuptools 'pydantic>=2,<3'
 ## 全量测试
 
 ```bash
-uv pip install --python .venv/bin/python -r tests/requirements.txt
+.venv/bin/python scripts/install_test_dependencies.py
 .venv/bin/python -m pytest -q
 ```
 
-先完成上述项目同步。依赖清单包含业务测试依赖与构建测试使用的 setuptools。CI 使用同一清单准备环境，并通过 `uv run --no-sync pytest` 执行，避免再次同步移除测试依赖。
+先完成上述项目同步。脚本从内置模块的 `module.yaml` 读取业务依赖，并安装构建测试使用的 setuptools。CI 使用同一脚本准备环境，并通过 `uv run --no-sync pytest` 执行，避免再次同步移除测试依赖。
 全量测试包含业务模块和集成用例；部分外部服务用例依据环境变量跳过。
 
 ## 指定文件或用例

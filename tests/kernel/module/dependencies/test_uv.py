@@ -77,6 +77,8 @@ def environment(tmp_path, monkeypatch):
         f"#!{sys.executable}\n"
         "import os, sys\n"
         "arguments = sys.argv[1:]\n"
+        "if arguments[:2] == ['pip', 'compile']:\n"
+        f"    arguments.extend(['--no-index', '--find-links', {str(tmp_path / 'wheels')!r}])\n"
         f"arguments[arguments.index('--python') + 1] = {str(interpreter)!r}\n"
         f"os.execv({uv!r}, [{uv!r}, *arguments])\n"
     )
@@ -100,15 +102,13 @@ def environment(tmp_path, monkeypatch):
 def add_module(manager, wheelhouse, name, requirements):
     directory = manager.modules_dir / name
     directory.mkdir()
-    (directory / "requirements.txt").write_text(
-        f"--no-index\n--find-links {wheelhouse}\n" + requirements + "\n"
+    (directory / "module.yaml").write_text(
+        f"name: {name}\nversion: '1.0'\nrequirements: {requirements.splitlines()!r}\n"
     )
     (directory / "src").mkdir()
-    (directory / "main.py").write_text(
-        "from alira.kernel.module import BaseModule\n"
-        f"module = BaseModule({name!r}, '1.0')\n"
-    )
+    (directory / "main.py").touch()
     module = Service(name)
+    module.requirements = requirements.splitlines()
     manager.register(module)
     return module
 
@@ -124,20 +124,17 @@ def installed(site):
 async def test_external_repository_installs_without_a_builtin_directory(
     environment, module_manager_factory, builtin_exists
 ):
-    root, packages, site = environment
+    root, _, site = environment
     builtin = root / "optional/builtins"
     if builtin_exists:
         builtin.mkdir(parents=True)
     manager = module_manager_factory(builtin)
     repository = root / "external"
     (repository / "src").mkdir(parents=True)
-    (repository / "main.py").write_text(
-        "from alira.kernel.module import BaseModule\nmodule = BaseModule('example', '1')\n"
+    (repository / "main.py").touch()
+    (repository / "module.yaml").write_text(
+        "name: example\nversion: '1'\nrequirements: [left-pkg==1.0]\n"
     )
-    (repository / "requirements.txt").write_text(
-        f"--no-index\n--find-links {packages}\nleft-pkg==1.0\n"
-    )
-
     await manager.add(str(repository))
 
     assert installed(site) == {"left-pkg": "1.0", "shared-pkg": "2.0"}
@@ -191,7 +188,7 @@ async def test_conflicting_versions_fail_before_environment_or_startup_changes(
     assert installed(site) == {}
 
 
-async def test_includes_constraints_extras_markers_and_reference_counts(
+async def test_inline_extras_markers_and_reference_counts(
     environment, module_manager_factory
 ):
     root, packages, site = environment
@@ -200,10 +197,8 @@ async def test_includes_constraints_extras_markers_and_reference_counts(
         manager,
         packages,
         "extra",
-        '-r included.txt\n-c constraints.txt\nmissing-pkg; python_version < "2"',
+        'extra-pkg[feature]==1.0\nmissing-pkg; python_version < "2"',
     )
-    (root / "extra" / "included.txt").write_text("extra-pkg[feature]\n")
-    (root / "extra" / "constraints.txt").write_text("extra-pkg==1.0\n")
     add_module(manager, packages, "leaf", "leaf-pkg")
     await manager.add("extra", "leaf")
     await manager.load()
@@ -380,10 +375,12 @@ async def test_real_resolver_upgrades_managed_packages_after_restart(
     second = ModuleManager._new_for_tests()
     second.modules_dir = root
     second._dependencies.ledger = type(first._dependencies.ledger)(state_dir)
-    second.register(Service("a"))
+    module = Service("a")
+    module.requirements = ["shared-pkg>=2.0"]
+    second.register(module)
     assert second.deployments == {"a"}
-    (root / "a/requirements.txt").write_text(
-        f"--no-index\n--find-links {packages}\nshared-pkg>=2.0\n"
+    (root / "a/module.yaml").write_text(
+        "name: a\nversion: '1.0'\nrequirements: [shared-pkg>=2.0]\n"
     )
     await second.add("a")
     assert installed(site) == {"shared-pkg": "2.0"}
@@ -432,11 +429,6 @@ async def test_per_module_resolution_failure_preserves_uv_error_details(
     uv_code = importlib.import_module("alira.kernel.module.dependencies.uv")
     work = tmp_path / "work"
     work.mkdir()
-    left = tmp_path / "left.txt"
-    right = tmp_path / "right.txt"
-    left.touch()
-    right.touch()
-
     async def compile(files, constraints, directory, cwd):
         if directory.name == "combined":
             return ModuleRequirements(None, {})
@@ -444,7 +436,7 @@ async def test_per_module_resolution_failure_preserves_uv_error_details(
 
     monkeypatch.setattr(uv_code, "_compile", compile)
     with pytest.raises(DependencyError, match="detailed uv error"):
-        await resolve_requirements({"left": left, "right": right}, {}, work, tmp_path)
+        await resolve_requirements({"left": ["left"], "right": ["right"]}, {}, work, tmp_path)
 
 
 async def test_lock_preferences_survive_loosened_constraints_but_allow_required_upgrade(
@@ -454,11 +446,11 @@ async def test_lock_preferences_survive_loosened_constraints_but_allow_required_
     manager = module_manager_factory(root)
     add_module(manager, packages, "selected", "shared-pkg<2")
     await manager.add("selected", no_sync=True)
-    path = root / "selected" / "requirements.txt"
-    path.write_text(f"--no-index\n--find-links {packages}\nshared-pkg>=1\n")
+    path = root / "selected" / "module.yaml"
+    path.write_text("name: selected\nversion: '1.0'\nrequirements: [shared-pkg>=1]\n")
     await manager.add("selected")
     assert installed(site) == {"shared-pkg": "1.0"}
-    path.write_text(f"--no-index\n--find-links {packages}\nshared-pkg>=2\n")
+    path.write_text("name: selected\nversion: '1.0'\nrequirements: [shared-pkg>=2]\n")
     await manager.add("selected")
     assert installed(site) == {"shared-pkg": "2.0"}
 

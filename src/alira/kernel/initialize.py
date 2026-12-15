@@ -31,8 +31,8 @@ async def lifespan():
     """Enter the kernel service lifecycle and guarantee a stop attempt on exit.
 
     Yields:
-        None after registered service starts finish. Modules are discovered by
-        ModuleManager.start but are not loaded until ModuleManager.load is called.
+        None after registered service starts finish. ModuleManager.load starts
+        the selected modules after kernel startup.
 
     Raises:
         Exception: A kernel service failed to start, logged before propagation.

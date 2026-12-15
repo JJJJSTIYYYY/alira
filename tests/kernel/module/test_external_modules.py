@@ -34,7 +34,10 @@ def repository(path, name, *, required=()):
     (path / "src/shared/events.py").write_text(f'EVENT = "{name}.ready"\n')
     (path / "main.py").write_text(
         "from alira.kernel.module import BaseModule\n"
-        f"module = BaseModule({name!r}, '1.0', required_modules={list(required)!r})\n"
+        "class Module(BaseModule): pass\n"
+    )
+    (path / "module.yaml").write_text(
+        f"name: {name!r}\nversion: '1.0'\nrequired_modules: {list(required)!r}\n"
     )
     return path
 
@@ -69,30 +72,82 @@ async def test_separate_repositories_load_relative_and_shared_imports_after_rest
     worker = importlib.import_module(f"{manager.package}.consumer.src.worker")
     assert worker.EVENT == "provider.changed"
     assert worker.OWN_EVENT == "consumer.ready"
-    assert restarted._registry.requirements_path("consumer") is None
+    assert restarted.modules["consumer"].requirements == []
     await restarted.stop()
 
 
-async def test_external_requirements_have_the_same_static_and_runtime_base(
-    external_manager, tmp_path
+async def test_selected_manifests_precede_entry_imports_and_bind_declaration_groups(
+    external_manager, tmp_path, monkeypatch,
 ):
+    from alira.kernel.comlink import bus
+
+    manager = external_manager
+    monkeypatch.setattr(importlib.import_module("alira.kernel.comlink.bus"), "module_manager", manager)
+    base = repository(tmp_path / "provider-repo", "provider")
+    child = repository(base / "nested", "consumer", required=["provider"])
+    unrelated = repository(manager.modules_dir / "unrelated", "unrelated")
+    (unrelated / "module.yaml").write_text("invalid: [")
+    (unrelated / "main.py").write_text("raise AssertionError('unselected entry imported')")
+    (child / "src/listener.py").write_text(
+        "from alira.kernel.comlink import bus\n"
+        "@bus.subscriber\n"
+        "class Listener:\n"
+        "    @bus.handles('ready', module='provider')\n"
+        "    async def receive(self, event): pass\n"
+    )
+    (base / "main.py").write_text(
+        "from alira.kernel.module import BaseModule\n"
+        f"from {manager.package}.consumer.src.listener import Listener\n"
+        "class Provider(BaseModule): pass\n"
+        "Alias = Provider\n"
+    )
+    await manager.add(str(child), str(base), no_sync=True)
+    modules = manager.discover(names=["consumer"])
+    assert list(modules) == ["provider", "consumer"]
+    assert not manager.loaded
+    listener = importlib.import_module(f"{manager.package}.consumer.src.listener").Listener()
+    assert not bus.is_registered(listener.receive)
+    bus.handle(listener)
+    assert bus.get_handler_meta(listener.receive)["group"] == "consumer"
+    await bus.aunhandle(listener)
+
+
+def test_invalid_selected_manifest_prevents_any_import_and_can_be_retried(external_manager):
+    manager = external_manager
+    repository(manager.modules_dir / "valid", "valid")
+    other = repository(manager.modules_dir / "other", "other")
+    manifest = other / "module.yaml"
+    manifest.write_text("name: wrong\nversion: '1'")
+    with pytest.raises(DependencyError, match="does not match"):
+        manager.discover(names=["valid", "other"])
+    assert f"{manager.package}.valid.main" not in sys.modules
+    assert not manager.modules
+    manifest.write_text("name: other\nversion: '1'")
+    assert set(manager.discover(names=["valid", "other"])) == {"valid", "other"}
+
+
+async def test_manifest_initializes_all_runtime_fields(external_manager, tmp_path):
     manager = external_manager
     root = repository(tmp_path / "different-repo-name", "example")
-    (root / "deps.txt").write_text("")
-    (root / "main.py").write_text(
-        "from alira.kernel.module import BaseModule\n"
-        "module = BaseModule('example', '1', requirements_txt='deps.txt')\n"
-    )
-    # Only path interpretation is under test; package installation is independent.
-    spec = manager._catalog(
-        {"example": {"source": {"type": "directory", "path": str(root)}}}
-    ).select(["example"])["example"]
-    manager._registry.discover({"example": root})
-    assert (
-        spec.requirements
-        == manager._registry.requirements_path("example")
-        == root / "deps.txt"
-    )
+    (root / "module.yaml").write_text("""name: example
+version: '1.2'
+description: demo
+author: Alex
+email: alex@example.org
+repository: https://example.org/repo
+issue: https://example.org/issues
+requirements: ['httpx>=0.28']
+required_kernel: '>=3'
+""")
+    module = manager._registry.discover({"example": root})["example"]
+    assert module.version == "1.2"
+    assert module.description == "demo"
+    assert module.author == "Alex"
+    assert module.email == "alex@example.org"
+    assert module.repository == "https://example.org/repo"
+    assert module.issue == "https://example.org/issues"
+    assert module.required_kernel == ">=3"
+    assert module.requirements == ["httpx>=0.28"]
 
 
 async def test_discovery_replaces_cached_parent_with_actual_external_owner(
@@ -130,7 +185,6 @@ async def test_comlink_uses_discovered_source_ownership_during_startup(
         "class Module(BaseModule):\n"
         "    async def startup(self):\n"
         "        self.result = await compute(2)\n"
-        "module = Module('provider', '1.0')\n"
     )
     (consumer / "src/worker.py").write_text(
         "from alira.kernel.comlink import method_comlink\n"
@@ -145,7 +199,6 @@ async def test_comlink_uses_discovered_source_ownership_during_startup(
         f"        from {manager.package}.provider.main import compute as provider_compute\n"
         "        from .src.worker import compute\n"
         "        self.result = (await provider_compute(3), await compute(4))\n"
-        "module = Module('consumer', '1.0', required_modules=['provider'])\n"
     )
     await manager.add(str(provider), str(consumer), no_sync=True)
     monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
@@ -180,7 +233,6 @@ async def test_remove_keeps_external_git_repository(external_manager, tmp_path):
     manager = external_manager
     root = await manager.init(tmp_path / "example")
     # No Python requirements means no resolver subprocess is needed here.
-    (root / "requirements.txt").unlink()
     await manager.add(str(root), no_sync=True)
     await manager.remove("example", no_sync=True)
     assert (root / ".git").is_dir()
@@ -200,7 +252,7 @@ async def test_duplicate_names_and_missing_local_repositories_are_rejected(
         await manager.add(str(second), no_sync=True)
     assert manager._dependencies.ledger.snapshot() == before
     (first / "main.py").unlink()
-    with pytest.raises(DependencyError, match="not found"):
+    with pytest.raises(DependencyError, match="source is missing"):
         await manager.lock(check=True)
     with pytest.raises(DependencyError, match="source is missing"):
         manager.discover()
@@ -282,12 +334,9 @@ async def test_frozen_discovery_uses_locked_repository_locations(
     manager = external_manager
     first = repository(tmp_path / "first", "example")
     second = repository(tmp_path / "second", "example")
-    (first / "main.py").write_text(
-        (first / "main.py").read_text() + "module.description = 'first'\n"
-    )
-    (second / "main.py").write_text(
-        (second / "main.py").read_text() + "module.description = 'second'\n"
-    )
+    for root in (first, second):
+        with (root / "module.yaml").open("a") as manifest:
+            manifest.write(f"description: {root.name}\n")
     await manager.add(str(first), no_sync=True)
     ledger = manager._dependencies.ledger
     declaration = ledger.read()

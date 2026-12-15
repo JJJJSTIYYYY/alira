@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from alira.kernel.module import BaseModule
+from alira.kernel.module import BaseModule, DependencyError
 from alira.kernel.module.dependencies import ModuleLoadError
 
 deployment_module = importlib.import_module(
@@ -53,13 +53,13 @@ def test_discovery_skips_legacy_and_defers_business_imports(
     folder.mkdir()
     (folder / "__init__.py").touch()
     (folder / "business.py").write_text("raise AssertionError('business imported')")
+    (folder / "module.yaml").write_text("name: demo\nversion: '1'\n")
     (folder / "main.py").write_text(
         "from alira.kernel.module import BaseModule\n"
         "class Demo(BaseModule):\n"
         "    async def startup(self):\n"
         "        from . import business\n"
         "    async def shutdown(self): pass\n"
-        "module = Demo('demo', '1.0')\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     manager = module_manager_factory(root, package=package)
@@ -67,7 +67,7 @@ def test_discovery_skips_legacy_and_defers_business_imports(
     assert manager.discover()["demo"] is manager.modules["demo"]
 
 
-@pytest.mark.parametrize("declaration", [None, "", "module = BaseModule('demo', '1')"])
+@pytest.mark.parametrize("declaration", [None, "", "class Demo(BaseModule): pass"])
 async def test_preflight_and_kernel_start_share_one_discovery(
     tmp_path, monkeypatch, module_manager_factory, declaration
 ):
@@ -79,6 +79,7 @@ async def test_preflight_and_kernel_start_share_one_discovery(
         folder = root / "demo"
         folder.mkdir()
         (folder / "__init__.py").touch()
+        (folder / "module.yaml").write_text("name: demo\nversion: '1'\n")
         (folder / "main.py").write_text(
             "from alira.kernel.module import BaseModule\n" + declaration
         )
@@ -111,23 +112,20 @@ async def test_modules_without_requirements_skip_environment_verification(
 
 
 @pytest.mark.parametrize(
-    "declaration, message",
+    "declaration, name, message",
     [
-        ("a = BaseModule('a', '1')\nb = BaseModule('b', '1')\n", "exactly one"),
-        (
-            "module = BaseModule('other', '1')\n",
-            "Module name 'other' does not match registered name 'demo'",
-        ),
+        ("class A(BaseModule): pass\nclass B(BaseModule): pass", "demo", "exactly one"),
+        ("raise AssertionError('unexpected import')", "other", "does not match"),
     ],
 )
 def test_discovery_rejects_invalid_declarations(
-    tmp_path, monkeypatch, module_manager_factory, declaration, message
+    tmp_path, monkeypatch, module_manager_factory, declaration, name, message
 ):
     package = f"modules_{uuid4().hex}"
     folder = tmp_path / package / "demo"
     folder.mkdir(parents=True)
     (folder.parent / "__init__.py").touch()
-    (folder / "__init__.py").touch()
+    (folder / "module.yaml").write_text(f"name: {name}\nversion: '1'")
     (folder / "main.py").write_text(
         "from alira.kernel.module import BaseModule\n" + declaration
     )
@@ -137,24 +135,15 @@ def test_discovery_rejects_invalid_declarations(
         manager.discover()
     assert not manager.modules
     assert not manager.loaded
+    with pytest.raises(ModuleLoadError):
+        manager.module_name_for_path(folder / "main.py")
 
 
 @pytest.mark.parametrize(
     "declaration",
-    [
-        "",
-        "\n  \n",
-        "# Module entry\n",
-        "from alira.kernel.module import BaseModule\nclass Demo(BaseModule): pass\n",
-        (
-            "from alira.kernel.module import BaseModule\n"
-            "class Demo(BaseModule):\n"
-            "    def __init__(self): self.name = 'partial'\n"
-            "module = Demo()\n"
-        ),
-    ],
+    ["", "# Module entry", "from alira.kernel.module import BaseModule"],
 )
-def test_discovery_marks_entries_without_initialized_modules_unavailable(
+def test_discovery_marks_entries_without_lifecycle_classes_unavailable(
     tmp_path,
     monkeypatch,
     declaration,
@@ -165,6 +154,7 @@ def test_discovery_marks_entries_without_initialized_modules_unavailable(
     folder.mkdir(parents=True)
     (folder.parent / "__init__.py").touch()
     (folder / "__init__.py").touch()
+    (folder / "module.yaml").write_text("name: demo\nversion: '1'")
     (folder / "main.py").write_text(declaration)
     monkeypatch.syspath_prepend(str(tmp_path))
     manager = module_manager_factory(folder.parent, package=package)
@@ -530,9 +520,9 @@ async def test_module_cannot_override_package_operations(manager):
     module.uninstall.assert_not_awaited()
 
 
-async def test_missing_explicit_requirements_is_an_error(manager):
-    manager.register(Service("a", [], requirements_txt="missing.txt"))
-    with pytest.raises(FileNotFoundError, match="requirements file"):
+async def test_missing_deployment_is_an_error(manager):
+    manager.register(Service("a", [], requirements=["missing-package"]))
+    with pytest.raises(DependencyError, match="not deployed"):
         await manager.load()
 
 
@@ -557,32 +547,16 @@ async def test_shutdown_failure_is_logged_and_remaining_modules_close_once(
     parent.shutdown.assert_awaited_once()
 
 
-async def test_start_only_discovers_without_validating_or_installing_dependencies(
-    tmp_path,
-    monkeypatch,
-    module_manager_factory,
+async def test_kernel_start_leaves_unselected_sources_unread(
+    tmp_path, module_manager_factory
 ):
-    package = f"modules_{uuid4().hex}"
-    folder = tmp_path / package / "inactive"
-    folder.mkdir(parents=True)
-    (folder.parent / "__init__.py").touch()
-    (folder / "__init__.py").touch()
-    (folder / "main.py").write_text(
-        "from alira.kernel.module import BaseModule\n"
-        "module = BaseModule('inactive', '1', required_modules=['missing'], "
-        "requirements_txt='missing.txt')\n"
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    manager = module_manager_factory(folder.parent, package=package)
-    resolver = AsyncMock(
-        side_effect=AssertionError("Dependencies resolved during discovery")
-    )
-    monkeypatch.setattr(deployment_module, "resolve_requirements", resolver)
+    folder = tmp_path / "inactive"
+    folder.mkdir()
+    (folder / "module.yaml").write_text("invalid: [")
+    (folder / "main.py").write_text("raise AssertionError('unexpected import')")
+    manager = module_manager_factory(tmp_path)
     await manager.start()
-    assert list(manager.modules) == ["inactive"]
-    assert not manager.loaded
-    assert not manager.dependencies
-    resolver.assert_not_awaited()
+    assert not manager.modules
     await manager.stop()
 
 
@@ -594,7 +568,7 @@ async def test_unselected_module_dependencies_do_not_block_loading_or_shutdown(m
             "inactive",
             calls,
             required_modules=["missing"],
-            requirements_txt="missing.txt",
+            requirements=["missing-package"],
         )
     )
     await manager.start()
@@ -630,7 +604,7 @@ async def test_health_checks_all_registered_modules_without_loading_them(manager
     assert await manager.check_health() == {}
     calls = []
     inactive = Service(
-        "inactive", calls, required_modules=["missing"], requirements_txt="missing.txt"
+        "inactive", calls, required_modules=["missing"], requirements=["missing-package"]
     )
     active = Service("active", calls)
     inactive.health = AsyncMock(

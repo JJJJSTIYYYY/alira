@@ -1,0 +1,12 @@
+name: web
+version: 3.0.1
+description: Alira HTTP service
+required_modules: []
+required_kernel: '>=3.0.0'
+requirements:
+- fastapi>=0.139.2
+- uvicorn>=0.51.0
+author: ''
+email: ''
+repository: https://github.com/JJJJSTIYYYY/alira
+issue: https://github.com/JJJJSTIYYYY/alira/issues

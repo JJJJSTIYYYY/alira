@@ -16,9 +16,9 @@ from alira.kernel.module.dependencies.uv import EMPTY_LOCK
 def declare(root, name, *, required=(), version="1"):
     directory = root / name
     (directory / "src").mkdir(parents=True)
-    (directory / "main.py").write_text(
-        "from alira.kernel.module import BaseModule\n"
-        f"module = BaseModule({name!r}, {version!r}, required_modules={list(required)!r})\n"
+    (directory / "main.py").touch()
+    (directory / "module.yaml").write_text(
+        f"name: {name!r}\nversion: {version!r}\nrequired_modules: {list(required)!r}\n"
     )
     return directory
 
@@ -57,13 +57,15 @@ async def test_locked_check_and_frozen_preserve_state_on_changed_inputs(managed)
     await manager.lock(check=True)
     assert ledger.snapshot() == before
     # A changed requirements input makes the generated lock stale.
-    (directory / "requirements.txt").write_text("new-package==1\n")
+    manifest = directory / "module.yaml"
+    original = manifest.read_text()
+    manifest.write_text(original + "requirements: ['new-package==1']\n")
     for operation in (manager.lock(check=True), manager.sync(locked=True)):
         with pytest.raises(DependencyError, match="outdated"):
             await operation
         assert ledger.snapshot() == before
     # Frozen does not inspect a newer declaration; source files remain unchanged.
-    (directory / "requirements.txt").unlink()
+    manifest.write_text(original)
     declaration = ledger.read()
     declaration["requires-kernel"] = ">=99"
     ledger.write_declaration(declaration)
@@ -80,7 +82,8 @@ async def test_partial_batch_keeps_published_source_and_retries_without_extracti
     manager = managed
     archive = tmp_path / "first.zip"
     with ZipFile(archive, "w") as stream:
-        stream.writestr("main.py", "module = BaseModule('first', '1')\n")
+        stream.writestr("main.py", "")
+        stream.writestr("module.yaml", "name: first\nversion: '1'")
         stream.writestr("src/__init__.py", "")
     ledger = manager._dependencies.ledger
     before = ledger.snapshot()
@@ -119,7 +122,7 @@ async def test_declared_version_mismatch_requires_explicit_add(managed):
     directory = declare(managed.modules_dir, "demo")
     await managed.add("demo", no_sync=True)
     snapshot = managed._dependencies.ledger.snapshot()
-    (directory / "main.py").write_text("module = BaseModule('demo', '2')\n")
+    (directory / "module.yaml").write_text("name: demo\nversion: '2'")
     with pytest.raises(DependencyError, match="declares version"):
         await managed.lock()
     assert managed._dependencies.ledger.snapshot() == snapshot
@@ -337,6 +340,7 @@ async def test_locked_sync_restores_missing_source_before_loading_and_checks_sel
     archive = tmp_path / "demo.zip"
     with ZipFile(archive, "w") as stream:
         stream.write(source / "main.py", "main.py")
+        stream.write(source / "module.yaml", "module.yaml")
         stream.writestr("src/__init__.py", "")
     await managed.add(str(archive), no_sync=True)
     import shutil

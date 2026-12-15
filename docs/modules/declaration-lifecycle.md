@@ -4,42 +4,55 @@
 
 ## 声明入口
 
-每个独立模块仓库使用一个 `main.py` 入口，导出恰好一个完成初始化的 `BaseModule` 实例。
-多个变量指向同一实例只计一次；只有类、没有实例的入口不能作为可启动声明。
-名称是合法 Python 标识符，不能是关键字或以 `__` 开头。内置模块名与目录名一致；
-外部仓库目录名可以不同于模块名，内核按登记名称挂接 Python 包。
+仓库根目录放置 `module.yaml` 和 `main.py`。前者描述模块，后者定义生命周期。
+依赖管理命令读取清单，无需解析或导入 Python 入口。下面是一个依赖数据库的模块清单。
 
-从 `alira.kernel.module` 导入 `BaseModule`、`ModuleStatus`。构造函数只保存元数据，
-不导入业务实现、不建立连接、不注册订阅、不创建后台任务。业务导入和资源获取放在 `startup()` 中。
-`main.py` 会被运行时导入，顶层副作用会发生在模块真正启动之前。
+```yaml
+name: reports
+version: "1.0.0"
+description: 生成报表
+required_modules:
+  - "database>=3,<4"
+required_kernel: ">=3.0.0"
+requirements:
+  - "httpx[socks]>=0.28,<1"
+author: Example
+email: dev@example.org
+repository: https://example.org/reports
+issue: https://example.org/reports/issues
+```
 
-| `BaseModule` 参数 | 契约 |
-| --- | --- |
-| `name: str` | 注册模块名，决定依赖名称与 `alira.modules.<name>` 包名 |
-| `version: str` | 符合 PEP 440 的模块版本 |
-| `description: str = ""` | 模块用途说明 |
-| `required_modules: list[str] \| None = None` | 前置模块名及可选 PEP 440 约束；默认无前置模块 |
-| `required_kernel: str = ">=3.0.0"` | 内核版本约束 |
-| `requirements_txt: str \| Path \| None = None` | 显式依赖文件路径，或自动查找入口旁的 `requirements.txt` |
-| `author: str \| None = None` | 可选作者信息 |
+`name` 和 `version` 是必填字符串，版本遵循 PEP 440，建议加引号以免 YAML 将版本解析成数字。
+名称必须是合法的 Python 标识符，不能是关键字或以 `__` 开头。内置模块名与目录名一致。
+外部仓库目录可任意命名，内核使用清单里的名称挂接 `alira.modules.<name>`。
+`description` 默认是空字符串，作者、邮箱和链接可省略。清单中不能出现重复或未定义的字段。
 
-依赖管理命令以 AST 读取声明，不执行任意计算。名称、版本、前置依赖和显式依赖路径应使用字面量，
-或当前静态解析器支持的顶层常量；显式依赖路径在入口中使用字符串，不通过函数调用计算。
-需要自定义构造函数时，保证静态解析器能识别基类初始化中的声明。
+在 `main.py` 中定义一个 `BaseModule` 子类，继承基类构造函数即可。内核用清单字段创建实例，
+例如在 `startup()` 中可直接使用 `self.name` 和 `self.version`。不要在入口顶层创建实例。
+从其他文件导入的类不参与入口选择，同一个类的别名只计一次。
+
+```python
+from alira.kernel.module import BaseModule
+from alira.shared import logger
+
+
+class ReportsModule(BaseModule):
+    async def startup(self) -> None:
+        logger.info(f"Starting {self.name} {self.version}")
+
+    async def shutdown(self) -> None:
+        logger.info(f"Stopping {self.name}")
+```
 
 ## 两种依赖
 
-Python 包依赖写入模块的 `requirements.txt`；运行时模块依赖写入 `required_modules`。
-二者不能互相替代。`required_modules` 中可写 `"<module>>=1.0,<2.0"`，其中 `<module>` 替换为实际模块名；
-不接受 Python 包 extras、URL 或环境标记。
+- `required_modules` 是 Alira 前置模块列表，每项为模块名和可选的 PEP 440 约束。该列表决定启动顺序。
+- `requirements` 是 Python 包依赖列表，每项为一条 PEP 508 依赖，可包含 extras、版本范围和环境标记。不要填文件路径或 uv 命令选项。
 
-`requirements_txt=None` 时，默认依赖文件不存在表示无 Python 包依赖；显式路径不存在则失败。
-显式相对路径以当前模块仓库目录为基准，与启动工作目录无关。
-运行中的声明不应修改 `required_modules`；传入的非空列表由实例直接持有。
-
-加载前会验证选中模块的前置闭包：所有前置模块存在、每个消费者的版本约束都成立、内核兼容且图无环。
-元数据或依赖图错误会阻止此次加载。模块声明保证启动顺序，不会验证消费者与提供方的事件契约是否一致。
-源码目录存在也不表示已经加入部署声明；声明、安装和启动命令见 [依赖管理](../guides/README.md)。
+两个列表默认为空，`required_kernel` 默认为 `">=3.0.0"`。模块运行期间不要修改依赖声明。
+内核读取选中模块和全部传递依赖的清单，验证名称、版本、内核约束和循环依赖，再登记源码归属并导入入口。
+清单或依赖图错误会阻止这次导入。入口顶层代码在服务启动前执行，业务依赖导入和资源获取应放在 `startup()`。
+安装与启动命令见[依赖管理](../guides/commands.md)。
 
 ## 生命周期钩子
 
@@ -65,7 +78,7 @@ Python 包依赖写入模块的 `requirements.txt`；运行时模块依赖写入
 事件登记和注销统一放在模块 `main.py` 的 `startup()` / `shutdown()` 中。
 Host 使用 `@bus.subscriber` 声明类、`@bus.handles(..., module=...)` 声明接收 `ApixEvent` 的异步方法，
 显式读取请求并写入响应。事件名传模块内名称，来源模块通过 `module` 指定，group 按声明处自动设置。
-`@bus.subscriber` 默认不在构造时登记，创建对象不需要事件核心或已完成的模块发现。
+`@bus.subscriber` 默认不在构造时登记，创建对象不需要事件核心。导入带有 `@bus.handles` 的类前，内核须已登记源码归属。
 数据结构定义在所属模块的
 `src/shared/events.py`，继承内核的 `Request`、`Response` 或 `Notification`，见[通信接口](communication.md)。
 
@@ -97,7 +110,7 @@ AgentModule 与 DatabaseModule 按此顺序管理各自的 Host。
 | --- | --- |
 | `modules` | 当前已注册实例的只读映射；实例本身仍可变，读取不触发发现 |
 | `loaded` | 成功启动且尚未完成关闭的模块名快照 |
-| `unavailable` | 最近发现中没有有效实例的入口名称 |
+| `unavailable` | 最近发现中没有本地生命周期类的入口名称 |
 | `deployments` | 依赖声明中的模块名，不保证当前包已安装或模块已启动 |
 | `dependencies` | 模块锁中的 Python 包版本和归属，不是实时安装校验结果 |
 

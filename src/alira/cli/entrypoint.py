@@ -5,7 +5,7 @@ import sys
 from collections.abc import Sequence
 
 from alira.cli.parser import build_parser
-from alira.kernel.module import module_manager
+from alira.kernel.module import ModuleLoadError, module_manager
 from alira.kernel.module.dependencies import DependencyError
 
 
@@ -30,13 +30,16 @@ async def run(argv: Sequence[str] | None = None) -> None:
         frozen=arguments.frozen,
         force_sync=arguments.sync,
     )
-    if arguments.frozen:
-        module_manager.discover(frozen=True)
-    else:
-        module_manager.discover()
-    unknown = set(arguments.modules) - module_manager.modules.keys()
-    if unknown:
-        parser.error(f"Unknown or unavailable modules: {', '.join(sorted(unknown))}")
+    if arguments.modules:
+        try:
+            module_manager.discover(names=arguments.modules, frozen=arguments.frozen)
+        except ModuleLoadError as exc:
+            if exc.module in arguments.modules:
+                parser.error(f"Unknown or unavailable modules: {exc.module}")
+            raise
+        unknown = set(arguments.modules) - module_manager.modules.keys()
+        if unknown:
+            parser.error(f"Unknown or unavailable modules: {', '.join(sorted(unknown))}")
 
     from alira.cli.application import run_application
 

@@ -4,22 +4,13 @@ import keyword
 import re
 from collections.abc import Callable, Collection
 from graphlib import CycleError, TopologicalSorter
-from typing import Protocol
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 from alira._version import __version__
+from alira.kernel.module.base_module import ModuleMetadata
 from alira.kernel.module.dependencies.types import DependencyError
-
-
-class ModuleDeclaration(Protocol):
-    """Metadata shared by initialized declarations and statically inspected sources."""
-
-    name: str
-    version: str
-    required_modules: Collection[str]
-    required_kernel: str
 
 
 def validate_module_name(name: str) -> None:
@@ -56,7 +47,7 @@ def parse_module_requirement(value: str) -> tuple[str, SpecifierSet]:
 
 
 def resolve_module_graph(
-    names: Collection[str], get_module: Callable[[str], ModuleDeclaration]
+    names: Collection[str], get_module: Callable[[str], ModuleMetadata]
 ) -> dict[str, set[str]]:
     """Resolve and validate a selected closure without invoking startup hooks.
 
