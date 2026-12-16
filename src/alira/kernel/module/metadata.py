@@ -1,0 +1,223 @@
+"""Process-local module metadata independent of runtime and dependency ordering."""
+
+import keyword
+import os
+from dataclasses import KW_ONLY, dataclass, field, fields
+from pathlib import Path
+from typing import ClassVar, Self
+
+import yaml
+from packaging.requirements import InvalidRequirement, Requirement
+
+from alira.kernel.module.dependencies.types import DependencyError, ModuleLoadError
+from alira.utils.yaml import UniqueKeySafeLoader
+
+
+@dataclass(eq=False)
+class ModuleMetadata:
+    """Fields shared by module.yaml declarations and runtime instances.
+
+    Name and version identify the module. required_modules contains Alira
+    identifiers with optional PEP 440 constraints. required_kernel constrains
+    the kernel version. requirements lists Python distribution requirements.
+    Description and contact fields are for module authors and consumers.
+    """
+
+    name: str
+    version: str
+    _: KW_ONLY
+    description: str = ""
+    required_modules: list[str] = field(default_factory=list)
+    required_kernel: str = ">=3.0.0"
+    requirements: list[str] = field(default_factory=list)
+    author: str | None = None
+    email: str | None = None
+    repository: str | None = None
+    issue: str | None = None
+
+
+@dataclass(kw_only=True)
+class ModuleSpec(ModuleMetadata):
+    """Validated module manifest with its canonical source directory.
+
+    Consumers treat metadata as a process-local snapshot. Lists must not be
+    modified. No Python entry, runtime instance or dependency graph is loaded.
+    """
+
+    directory: Path
+
+
+def validate_module_name(name: str) -> None:
+    """Reject invalid identifiers, Python keywords and reserved package names."""
+    if (
+        not isinstance(name, str)
+        or not name.isidentifier()
+        or keyword.iskeyword(name)
+        or name.startswith("__")
+    ):
+        raise DependencyError(f"Invalid module name: {name}")
+
+
+class ModuleMetadataManager:
+    """Own complete module metadata shared by the kernel's consumers.
+
+    Construction performs no I/O. Each canonical module directory is read and
+    validated once, then all readers receive the same ModuleSpec. Sources must
+    not contain nested modules. Metadata remains fixed for this manager's lifetime
+    and has no refresh or invalidation interface. Dependency selection, ordering,
+    Python package installation, entry imports and lifecycle are consumer duties.
+
+    All normal construction returns the process singleton. Repeated construction
+    preserves its metadata. Use module_metadata_manager in production. Tests
+    may create an isolated instance through _new_for_tests without replacing it.
+    """
+
+    _instance: ClassVar[Self | None] = None
+
+    def __new__(cls) -> Self:
+        """Return the process singleton, allocating it on first construction."""
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+        return cls._instance
+
+    def __init__(self) -> None:
+        """Initialize the process metadata store once without filesystem access."""
+        if getattr(self, "_initialized", False):
+            return
+        self._modules: dict[str, ModuleSpec] = {}
+        self._initialized = True
+
+    @classmethod
+    def _new_for_tests(cls) -> Self:
+        """Create isolated test state without replacing the process singleton."""
+        instance = object.__new__(cls)
+        instance.__init__()
+        return instance
+
+    @staticmethod
+    def _check_name(actual: str, expected: str | None) -> None:
+        if expected is not None and actual != expected:
+            raise DependencyError(
+                f"Module name {actual!r} does not match registered name {expected!r}"
+            )
+
+    def read(self, directory: Path | str, *, name: str | None = None) -> ModuleSpec:
+        """Return the complete metadata of one module directory.
+
+        Args:
+            directory: Directory containing module.yaml. Relative paths use the
+                current working directory. Cold lookups resolve symlinks.
+            name: Optional expected module identifier, checked on every lookup.
+
+        Returns:
+            The same ModuleSpec on subsequent reads of the canonical directory.
+            The directory's basename may differ from the manifest name.
+
+        Raises:
+            DependencyError: The manifest is missing, unreadable, malformed,
+                contains duplicate/unknown fields or invalid field formats, or
+                its declared name differs from the expected name.
+
+        Notes:
+            Reads only module.yaml. Does not require or inspect main.py. A failed
+            read is not cached. Successful reads never reload changed files.
+            Kernel and dependency compatibility are checked by graph resolution.
+        """
+        prefix = os.path.normcase(os.path.abspath(directory)) + os.sep
+        cached = self._modules.get(prefix)
+        if cached is not None:
+            self._check_name(cached.name, name)
+            return cached
+        directory = Path(directory).resolve()
+        prefix = os.path.normcase(str(directory)) + os.sep
+        cached = self._modules.get(prefix)
+        if cached is not None:
+            self._check_name(cached.name, name)
+            return cached
+        path = directory / "module.yaml"
+        try:
+            data = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader)
+        except FileNotFoundError as exc:
+            raise DependencyError(
+                f"Module not found: {name or directory.name} ({path})"
+            ) from exc
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            raise DependencyError(f"Cannot read {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DependencyError(f"Expected a mapping in {path}")
+        unknown = data.keys() - {item.name for item in fields(ModuleMetadata)}
+        if unknown:
+            raise DependencyError(f"Unknown module fields {unknown} in {path}")
+        for key in ("name", "version"):
+            if not isinstance(data.get(key), str) or not data[key].strip():
+                raise DependencyError(f"{key} must be a nonempty string in {path}")
+        validate_module_name(data["name"])
+        self._check_name(data["name"], name)
+        for key, value in data.items():
+            if key in ("required_modules", "requirements"):
+                if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                    raise DependencyError(f"{key} must be a list of strings in {path}")
+            elif value is None and key in ("author", "email", "repository", "issue"):
+                continue
+            elif not isinstance(value, str):
+                raise DependencyError(f"{key} must be a string in {path}")
+        for requirement in data.get("requirements", ()):
+            try:
+                if "\n" in requirement or "\r" in requirement:
+                    raise InvalidRequirement("Expected one requirement per item")
+                Requirement(requirement)
+            except InvalidRequirement as exc:
+                raise DependencyError(f"Invalid Python requirement in {path}: {exc}") from exc
+        spec = ModuleSpec(directory=directory, **data)
+        self._modules[prefix] = spec
+        return spec
+
+    def find(self, source: Path | str) -> ModuleSpec:
+        """Return the metadata owning a source filename without loading a module.
+
+        Relative filenames use the current working directory. A cached module
+        directory matches its files and subdirectories using a directory-boundary
+        prefix. Hits perform no filesystem I/O. On a miss, resolve symlinks and
+        search upwards for the first module.yaml. Modules cannot be nested.
+
+        Raises:
+            ModuleLoadError: No ancestor manifest exists or metadata is invalid.
+
+        Registration and lifecycle never change this manager's metadata. Missing
+        or invalid manifests are not cached and may be supplied before retrying.
+        """
+        filename = os.path.normcase(os.path.abspath(source))
+        for prefix, spec in self._modules.items():
+            if filename.startswith(prefix):
+                return spec
+        path = Path(filename).resolve()
+        for directory in path.parents:
+            prefix = os.path.normcase(str(directory)) + os.sep
+            cached = self._modules.get(prefix)
+            if cached is not None:
+                return cached
+            if (directory / "module.yaml").is_file():
+                try:
+                    return self.read(directory)
+                except DependencyError as exc:
+                    raise ModuleLoadError(str(exc)) from exc
+        raise ModuleLoadError(f"No module.yaml owns source file: {path}")
+
+    def names(self, directory: Path) -> list[str]:
+        """List sorted visible child directory names containing module.yaml.
+
+        Does not read manifests, import entries or validate dependency graphs.
+        Hidden and __-prefixed directories are excluded. A missing root returns
+        an empty list. Directory names are source keys, not manifest name values.
+        """
+        return (
+            sorted(
+                path.name for path in directory.iterdir()
+                if path.is_dir() and not path.name.startswith((".", "__"))
+                and (path / "module.yaml").is_file()
+            )
+            if directory.is_dir() else []
+        )
+
+
+module_metadata_manager = ModuleMetadataManager()

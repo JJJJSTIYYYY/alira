@@ -3,7 +3,6 @@
 import asyncio
 import subprocess
 import sys
-from importlib import import_module
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -23,7 +22,6 @@ from my_llm import (
 )
 
 from alira.kernel.comlink import bus
-from alira.kernel.module import BaseModule
 from alira.modules.agent.src.core.bot import AliraBot, BaseProvider, CustomProvider
 from alira.modules.agent.src.core.loop import AgentLoop
 from alira.modules.agent.src.shared.events import (
@@ -66,12 +64,8 @@ def answer(text="done", *, calls=(), usage=None):
 
 
 @pytest.fixture(autouse=True)
-def loop_module_sources(module_manager_factory, monkeypatch):
-    source = Path(__file__).resolve()
-    manager = module_manager_factory(source.parents[6] / "src/alira/modules")
-    manager.register(BaseModule("agent", "1"))
-    manager._registry.register(BaseModule("observer", "1"), directory=source.parent)
-    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
+def loop_module_sources(comlink_test_sources):
+    comlink_test_sources(Path(__file__).resolve().parent, "observer")
 
 
 @pytest.fixture

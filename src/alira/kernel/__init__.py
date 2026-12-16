@@ -15,8 +15,10 @@ from alira.kernel.module import (
     DependencyInfo,
     ModuleLoadError,
     ModuleManager,
+    ModuleMetadataManager,
     ModuleStatus,
     module_manager,
+    module_metadata_manager,
 )
 
 __all__ = [
@@ -28,11 +30,13 @@ __all__ = [
     "LifecycleService",
     "ModuleLoadError",
     "ModuleManager",
+    "ModuleMetadataManager",
     "ModuleStatus",
     "ResourceCleaner",
     "auto_init",
     "bus",
     "lifespan",
     "module_manager",
+    "module_metadata_manager",
     "resource_cleaner",
 ]

@@ -3,7 +3,6 @@ import os
 import socket
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
@@ -100,9 +99,6 @@ async def test_process_signals_stop_web_before_core(tmp_path, exit_signal):
         | {
             "HOME": str(home),
             "USERPROFILE": str(home),
-            "ALIRA_MODULES_DIR": str(
-                Path(__file__).resolve().parents[3] / "src/alira/modules"
-            ),
         },
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

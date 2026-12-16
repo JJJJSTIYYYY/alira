@@ -1,7 +1,8 @@
 """Module declarations and application lifecycle hooks."""
 
-from dataclasses import KW_ONLY, dataclass, field
 from typing import TypedDict
+
+from alira.kernel.module.metadata import ModuleMetadata
 
 
 class ModuleStatus(TypedDict):
@@ -15,29 +16,6 @@ class ModuleStatus(TypedDict):
 
     health: bool
     message: str
-
-
-@dataclass(eq=False)
-class ModuleMetadata:
-    """Fields shared by module.yaml declarations and runtime instances.
-
-    Name and version identify the module. required_modules contains Alira
-    identifiers with optional PEP 440 constraints. required_kernel constrains
-    the kernel version. requirements lists Python distribution requirements.
-    Description and contact fields are for module authors and consumers.
-    """
-
-    name: str
-    version: str
-    _: KW_ONLY
-    description: str = ""
-    required_modules: list[str] = field(default_factory=list)
-    required_kernel: str = ">=3.0.0"
-    requirements: list[str] = field(default_factory=list)
-    author: str | None = None
-    email: str | None = None
-    repository: str | None = None
-    issue: str | None = None
 
 
 class BaseModule(ModuleMetadata):

@@ -48,7 +48,7 @@ alira list
 | フレームワーク開発者 | [フレームワーク開発](docs/development/README.md) | 実装の詳細、責務の境界、重要な決定、コードレビュー |
 | モジュール開発者 | [モジュール開発](docs/modules/README.md) | モジュール規約、ライフサイクル、インターフェース、通信契約 |
 
-[ドキュメント一覧](docs/README.md)。
+[ドキュメント一覧](docs/README.md) · [システムファイルと読み書きの流れ](docs/guides/system-files.md)（中国語）。
 
 ## コミュニティ
 

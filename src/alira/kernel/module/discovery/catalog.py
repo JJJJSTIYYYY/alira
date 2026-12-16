@@ -1,20 +1,17 @@
-"""Read declarative module metadata without importing module code."""
+"""Select module metadata and order its dependency graph without importing entries."""
 
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, fields
 from graphlib import TopologicalSorter
 from pathlib import Path
 
-import yaml
-from packaging.requirements import InvalidRequirement, Requirement
-
-from alira.kernel.module.base_module import ModuleMetadata
 from alira.kernel.module.dependencies.types import DependencyError
-from alira.kernel.module.discovery.resolution import (
-    resolve_module_graph,
+from alira.kernel.module.discovery.resolution import resolve_module_graph
+from alira.kernel.module.metadata import (
+    ModuleMetadata,
+    ModuleSpec,
+    module_metadata_manager,
     validate_module_name,
 )
-from alira.kernel.module.manifest import ManifestLoader
 
 
 def module_directory(root: Path, name: str) -> Path:
@@ -38,59 +35,6 @@ def module_directory(root: Path, name: str) -> Path:
     return directory
 
 
-@dataclass(kw_only=True)
-class ModuleSpec(ModuleMetadata):
-    """Validated module.yaml metadata with its source directory."""
-
-    directory: Path
-
-    @classmethod
-    def read(cls, directory: Path, *, name: str | None = None) -> "ModuleSpec":
-        """Read one UTF-8 manifest without importing or parsing Python code.
-
-        The declared name must match the optional registered name. External
-        repository directory names may differ. Missing files, malformed YAML,
-        invalid fields and invalid Python requirements raise DependencyError.
-        Module and kernel constraints are checked when selecting the graph.
-        """
-        path = directory / "module.yaml"
-        if not (directory / "main.py").is_file():
-            raise DependencyError(f"Module source is missing: {directory / 'main.py'}")
-        try:
-            data = yaml.load(path.read_text(encoding="utf-8"), Loader=ManifestLoader)
-        except (OSError, UnicodeError, yaml.YAMLError) as exc:
-            raise DependencyError(f"Cannot read {path}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise DependencyError(f"Expected a mapping in {path}")
-        unknown = data.keys() - {item.name for item in fields(ModuleMetadata)}
-        if unknown:
-            raise DependencyError(f"Unknown module fields {unknown} in {path}")
-        for key in ("name", "version"):
-            if not isinstance(data.get(key), str) or not data[key].strip():
-                raise DependencyError(f"{key} must be a nonempty string in {path}")
-        validate_module_name(data["name"])
-        if name is not None and data["name"] != name:
-            raise DependencyError(
-                f"Module name {data['name']!r} does not match registered name {name!r}"
-            )
-        for key, value in data.items():
-            if key in ("required_modules", "requirements"):
-                if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-                    raise DependencyError(f"{key} must be a list of strings in {path}")
-            elif value is None and key in ("author", "email", "repository", "issue"):
-                continue
-            elif not isinstance(value, str):
-                raise DependencyError(f"{key} must be a string in {path}")
-        for requirement in data.get("requirements", ()):
-            try:
-                if "\n" in requirement or "\r" in requirement:
-                    raise InvalidRequirement("Expected one requirement per item")
-                Requirement(requirement)
-            except InvalidRequirement as exc:
-                raise DependencyError(f"Invalid Python requirement in {path}: {exc}") from exc
-        return cls(directory=directory, **data)
-
-
 class ModuleCatalog:
     """Static source-directory catalogue used without runtime module imports.
 
@@ -102,25 +46,6 @@ class ModuleCatalog:
         """Store the built-in root and optional registered source locations."""
         self.directory = directory
         self.locations = locations
-
-    def names(self) -> list[str]:
-        """Return sorted visible directory names containing module.yaml.
-
-        Hidden and __-prefixed directories are excluded. A missing root yields an
-        empty list. Entry contents, dependencies and deployment records are not read.
-        """
-        return (
-            sorted(
-                path.name
-                for path in self.directory.iterdir()
-                if path.is_dir()
-                and not path.name.startswith(".")
-                and not path.name.startswith("__")
-                and (path / "module.yaml").is_file()
-            )
-            if self.directory.is_dir()
-            else []
-        )
 
     def select(
         self,
@@ -156,9 +81,9 @@ class ModuleCatalog:
                     if self.locations is not None and name in self.locations
                     else module_directory(self.directory, name)
                 )
-                if not (directory / "module.yaml").is_file():
-                    raise DependencyError(f"Module not found: {name} ({directory / 'module.yaml'})")
-                selected[name] = ModuleSpec.read(directory, name=name)
+                selected[name] = module_metadata_manager.read(directory, name=name)
+                if not (directory / "main.py").is_file():
+                    raise DependencyError(f"Module source is missing: {directory / 'main.py'}")
             return selected[name]
 
         graph = resolve_module_graph(names, get_module)

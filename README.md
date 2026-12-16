@@ -48,7 +48,7 @@ alira list
 | 框架开发者 | [框架开发](docs/development/README.md) | 实现细节、职责边界、关键决策与代码审查 |
 | 模块作者 | [模块开发](docs/modules/README.md) | 模块规范、生命周期、接口与通信契约 |
 
-[完整文档导航](docs/README.md)。
+[完整文档导航](docs/README.md) · [系统文件与读写流程](docs/guides/system-files.md)。
 
 ## 社区
 

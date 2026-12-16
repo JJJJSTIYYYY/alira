@@ -13,6 +13,7 @@ import pytest
 
 from alira.kernel.module import BaseModule
 from alira.kernel.module.dependencies import DependencyError, run_uv
+from alira.kernel.module.metadata import module_metadata_manager
 
 deployment_module = importlib.import_module(
     "alira.kernel.module.dependencies.deployment"
@@ -361,7 +362,7 @@ async def test_discovery_and_unselected_modules_never_install_packages(
 
 
 async def test_real_resolver_upgrades_managed_packages_after_restart(
-    environment, module_manager_factory
+    environment, module_manager_factory, monkeypatch
 ):
     root, packages, site = environment
     first = module_manager_factory(root)
@@ -372,6 +373,8 @@ async def test_real_resolver_upgrades_managed_packages_after_restart(
 
     from alira.kernel.module import ModuleManager
 
+    # Model the next process without changing any production constructor.
+    monkeypatch.setattr(module_metadata_manager, "_modules", {})
     second = ModuleManager._new_for_tests()
     second.modules_dir = root
     second._dependencies.ledger = type(first._dependencies.ledger)(state_dir)
@@ -440,7 +443,7 @@ async def test_per_module_resolution_failure_preserves_uv_error_details(
 
 
 async def test_lock_preferences_survive_loosened_constraints_but_allow_required_upgrade(
-    environment, module_manager_factory
+    environment, module_manager_factory, monkeypatch
 ):
     root, packages, site = environment
     manager = module_manager_factory(root)
@@ -448,9 +451,17 @@ async def test_lock_preferences_survive_loosened_constraints_but_allow_required_
     await manager.add("selected", no_sync=True)
     path = root / "selected" / "module.yaml"
     path.write_text("name: selected\nversion: '1.0'\nrequirements: [shared-pkg>=1]\n")
+    previous = manager
+    monkeypatch.setattr(module_metadata_manager, "_modules", {})
+    manager = module_manager_factory(root)
+    manager._dependencies.ledger = previous._dependencies.ledger
     await manager.add("selected")
     assert installed(site) == {"shared-pkg": "1.0"}
     path.write_text("name: selected\nversion: '1.0'\nrequirements: [shared-pkg>=2]\n")
+    previous = manager
+    monkeypatch.setattr(module_metadata_manager, "_modules", {})
+    manager = module_manager_factory(root)
+    manager._dependencies.ledger = previous._dependencies.ledger
     await manager.add("selected")
     assert installed(site) == {"shared-pkg": "2.0"}
 

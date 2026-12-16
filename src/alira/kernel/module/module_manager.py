@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import platform
 import sys
 import tomllib
@@ -23,15 +22,13 @@ from alira.kernel.module.dependencies.types import (
     DependencyInfo,
     ModuleLoadError,
 )
-from alira.kernel.module.discovery.catalog import (
-    ModuleCatalog,
-    ModuleSpec,
-)
+from alira.kernel.module.discovery.catalog import ModuleCatalog
 from alira.kernel.module.discovery.resolution import parse_module_requirement
+from alira.kernel.module.metadata import module_metadata_manager
 from alira.kernel.module.runtime.lifecycle import ModuleRuntime
 from alira.kernel.module.runtime.registry import ModuleRegistry
 from alira.kernel.module.sources.archive import (
-    publish_source,
+    install_source,
     uninstall_sources,
 )
 from alira.kernel.module.sources.package import read_package
@@ -59,8 +56,8 @@ class ModuleManager:
     def __init__(self):
         """Initialize registry, dependency state and runtime bookkeeping once.
 
-        ALIRA_MODULES_DIR may override built-in source discovery. Dependency
-        state always belongs to ~/.alira/projects/<source-root-hash>.
+        Built-in sources belong to this Alira package. Dependency state belongs
+        to ~/.alira/projects/<deployment-root-hash>, independently of module paths.
 
         Notes:
             Construction creates no lifecycle registrations, imports no business
@@ -68,14 +65,10 @@ class ModuleManager:
         """
         if getattr(self, "_initialized", False):
             return
-        override = os.environ.get("ALIRA_MODULES_DIR")
-        if override:
-            root = Path(override).expanduser().resolve()
-        else:
-            root = Path(__file__).resolve().parents[2] / "modules"
+        root = config.deployment_directory() / "modules"
         self._home = Path(config.ALIRA_HOME)
         self._registry = ModuleRegistry(root, "alira.modules")
-        self._dependencies = ModuleDependencies(self._state_directory(root))
+        self._dependencies = ModuleDependencies(config.deployment_state_directory())
         self._runtime = ModuleRuntime(self._registry)
         self._lock = asyncio.Lock()
         self._initialized = True
@@ -97,10 +90,9 @@ class ModuleManager:
 
     @modules_dir.setter
     def modules_dir(self, directory: Path) -> None:
-        """Set the module source root without moving files or resetting runtime state."""
+        """Set discovery sources without changing deployment state or runtime state."""
         root = Path(directory).expanduser().resolve()
         self._registry.directory = root
-        self._dependencies.ledger = DependencyLedger(self._state_directory(root))
 
     @property
     def package(self) -> str:
@@ -169,32 +161,6 @@ class ModuleManager:
         """
         self._registry.register(module)
 
-    def module_name_for_path(self, path: Path | str) -> str:
-        """Return the registered module owning a source file.
-
-        Args:
-            path: Source file path, resolved against the current working directory
-                if relative. Symlinks are resolved before matching registered roots.
-
-        Returns:
-            The owning module.yaml name. For nested repositories, the innermost
-            registered source directory owns the file, regardless of Python import
-            names or the caller. Selected sources are eligible before the first entry import.
-
-        Raises:
-            ModuleLoadError: The file is outside every registered source directory,
-                or no modules have been registered yet.
-
-        Notes:
-            Does not discover modules, read deployment records, import entries or
-            start services. Runtime discovery records each repository's real location;
-            manually registered modules use modules_dir / module.name. Each registry
-            keeps up to 16384 absolute source paths in an LRU; hits skip filesystem
-            resolution and directory traversal. Registration or source-location
-            updates invalidate the index. Failed ownership lookups are not cached.
-        """
-        return self._registry.module_name_for_path(path)
-
     def discover(
         self, *, names: Collection[str] | None = None, frozen: bool = False,
     ) -> Mapping[str, BaseModule]:
@@ -214,9 +180,9 @@ class ModuleManager:
             DependencyError: Missing lock or conflicting source locations.
             Exception: Entry import or module initialization failed.
 
-        All selected manifests are checked and their directories recorded
-        before importing main.py. The kernel constructs each module with the
-        fields from its manifest. Business resources are acquired by load().
+        All selected manifests are checked before importing main.py. The kernel
+        constructs each module with the fields from its manifest. Business
+        resources are acquired by load().
         """
         if self._registry.discovered:
             return self.modules
@@ -333,7 +299,7 @@ class ModuleManager:
         """Combine built-ins with persisted external locations, without imports."""
         locations = {
             name: (self.modules_dir / name).resolve()
-            for name in ModuleCatalog(self.modules_dir).names()
+            for name in module_metadata_manager.names(self.modules_dir)
         }
         if records is None:
             records = self._dependencies.ledger.read()["modules"]
@@ -387,11 +353,6 @@ class ModuleManager:
         async with self._lock:
             return initialize_module(directory.parent, directory.name)
 
-    def _state_directory(self, root: Path) -> Path:
-        """Return the state namespace for a canonical source root without writing it."""
-        identity = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
-        return Path(config.ALIRA_HOME_PROJECTS) / identity
-
     @staticmethod
     def _record(spec, source: dict) -> dict:
         """Build a declaration from static metadata, keeping packages out of it."""
@@ -417,7 +378,7 @@ class ModuleManager:
             for name, record in declaration["modules"].items():
                 directory = self._source_directory(name, record["source"])
                 if (directory / "main.py").is_file():
-                    specifications[name] = ModuleSpec.read(directory, name=name)
+                    specifications[name] = module_metadata_manager.read(directory, name=name)
         else:
             specifications = self._catalog(declaration["modules"]).select(
                 tuple(declaration["modules"])
@@ -456,7 +417,7 @@ class ModuleManager:
                 raise DependencyError(f"Module source is missing: {name}")
             location = source["path"] if source["type"] == "path" else source["url"]
             target.parent.mkdir(parents=True, exist_ok=True)
-            restored, _ = await publish_source(
+            restored, _ = await install_source(
                 location,
                 target.parent,
                 source.get("ref"),
@@ -632,9 +593,9 @@ class ModuleManager:
                                 "--ref requires a GitHub repository source"
                             )
                         directory = self._absolute_path(source)
-                        spec = ModuleSpec.read(directory)
+                        spec = module_metadata_manager.read(directory)
                         name = spec.name
-                        if not (directory / "src").is_dir():
+                        if not (directory / "src").is_dir() or not (directory / "main.py").is_file():
                             raise DependencyError(
                                 "Module source must contain module.yaml, main.py and src/"
                             )
@@ -643,7 +604,7 @@ class ModuleManager:
                     else:
                         destination = ledger.directory / "sources"
                         destination.mkdir(parents=True, exist_ok=True)
-                        name, origin = await publish_source(
+                        name, origin = await install_source(
                             source,
                             destination,
                             revision,
@@ -943,7 +904,7 @@ class ModuleManager:
         return "\n".join(lines)
 
     async def migrate(self) -> None:
-        """Convert legacy global records to this source root's declarations and lock.
+        """Convert legacy global records to this deployment's declarations and lock.
 
         Old records are read only as migration input; source metadata is authoritative.
         Existing pylock artifacts are converted directly after validating legacy
@@ -1011,6 +972,8 @@ class ModuleManager:
                     try:
                         backup.unlink(missing_ok=True)
                     except OSError as exc:
+                        # The migrate command runs outside the kernel lifecycle;
+                        # report directly without starting the shared log writer.
                         print(
                             f"Could not remove migration backup {backup}: {exc}",
                             file=sys.stderr,

@@ -3,6 +3,7 @@
 import ntpath
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -82,7 +83,7 @@ def _configure_windows_path(directory: Path) -> None:
 
 
 def install_command() -> Path:
-    """Publish a launcher for this interpreter in the user's command path.
+    """Publish a launcher pinned to this deployment and interpreter.
 
     Use ~/.local/bin on POSIX and ~/bin on Windows. If that directory is absent
     from PATH, add it to the current shell's startup files
@@ -91,7 +92,10 @@ def install_command() -> Path:
 
     Returns:
         Absolute launcher path. The launcher invokes this environment's Python
-        directly, so running Alira does not require uv or an activated environment.
+        directly and selects this deployment's package before importing Alira.
+        Running Alira does not require uv or an activated environment. Installing
+        another deployment's launcher replaces an Alira-owned launcher, so the
+        last successfully configured deployment owns the user's global command.
 
     Raises:
         FileExistsError: The destination contains a command not created by Alira.
@@ -111,15 +115,22 @@ def install_command() -> Path:
         and current_command.is_file()
         and launcher.samefile(current_command)
     )
-    if launcher.exists() or launcher.is_symlink():
-        if not already_installed and (
-            launcher.is_symlink() or _MARKER.encode() not in launcher.read_bytes()
-        ):
-            raise FileExistsError(f"Existing command is preserved: {launcher}")
+    if (launcher.exists() or launcher.is_symlink()) and not already_installed and (
+        launcher.is_symlink() or _MARKER.encode() not in launcher.read_bytes()
+    ):
+        raise FileExistsError(f"Existing command is preserved: {launcher}")
+    code = (
+        f"import sys; sys.path.insert(0, {str(config.deployment_directory().parent)!r}); "
+        "from alira.main import main; main()"
+    )
     if os.name == "nt":
-        content = f'@echo off\nrem {_MARKER}\n"{sys.executable}" -m alira.main %*\n'
+        command = subprocess.list2cmdline([sys.executable, "-c", code])
+        content = f'@echo off\nrem {_MARKER}\n{command} %*\n'
     else:
-        content = f'#!/bin/sh\n{_MARKER}\nexec {shlex.quote(sys.executable)} -m alira.main "$@"\n'
+        content = (
+            f'#!/bin/sh\n{_MARKER}\nexec {shlex.quote(sys.executable)} '
+            f'-c {shlex.quote(code)} "$@"\n'
+        )
     if not already_installed:
         launcher.write_text(content, encoding="utf-8")
         launcher.chmod(0o755)
@@ -135,13 +146,15 @@ def install_command() -> Path:
 
 
 def offer_command_install() -> None:
-    """Ask once on an interactive, argument-free invocation; accept only y/Y.
+    """Ask once per deployment on an interactive empty invocation; accept y/Y.
 
-    Declining is remembered under ~/.alira. EOF and noninteractive input leave
+    The decision is recorded in this deployment's state directory. Another
+    deployment prompts independently and may replace the global launcher.
+    EOF and noninteractive input leave
     the question pending for a later terminal invocation. Installation errors
     propagate without marking the prompt complete, allowing a later retry.
     """
-    marker = Path(config.ALIRA_HOME) / "command-install.json"
+    marker = config.deployment_state_directory() / "command-install.json"
     if marker.exists() or not sys.stdin.isatty():
         return
     try:

@@ -1,15 +1,18 @@
 # 框架开发
 
-本目录面向修改 Alira 内核、CLI 和应用基础设施的维护者，说明当前实现及边界。
+面向维护 Alira 内核、CLI 和应用基础设施的开发者。本目录说明实现机制、资源所有权和验证方式。
 
 | 文档 | 内容 |
 | --- | --- |
-| [架构与职责](architecture.md) | 分层、源码位置、静态声明和运行实例的区别 |
-| [依赖管理实现](dependency-management.md) | 来源发布、解析、锁、安装、事务恢复与包保护 |
-| [运行与通信](runtime.md) | 内核服务顺序、模块并发启动、退出和 Apixis 所有权 |
-| [配置与日志](configuration-logging.md) | 配置读取、日志工作线程、完成与持久性边界 |
-| [消息树与压缩消息](database-messages.md) | 独立压缩消息表、节点外键、分支合并与删除事务 |
-| [审查结论](review-notes.md) | 已确认缺陷、已知限制与设计取舍的区分 |
-| [测试命令](testing.md) | 环境准备、框架与全量测试、覆盖率及发行检查 |
+| [架构与职责](architecture.md) | 层级方向、组件职责、入口分派和配置读取 |
+| [模块管理实现](module-management.md) | 元数据与发现、依赖解析、模块锁、恢复事务和模块调度 |
+| [内核运行与退出](kernel-runtime.md) | 服务顺序、信号与周期清理 |
+| [通信实现与所有权](communication.md) | ComlinkBus、Apixis 核心、源码归属与方法扩展 |
+| [计算进程实现](computer.md) | 执行器池、排队、进程回收和内核生命周期 |
+| [日志实现](logging.md) | 工作线程、背压、轮转、完成屏障和文件错误 |
+| [database 存储实现](modules/database.md) | 消息树、压缩消息、表结构、索引与删除事务 |
+| [测试命令](testing.md) | 环境准备、定向与全量验证、基准及发行检查 |
+| [审查记录](review-notes.md) | 已确认缺陷、历史问题、已知限制与设计取舍 |
+| [对象订阅历史草案](apixis-instance-subscription.md) | 早期设计思路，当前契约见模块通信指南 |
 
-修改实现时同步更新对应说明、公开 docstring 和行为测试。接口使用方式见[模块开发指南](../modules/README.md)，命令操作见[使用指南](../guides/README.md)。
+命令与恢复操作见[使用指南](../guides/README.md)，公开生命周期和事件契约见[模块开发](../modules/README.md)。修改实现时同步更新对应说明、公开 docstring 和行为测试。

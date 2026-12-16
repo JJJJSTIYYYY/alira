@@ -41,3 +41,30 @@ def test_invalid_yaml_is_reported(tmp_path):
     path.write_text("invalid: [")
     with pytest.raises(yaml.YAMLError):
         YamlConfig(path)
+
+
+def test_file_defaults_preserve_nested_and_explicit_values(tmp_path):
+    defaults = tmp_path / "defaults.yaml"
+    local = tmp_path / "local.yaml"
+    defaults.write_text(yaml.safe_dump({"group": {
+        "inherited": 17, "override": 18, "null": 19, "false": True,
+        "zero": 20, "empty": "value", "mapping": {"a": 1},
+    }}))
+    local.write_text(yaml.safe_dump({"group": {
+        "override": 21, "null": None, "false": False,
+        "zero": 0, "empty": "", "mapping": {},
+    }}))
+    settings = YamlConfig(local, defaults=defaults)
+    assert settings.get("group.inherited") == 17
+    assert settings.get("group.override") == 21
+    assert settings.get("group.null") == 19
+    assert settings.get("group.false") is False
+    assert settings.get("group.zero") == 0
+    assert settings.get("group.empty") == ""
+    assert settings.get("group.mapping") == {}
+    assert settings.get("group.missing", 42) == 42
+
+
+def test_missing_default_file_uses_caller_default(tmp_path):
+    settings = YamlConfig(tmp_path / "local.yaml", defaults=tmp_path / "global.yaml")
+    assert settings.get("missing", 42) == 42

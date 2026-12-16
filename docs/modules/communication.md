@@ -67,9 +67,10 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 不同模块可以使用相同局部名称，同一模块内仍按 `exist_ok` 决定替换或报错。
 
 订阅组由 `bus.subscribe(...)` 调用处源码所属模块决定，与处理器函数定义在哪个模块无关。
-内核使用 `ModuleManager.module_name_for_path` 匹配运行时登记的真实仓库目录，嵌套仓库取最内层模块，
-支持独立仓库和符号链接，不依赖 Python 包名前缀或固定目录。源码未注册时同步抛出 `ModuleLoadError`，
-不注册订阅；应在模块发现完成后的 `startup()` 中订阅。
+`ComlinkBus` 通过共享的 `ModuleMetadataManager.find` 查询调用处源码所属的完整元数据，
+管理中心首次向上查找第一个 `module.yaml`，之后复用已读清单及其绝对目录。缓存命中只做带目录边界的前缀匹配，不再访问文件系统。模块不支持嵌套，
+独立仓库目录可以与模块名不同。找不到清单或清单无效时同步抛出 `ModuleLoadError`，不注册订阅。
+归属解析不依赖模块发现或启动，实际订阅仍放在 `startup()` 中，等待事件核心就绪后执行。
 
 | 选项 | 行为 |
 | --- | --- |
@@ -110,7 +111,6 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 ```python
 from alira.kernel.comlink import ApixEvent, bus
 from alira.modules.agent.src.shared.events import AGENT_CONTEXT_LOAD_MESSAGES
-
 
 @bus.subscriber
 class ContextListener:
@@ -273,9 +273,9 @@ async with bus.expect_event("completed", module="worker", point="processed", tim
 ## 方法扩展点
 
 `method_comlink(extension_point, extension_name=None, time_out=None)` 用于异步函数，
-`extension_point` 为 `"entry"`、`"exit"` 或 `"both"`。内核将 `@method_comlink(...)` 所在源码文件与本次运行
-已注册模块的真实仓库目录匹配，自动使用所属 `BaseModule.name` 作为事件名前缀，无需传入模块名，
-也不依赖固定源码目录或 Python 包名前缀。
+`extension_point` 为 `"entry"`、`"exit"` 或 `"both"`。内核从 `@method_comlink(...)` 所在源码文件向上定位
+`module.yaml`，自动使用清单中的模块名作为事件名前缀，无需传入模块名，
+不依赖模块注册状态、固定源码目录或 Python 包名前缀。
 它发布 `<module>.<extension_name>.entry` / `.exit`，未指定扩展名时使用被装饰函数名。
 
 ```python
@@ -286,11 +286,11 @@ async def compute(value: int) -> int:
     return value * 2
 ```
 
-归属在装饰时确定并固定，调用时复用事件名。内核读取选中模块的 `module.yaml` 并登记源码目录后，
-才导入入口，因此可直接在 `main.py` 中装饰函数。装饰不需要事件核心，函数可在 `startup()` 中调用。
+归属在装饰时从源码所属的 `module.yaml` 确定，调用时复用事件名。可直接导入并装饰函数，
+无需执行模块发现、创建模块实例或启动事件核心。函数可在 `startup()` 中调用。
 归属由应用装饰器的位置决定，在 A 模块中装饰从 B 模块导入的函数，事件归属 A。
-被装饰函数定义在哪里、之后由谁调用都不改变归属。嵌套仓库取最内层已注册模块。
-装饰处源码不属于任何已注册模块时，装饰即抛出 `ModuleLoadError`，不会发布事件或执行函数。
+被装饰函数定义在哪里、之后由谁调用都不改变归属。模块不支持嵌套。
+装饰处源码向上找不到有效清单时，装饰即抛出 `ModuleLoadError`，不会发布事件或执行函数。
 
 处理器收到的 `event.context` 同样是 `ReqRespDTO`，请求与扩展响应分开保存：
 

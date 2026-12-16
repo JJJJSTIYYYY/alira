@@ -1,5 +1,6 @@
 """The optional user command runs the installed package without uv."""
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -44,8 +45,10 @@ async def test_first_empty_invocation_installs_once_and_launcher_runs_without_uv
     prompt.assert_called_once()
     assert "usage: alira" in capsys.readouterr().out
     launcher = command_home / ".local/bin/alira"
-    result = subprocess.run(
+    result = await asyncio.to_thread(
+        subprocess.run,
         [str(launcher), "--help"],
+        check=False,
         env=os.environ,
         capture_output=True,
         text=True,
@@ -97,7 +100,7 @@ def test_existing_user_command_is_preserved_and_can_be_retried(
     with pytest.raises(FileExistsError, match="preserved"):
         bootstrap.offer_command_install()
     assert command.read_text() == "existing command"
-    assert not (command_home / ".alira/command-install.json").exists()
+    assert not (bootstrap.config.deployment_state_directory() / "command-install.json").exists()
 
 
 def test_current_global_console_script_is_already_installed(command_home, monkeypatch):
@@ -134,6 +137,7 @@ def test_bash_login_can_resolve_the_installed_command(
 
     result = subprocess.run(
         ["/bin/bash", "--login", "-c", "command -v alira; printf '%s\\n' \"$PATH\""],
+        check=False,
         env=os.environ,
         capture_output=True,
         text=True,
@@ -220,3 +224,39 @@ def test_windows_path_is_persisted_once_and_broadcast(monkeypatch, previous):
         .count(r"c:\users\example\bin")
         == 1
     )
+
+
+def test_deployments_prompt_independently_and_latest_launcher_selects_package(
+    command_home, monkeypatch, tmp_path
+):
+    prompt = Mock(return_value='y')
+    monkeypatch.setattr('builtins.input', prompt)
+    roots = []
+    for name in ('first', 'second'):
+        package = tmp_path / name / 'alira'
+        package.mkdir(parents=True)
+        (package / '__init__.py').touch()
+        (package / 'main.py').write_text(
+            'import sys\ndef main():\n'
+            f'    print({name!r}, *sys.argv[1:])\n'
+        )
+        roots.append(package)
+        monkeypatch.setattr(bootstrap.config, 'deployment_directory', lambda package=package: package)
+        bootstrap.offer_command_install()
+        bootstrap.offer_command_install()
+        assert (bootstrap.config.deployment_state_directory() / 'command-install.json').exists()
+        launcher = command_home / '.local/bin/alira'
+        result = subprocess.run(
+            [str(launcher), 'argument with spaces'], cwd=tmp_path,
+            capture_output=True, text=True, check=True,
+        )
+        assert result.stdout.strip() == f'{name} argument with spaces'
+    assert prompt.call_count == 2
+    # Returning to the older deployment does not steal the global command back.
+    monkeypatch.setattr(bootstrap.config, 'deployment_directory', lambda: roots[0])
+    bootstrap.offer_command_install()
+    assert prompt.call_count == 2
+    result = subprocess.run(
+        [str(launcher)], cwd=tmp_path, capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() == 'second'

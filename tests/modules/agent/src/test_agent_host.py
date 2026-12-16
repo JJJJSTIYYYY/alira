@@ -39,8 +39,6 @@ def test_import_does_not_register_handlers_or_load_inactive_loop():
 import sys
 from alira.kernel.comlink import bus
 assert not bus.get_event_runtime_status().initialized
-from alira.kernel.module import module_manager
-module_manager.discover(names=["agent"])
 from alira.modules.agent.src.agent_host import AgentHost
 from alira.modules.agent.src.core import context, loop
 from alira.modules.agent.src.core.bot import AliraBot

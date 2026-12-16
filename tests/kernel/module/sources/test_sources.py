@@ -15,8 +15,8 @@ import pytest
 from alira.kernel.module.dependencies import DependencyError
 from alira.kernel.module.sources import archive as sources
 from alira.kernel.module.sources.archive import (
+    install_source,
     prepare_source,
-    publish_source,
     source_hash,
     uninstall_sources,
 )
@@ -53,7 +53,7 @@ async def test_publication_inspects_without_executing_source(
         entry="raise AssertionError('entry executed')\n",
     )
     published = []
-    name, metadata = await publish_source(
+    name, metadata = await install_source(
         str(source), modules_root, on_publish=published.append
     )
     assert name == "plugin"
@@ -97,13 +97,13 @@ async def test_cross_filesystem_publication_preserves_atomic_destination(
     monkeypatch.setattr(sources.shutil, "copytree", copy)
     if copy_fails:
         with pytest.raises(OSError, match="copy failed"):
-            await publish_source(
+            await install_source(
                 str(archive), modules_root, on_publish=published.append
             )
         assert not destination.exists()
         assert published == []
     else:
-        await publish_source(str(archive), modules_root, on_publish=published.append)
+        await install_source(str(archive), modules_root, on_publish=published.append)
         assert (destination / "src/service.py").read_text() == "value = 42\n"
         assert published == ["plugin"]
     assert not list(modules_root.glob(".alira-publish-*"))
@@ -122,12 +122,12 @@ async def test_publication_receipts_are_scoped_to_source_root(
         return prepare(source, directory, ref)
 
     monkeypatch.setattr(sources, "prepare_source", record_preparation)
-    await publish_source(str(archive), modules_root)
+    await install_source(str(archive), modules_root)
     other_root = tmp_path / "other-modules"
     shutil.copytree(modules_root, other_root)
-    await publish_source(str(archive), other_root)
+    await install_source(str(archive), other_root)
     assert len(prepared) == 2
-    await publish_source(str(archive), modules_root)
+    await install_source(str(archive), modules_root)
     assert len(prepared) == 2
 
 
@@ -135,14 +135,14 @@ async def test_identical_retry_leaves_files_and_bytecode_untouched(
     modules_root, tmp_path
 ):
     archive = module_zip(tmp_path / "plugin.zip")
-    _, metadata = await publish_source(str(archive), modules_root)
+    _, metadata = await install_source(str(archive), modules_root)
     target = modules_root / "plugin/main.py"
     timestamp = target.stat().st_mtime_ns
     bytecode = target.parent / "__pycache__/main.cpython-312.pyc"
     bytecode.parent.mkdir()
     bytecode.write_bytes(b"compiled cache")
     published = []
-    assert await publish_source(
+    assert await install_source(
         str(archive),
         modules_root,
         expected_hash=metadata["sha256"],
@@ -153,7 +153,7 @@ async def test_identical_retry_leaves_files_and_bytecode_untouched(
     assert published == []
     target.write_text("local edits")
     with pytest.raises(DependencyError, match="different content"):
-        await publish_source(str(archive), modules_root)
+        await install_source(str(archive), modules_root)
     assert target.read_text() == "local edits"
 
 
@@ -164,12 +164,12 @@ async def test_partial_batch_retains_published_sources_for_retry(
     second = tmp_path / "second.zip"
     with pytest.raises(DependencyError, match="local ZIP"):
         for archive in (first, second):
-            await publish_source(str(archive), modules_root)
+            await install_source(str(archive), modules_root)
     assert (modules_root / "first/main.py").exists()
     timestamp = (modules_root / "first/main.py").stat().st_mtime_ns
     module_zip(second, name="second")
     for archive in (first, second):
-        await publish_source(str(archive), modules_root)
+        await install_source(str(archive), modules_root)
     assert (modules_root / "first/main.py").stat().st_mtime_ns == timestamp
     assert (modules_root / "second/main.py").exists()
 
@@ -177,7 +177,7 @@ async def test_partial_batch_retains_published_sources_for_retry(
 async def test_locked_hash_mismatch_never_publishes(modules_root, tmp_path):
     archive = module_zip(tmp_path / "plugin.zip")
     with pytest.raises(DependencyError, match="hash does not match"):
-        await publish_source(str(archive), modules_root, expected_hash="0" * 64)
+        await install_source(str(archive), modules_root, expected_hash="0" * 64)
     assert not (modules_root / "plugin").exists()
     staging = Path(sources.config.ALIRA_HOME_PROJECTS) / ".alira-staging"
     assert not list(staging.glob("source-*"))
@@ -195,7 +195,7 @@ async def test_directory_sources_are_copied_without_generated_files(
     (root / "stray.pyc").write_bytes(b"bytecode")
     (root / "__pycache__").mkdir()
     (root / "__pycache__/main.pyc").write_bytes(b"bytecode")
-    await publish_source(str(root), modules_root)
+    await install_source(str(root), modules_root)
     assert not (modules_root / "plugin/.git").exists()
     assert not (modules_root / "plugin/stray.pyc").exists()
     assert not (modules_root / "plugin/__pycache__").exists()
@@ -218,7 +218,7 @@ async def test_local_directory_symlinks_cannot_import_external_content(
         target.write_text("external")
     (root / "link").symlink_to(target, target_is_directory=is_directory)
     with pytest.raises(DependencyError, match="symbolic links|regular files"):
-        await publish_source(str(root), modules_root)
+        await install_source(str(root), modules_root)
     assert not (modules_root / "plugin").exists()
 
 
@@ -239,7 +239,7 @@ async def test_cancellation_joins_preparation_before_cleaning_staging(
         return original(source, directory, ref)
 
     monkeypatch.setattr(sources, "prepare_source", paused)
-    task = asyncio.create_task(publish_source(str(archive), modules_root))
+    task = asyncio.create_task(install_source(str(archive), modules_root))
     assert await asyncio.to_thread(entered.wait, 1)
     task.cancel()
     release.set()
@@ -263,7 +263,7 @@ async def test_github_source_preserves_revision(
         return io.BytesIO(archive.read_bytes())
 
     monkeypatch.setattr(sources, "urlopen", download)
-    _, metadata = await publish_source(
+    _, metadata = await install_source(
         "https://github.com/owner/repository.git", modules_root, ref
     )
     suffix = {None: "", "v1.0": "/v1.0", "feature/modules": "/feature%2Fmodules"}[ref]
@@ -273,7 +273,7 @@ async def test_github_source_preserves_revision(
     assert metadata["type"] == "git"
     assert metadata["url"] == "https://github.com/owner/repository.git"
     assert metadata.get("ref") == ref
-    assert await publish_source(
+    assert await install_source(
         "https://github.com/owner/repository.git", modules_root, ref
     ) == ("plugin", metadata)
     assert len(requested) == 1
@@ -469,19 +469,19 @@ async def test_receipt_retry_skips_extraction_and_download(
     modules_root, tmp_path, monkeypatch
 ):
     archive = module_zip(tmp_path / "plugin.zip")
-    result = await publish_source(str(archive), modules_root)
+    result = await install_source(str(archive), modules_root)
 
     def unexpected(*args, **kwargs):
         raise AssertionError("source was prepared again")
 
     monkeypatch.setattr(sources, "prepare_source", unexpected)
-    assert await publish_source(str(archive), modules_root) == result
+    assert await install_source(str(archive), modules_root) == result
 
 
 async def test_modified_archive_invalidates_retry_receipt(modules_root, tmp_path):
     archive = module_zip(tmp_path / "plugin.zip")
-    await publish_source(str(archive), modules_root)
+    await install_source(str(archive), modules_root)
     module_zip(archive, entry="# modified entry\n")
     with pytest.raises(DependencyError, match="different content"):
-        await publish_source(str(archive), modules_root)
+        await install_source(str(archive), modules_root)
     assert (modules_root / "plugin/main.py").read_text() == "# lifecycle entry\n"

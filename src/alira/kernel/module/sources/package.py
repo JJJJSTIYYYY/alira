@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from alira.kernel.module.dependencies.types import DependencyError
-from alira.kernel.module.manifest import ManifestLoader
+from alira.utils.yaml import UniqueKeySafeLoader
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ def read_package(path: Path) -> list[PackageSource]:
     """
     path = path.expanduser().resolve()
     try:
-        data = yaml.load(path.read_text(encoding="utf-8"), Loader=ManifestLoader)
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader)
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise DependencyError(
             "Cannot read package.yml; check the file and YAML syntax"

@@ -11,6 +11,7 @@ import pytest
 
 from alira.kernel.module.dependencies import DependencyError
 from alira.kernel.module.dependencies.uv import EMPTY_LOCK
+from alira.kernel.module.metadata import module_metadata_manager
 
 
 def declare(root, name, *, required=(), version="1"):
@@ -118,16 +119,22 @@ async def test_cancelled_package_install_restores_files_but_retains_source(
     assert (manager.modules_dir / "after/main.py").is_file()
 
 
-async def test_declared_version_mismatch_requires_explicit_add(managed):
+async def test_declared_version_mismatch_requires_explicit_add(
+    managed, module_manager_factory, monkeypatch,
+):
     directory = declare(managed.modules_dir, "demo")
     await managed.add("demo", no_sync=True)
     snapshot = managed._dependencies.ledger.snapshot()
     (directory / "module.yaml").write_text("name: demo\nversion: '2'")
+    # Model the fresh singleton state of the next CLI process.
+    monkeypatch.setattr(module_metadata_manager, "_modules", {})
+    restarted = module_manager_factory(managed.modules_dir)
+    restarted._dependencies.ledger = managed._dependencies.ledger
     with pytest.raises(DependencyError, match="declares version"):
-        await managed.lock()
+        await restarted.lock()
     assert managed._dependencies.ledger.snapshot() == snapshot
-    await managed.add("demo", no_sync=True)
-    assert managed._dependencies.ledger.read_lock()["modules"]["demo"]["version"] == "2"
+    await restarted.add("demo", no_sync=True)
+    assert restarted._dependencies.ledger.read_lock()["modules"]["demo"]["version"] == "2"
 
 
 async def test_locked_operations_reject_a_lock_pointing_to_a_different_repository(
@@ -460,7 +467,16 @@ def test_state_directory_is_fixed_under_home(tmp_path, monkeypatch):
     monkeypatch.setenv("ALIRA_HOME", str(tmp_path / "ignored-home"))
     manager = ModuleManager._new_for_tests()
     manager.modules_dir = root
-    identity = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
+    identity = hashlib.sha256(str(config.deployment_directory()).encode()).hexdigest()[:16]
     assert manager._dependencies.ledger.directory == home / ".alira/projects" / identity
     assert manager._home == home / ".alira"
     assert not home.exists()
+
+
+def test_changing_discovery_directory_preserves_deployment_state(tmp_path, module_manager_factory):
+    manager = module_manager_factory(tmp_path / 'first-sources')
+    ledger = manager._dependencies.ledger
+    ledger.write_declaration({'format': 2, 'requires-kernel': '', 'modules': {}})
+    manager.modules_dir = tmp_path / 'other-sources'
+    assert manager._dependencies.ledger is ledger
+    assert manager._dependencies.ledger.path.is_file()

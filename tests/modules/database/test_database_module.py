@@ -3,15 +3,13 @@
 import subprocess
 import sys
 import threading
-from importlib import import_module
 from pathlib import Path
 
 import pytest
 
 from alira._version import __version__
 from alira.kernel.comlink import ReqRespDTO, bus, get_result
-from alira.kernel.module import BaseModule
-from alira.kernel.module.discovery.catalog import ModuleSpec
+from alira.kernel.module.metadata import ModuleMetadataManager
 from alira.modules.agent.src.shared.events import (
     AGENT_GENERATION_CREATE,
     GenerationCreateRequest,
@@ -22,10 +20,7 @@ from alira.modules.database.src.services.data import DataService
 
 
 @pytest.fixture
-async def store(tmp_path, monkeypatch, module_manager_factory):
-    sources = module_manager_factory()
-    sources.discover(names=["database"])
-    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", sources)
+async def store(tmp_path, monkeypatch):
     from alira.modules.database.src import database_host as host_module
 
     manager = StoreManager(
@@ -65,7 +60,7 @@ assert not any(name in sys.modules for name in ('sqlalchemy', 'my_llm', 'pydanti
         [sys.executable, "-c", script], check=True, capture_output=True, text=True,
     )
     directory = Path(__file__).resolve().parents[3] / "src/alira/modules/database"
-    spec = ModuleSpec.read(directory, name="database")
+    spec = ModuleMetadataManager._new_for_tests().read(directory, name="database")
     assert spec.version == __version__
     assert "aiosqlite>=0.21.0" in spec.requirements
     assert spec.required_modules == []
@@ -87,10 +82,9 @@ assert not any(name in sys.modules for name in ('sqlalchemy', 'my_llm', 'pydanti
 
 
 async def test_builtin_discovery_load_health_and_kernel_shutdown(
-    store, core_lifecycle, module_manager_factory, kernel_lifecycle, monkeypatch,
+    store, core_lifecycle, module_manager_factory, kernel_lifecycle,
 ):
     manager = module_manager_factory()
-    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
     manager.discover(names=["database"])
     core_lifecycle.register(manager)
     async with kernel_lifecycle.lifespan():
@@ -147,13 +141,10 @@ async def test_failed_startup_cleans_partial_store_and_reports_unhealthy(
 
 
 async def test_loading_agent_starts_database_before_generation_requests(
-    store, core_lifecycle, module_manager_factory, kernel_lifecycle, monkeypatch,
+    store, core_lifecycle, module_manager_factory, kernel_lifecycle, comlink_test_sources,
 ):
     manager = module_manager_factory()
-    manager._registry.register(
-        BaseModule("caller", "1"), directory=Path(__file__).resolve().parent,
-    )
-    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
+    comlink_test_sources(Path(__file__).resolve().parent, "caller")
     core_lifecycle.register(manager)
     async with kernel_lifecycle.lifespan():
         await manager.load("agent", verify_dependencies=False)

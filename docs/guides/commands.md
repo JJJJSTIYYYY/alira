@@ -6,7 +6,7 @@
 ## 源码、声明和锁
 
 模块目录存在只代表有源码。`add` 声明要管理的模块及其前置模块，并生成模块依赖锁。
-`sync` 按已有声明同步，不会自动启用所有源码。状态存放位置见[配置与状态](configuration.md#状态目录)。
+`sync` 按已有声明同步，不会自动启用所有源码。文件位置及命令的读写关系见[系统文件与读写流程](system-files.md)。
 
 | 命令 | 作用 |
 | --- | --- |
@@ -62,7 +62,7 @@ Python 包安装到执行 Alira 的解释器，而不是单独的模块环境。
 
 dev 组来自内置模块根向上最近的 `pyproject.toml`，支持引用组、extras 和适用的环境标记；不会分别读取外部模块仓库的 dev 组。
 `sync`、`remove` 和 `uninstall` 均保留这些已安装的开发依赖；这项保护不会安装缺失的开发依赖，也不统一项目锁与模块锁的版本。
-补齐项目环境使用 `uv sync --locked --inexact`；版本反复切换的处理见[常见问题](faq.md#为什么每次运行都卸载并重新安装同一个包)。
+补齐项目环境使用 `uv sync --locked --inexact`；版本反复切换的处理见[常见问题](troubleshooting.md#为什么每次运行都卸载并重新安装同一个包)。
 
 Python 依赖来自 [`module.yaml` 的 requirements 列表](../modules/declaration-lifecycle.md#两种依赖)。每项写一条包依赖，索引地址等解析选项由 uv 环境配置提供。
 
@@ -93,12 +93,12 @@ modules:
 ## 删除源码与恢复
 
 `remove --purge` 和 `uninstall` 优先将源码送入系统回收站。
-待删除目录内包含未选中的模块时，命令在修改前报错；整批删除嵌套模块时，只备份和删除最外层目录一次。
+待删除目录包含未选中的已知模块源码时，命令在修改前报错。
 回收站失败时，会询问是否永久删除剩余源码；仅输入完整的 `y` 或 `Y` 确认。
 `n`、`N`、其他输入或无法读取 stdin 均取消，恢复本次源码和状态，不卸载依赖包。
 源码删除或后续包操作失败时会尝试恢复源码、声明和锁；已经发生的包变动需要后续 `sync` 修复。
 
-崩溃残留 journal 的处理、`--repair` 参数及退出码见[状态恢复](configuration.md#中断后的恢复)。
+崩溃残留 journal 的处理、`--repair` 参数及退出码见[状态恢复](troubleshooting.md#中断后的恢复)。
 `add`、`install`、`remove`、`uninstall`、`sync` 支持 `--repair`；`lock --repair` 与 `lock --check` 互斥。
 
 `migrate` 的输入是 `~/.alira/modules.json` 与 `~/.alira/pylock.toml`，要求对应模块已有清单，版本和依赖与原记录一致。依赖指纹按每行一项、末尾换行的普通依赖文件核对，无法匹配时须通过 `add` 重新求解。

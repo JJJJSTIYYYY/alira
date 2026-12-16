@@ -17,7 +17,11 @@ from zipfile import BadZipFile, ZipFile
 
 from alira.kernel.module.dependencies.ledger import DependencyLedger
 from alira.kernel.module.dependencies.types import DependencyError
-from alira.kernel.module.discovery.catalog import ModuleSpec, module_directory
+from alira.kernel.module.discovery.catalog import module_directory
+from alira.kernel.module.metadata import (
+    ModuleSpec,
+    module_metadata_manager,
+)
 from alira.shared.application import config
 
 _GENERATED_DIRECTORIES = {
@@ -217,7 +221,7 @@ def _source_receipt(
     return staging / f"receipt-{key}.json"
 
 
-async def publish_source(
+async def install_source(
     source: str,
     modules_root: Path,
     ref: str | None = None,
@@ -225,7 +229,7 @@ async def publish_source(
     expected_hash: str | None = None,
     on_publish: Callable[[str], None] | None = None,
 ) -> tuple[str, dict]:
-    """Validate and publish one ZIP, directory or GitHub repository source.
+    """Prepare, validate and install module source into a managed local directory.
 
     Args:
         source: Local ZIP/directory path or GitHub repository URL.
@@ -265,15 +269,15 @@ async def publish_source(
     expected = expected_hash.removeprefix("sha256:") if expected_hash else None
     if receipt.exists():
         record = json.loads(receipt.read_text(encoding="utf-8"))
-        name, metadata = record["name"], record["source"]
+        name, origin = record["name"], record["source"]
         destination = module_directory(modules_root, name)
-        digest = metadata["sha256"]
+        digest = origin["sha256"]
         if destination.is_dir() and (expected is None or expected == digest):
             if source_hash(destination) != digest:
                 raise DependencyError(
                     f"Module '{name}' already exists with different content; existing sources are preserved"
                 )
-            return name, metadata
+            return name, origin
     staging.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="source-", dir=staging) as temporary:
         spec = await prepare_module_source(source, Path(temporary), ref)
@@ -284,11 +288,11 @@ async def publish_source(
             )
         destination = module_directory(modules_root, spec.name)
         if urlsplit(source).scheme == "https":
-            metadata = {"type": "git", "url": source, "sha256": digest}
+            origin = {"type": "git", "url": source, "sha256": digest}
             if ref is not None:
-                metadata["ref"] = ref
+                origin["ref"] = ref
         else:
-            metadata = {
+            origin = {
                 "type": "path",
                 "path": str(Path(source).expanduser().resolve()),
                 "sha256": digest,
@@ -302,7 +306,7 @@ async def publish_source(
         DependencyLedger.atomic_write(
             receipt,
             json.dumps(
-                {"name": spec.name, "source": metadata}, sort_keys=True
+                {"name": spec.name, "source": origin}, sort_keys=True
             ).encode(),
         )
         if not exists:
@@ -319,7 +323,7 @@ async def publish_source(
                     os.replace(prepared, destination)
             if on_publish is not None:
                 on_publish(spec.name)
-        return spec.name, metadata
+        return spec.name, origin
 
 
 @contextmanager
@@ -412,7 +416,7 @@ def uninstall_sources(directories: Collection[Path]) -> Iterator[None]:
 
 
 async def prepare_module_source(
-    source: str, directory: Path, ref: str | None = None
+    source: str, directory: Path, ref: str | None = None,
 ) -> ModuleSpec:
     """Prepare a source asynchronously and inspect its static module specification.
 
@@ -441,6 +445,6 @@ async def prepare_module_source(
     except asyncio.CancelledError:
         await asyncio.gather(preparing, return_exceptions=True)
         raise
-    if not (root / "src").is_dir():
+    if not (root / "src").is_dir() or not (root / "main.py").is_file():
         raise DependencyError("Module source must contain module.yaml, main.py and src/")
-    return ModuleSpec.read(root)
+    return module_metadata_manager.read(root)

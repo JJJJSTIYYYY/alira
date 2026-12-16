@@ -21,10 +21,8 @@ from packaging.version import Version
 
 from alira._version import __version__
 from alira.kernel.module.dependencies.types import DependencyError, DependencyLockError
-from alira.kernel.module.discovery.resolution import (
-    parse_module_requirement,
-    validate_module_name,
-)
+from alira.kernel.module.discovery.resolution import parse_module_requirement
+from alira.kernel.module.metadata import validate_module_name
 
 
 def _json_bytes(data: Mapping) -> bytes:
@@ -274,7 +272,7 @@ class DependencyLedger:
 
     def _lock_error(self) -> DependencyLockError:
         """Describe the current owner, using lock.info only for diagnostics."""
-        message = "another alira command is using this modules directory"
+        message = "another alira command is using this deployment"
         try:
             info = json.loads(self.lock_info.read_bytes())
             message += (
@@ -405,6 +403,8 @@ class DependencyLedger:
                     restoring.result()
                     self.journal.unlink()
                 except OSError as exc:
+                    # CLI management and launch preflight run before the kernel
+                    # lifecycle; report directly without starting the log writer.
                     print(
                         f"Could not restore module state: {exc}; run alira lock to repair.",
                         file=sys.stderr,

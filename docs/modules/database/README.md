@@ -1,8 +1,14 @@
-# Database 事件接口
+# Database 模块
+
+[返回模块文档](../README.md)
 
 database 是随 Alira 发布的内置模块。声明需要使用存储的模块时，在 `required_modules` 中加入
 `"database"`，使数据库在消费者启动前就绪、在消费者退出后关闭。agent 已声明此依赖。
-源码存在不等于已部署，声明与安装命令见[命令与依赖管理](../guides/commands.md)。
+源码存在不等于已部署，声明与安装命令见[命令与依赖管理](../../guides/commands.md)。
+
+本文说明事件接口与生命周期；消息表、分支装配和删除事务见[消息树与压缩消息存储](../../development/modules/database.md)。
+模块身份、版本和依赖声明位于 [`module.yaml`](../../../src/alira/modules/database/module.yaml)，
+运行时设置见[database 配置](../../guides/configuration.md#database)，数据文件位置见[系统文件](../../guides/system-files.md#其他持久文件)。
 
 ## 上下文读写
 
@@ -40,7 +46,6 @@ from alira.modules.database.src.shared.events import (
 )
 from alira.shared.type import ModuleNotLoadedError
 
-
 async def list_users():
     event = await bus.post_and_wait(
         event_name=DATABASE_QUERY,
@@ -52,7 +57,7 @@ async def list_users():
     return result
 ```
 
-函数应位于已注册模块内。总线将事件名加上调用模块前缀，例如 `tool.store.query`；
+函数应位于包含 `module.yaml` 的模块源码目录内。总线将事件名加上调用模块前缀，例如 `tool.store.query`；
 database 监听所有来源的 `*.store.query`，不会冒用发布方的模块身份。
 `DatabaseQueryRequest.action`、`payload` 对应 StoreExecutor 的动作和参数；
 `DatabaseQueryResponse` 保留 `success`、`code`、`messages` 字段，调用方检查 `result.code == 0` 判断业务成功。
@@ -69,4 +74,4 @@ DatabaseHost 使用 `@bus.subscriber` 声明类，三个处理方法分别通过
 `shutdown()` 先 `await bus.aunhandle(host)` 注销该对象并等待已捕获的调用结束，再释放存储线程。
 已经捕获但尚未进入方法的请求仍在存储可用时完成，关闭过程不重新启动服务。
 健康检查同时检查存储和对象订阅是否就绪，注销等待期间报告不健康，不发出 SQL 查询。
-表结构、锚点外键、删除事务和索引见[消息树与压缩消息存储](../development/database-messages.md)。
+表结构、锚点外键、删除事务和索引见[消息树与压缩消息存储](../../development/modules/database.md)。

@@ -569,7 +569,7 @@ async def test_list_reads_installed_versions_without_sources_or_dependency_check
         Mock(side_effect=AssertionError("Module discovery invoked")),
     )
     monkeypatch.setattr(
-        "alira.kernel.module.discovery.catalog.ModuleCatalog.names",
+        "alira.kernel.module.metadata.ModuleMetadataManager.names",
         Mock(side_effect=AssertionError("Source scan invoked")),
     )
     await cli.run(["list"])

@@ -172,14 +172,14 @@ async def test_added_consumer_must_also_satisfy_retained_deployment_constraints(
 
 
 def test_kernel_requirement_defaults_and_static_version_fields(tmp_path):
-    from alira.kernel.module.discovery.catalog import ModuleSpec
+    from alira.kernel.module.metadata import ModuleMetadataManager
 
     assert BaseModule("demo", "1").required_kernel == ">=3.0.0"
     folder = tmp_path / "demo"
     folder.mkdir()
     (folder / "main.py").touch()
     (folder / "module.yaml").write_text("name: demo\nversion: 1.2.3\nrequired_kernel: '>=3,<4'")
-    spec = ModuleSpec.read(folder)
+    spec = ModuleMetadataManager._new_for_tests().read(folder)
     assert spec.version == "1.2.3"
     assert spec.required_kernel == ">=3,<4"
 

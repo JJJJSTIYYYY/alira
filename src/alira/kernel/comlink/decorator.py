@@ -1,7 +1,7 @@
 """Decorator-based extension points for asynchronous module callables.
 
 Event ownership follows the source file that applies the decorator, matched
-against source locations recorded by runtime module discovery.
+against module.yaml locations owned by ModuleMetadataManager.
 """
 
 import asyncio
@@ -16,7 +16,7 @@ from apixis import ApixEvent, EventType
 
 from alira.kernel.comlink.bus import bus
 from alira.kernel.comlink.event import ReqRespDTO, check_event
-from alira.kernel.module import module_manager
+from alira.kernel.module.metadata import module_metadata_manager
 from alira.shared import logger
 
 type ComlinkPoint = Literal["entry", "exit"]
@@ -97,20 +97,18 @@ def method_comlink(
         ValueError: If ``extension_point`` is unsupported.
         TypeError: If the decorated object is not an async function.
         ModuleLoadError: On decoration, the decorator's source is not owned by a
-            registered module. The kernel records selected source directories
-            before importing their entries.
+            module.yaml. Discovery and module startup are not required.
 
     Notes:
         Decoration binds event names to the module owning the source
-        file that applies this decorator, using runtime-registered repository
-        locations. Ownership follows the ``@method_comlink`` line, not the
+        file that applies this decorator, using its ancestor module.yaml.
+        Ownership follows the ``@method_comlink`` line, not the
         decorated function's definition, so decorating a function imported from
-        another repository binds the decorating module. Nested repositories use
-        the innermost owner; later callers do not change ownership. No fixed
+        another repository binds the decorating module. Modules cannot be nested.
+        Later callers do not change ownership. No fixed
         source directory or Python package prefix is required. Source ownership
-        comes from module.yaml and is available while main.py is imported,
-        before the kernel constructs the module instance. Decoration requires
-        no event core.
+        comes from module.yaml without requiring a module instance, discovery
+        or an event core.
         This decorator publishes events and registers no handlers. Handler names
         and their automatic module prefixes are managed by bus.subscribe.
     """
@@ -128,7 +126,7 @@ def method_comlink(
                 f"method_comlink can only decorate async functions, got {func!r}."
             )
 
-        module_name = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        module_name = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         event_name = f"{module_name}.{extension_name or func.__name__}"
         entry_event, exit_event = f"{event_name}.entry", f"{event_name}.exit"
 

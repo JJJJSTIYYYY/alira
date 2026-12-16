@@ -582,6 +582,29 @@ class AliraLogHandler(logging.Handler):
             self.handleError(record)
 
 
+def get_uvicorn_log_config() -> dict[str, Any]:
+    """Return Uvicorn logging configuration forwarding records to shared logger.
+
+    Pass the result as ``uvicorn.Config(..., log_config=get_uvicorn_log_config())``.
+    Uvicorn handlers are replaced so each record reaches Alira once; application
+    settings control level filtering. Other loggers remain enabled and unchanged.
+    Constructing the dictionary does not configure logging or start the log writer.
+    File output is owned by the application's logger lifecycle.
+    """
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "handlers": {"alira": {"()": AliraLogHandler}},
+        "loggers": {
+            "uvicorn": {"handlers": ["alira"], "level": "DEBUG", "propagate": False},
+            **{
+                name: {"handlers": [], "level": "NOTSET", "propagate": True}
+                for name in ("uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+            },
+        },
+    }
+
+
 def _shutdown() -> None:
     try:
         Logger._writer.stop()

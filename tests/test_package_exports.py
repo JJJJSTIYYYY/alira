@@ -13,7 +13,7 @@ import pytest
     "alira.shared.logger", "alira.shared.type", "alira.shared.computer", "alira.kernel.module",
     "alira.kernel.comlink", "alira.kernel.comlink.bus", "alira.kernel.comlink.event",
     "alira.kernel.module.discovery.catalog", "alira.kernel.module.discovery.resolution",
-    "alira.kernel.module.manifest",
+    "alira.kernel.module.metadata",
     "alira.kernel.module.runtime.registry", "alira.kernel.module.runtime.lifecycle",
     "alira.kernel.module.sources.archive", "alira.kernel.module.sources.package",
     "alira.kernel.module.sources.scaffold", "alira.kernel.module.dependencies.deployment",
@@ -45,18 +45,22 @@ for package in (utils, shared, kernel, lifespan, comlink, modules, dependencies,
         assert getattr(package, name) is not None
 assert shared.logger is import_module("alira.shared.logger").logger
 assert shared.Logger is import_module("alira.shared.logger").Logger
+assert shared.get_uvicorn_log_config is import_module("alira.shared.logger").get_uvicorn_log_config
 assert shared.ModuleNotLoaded is import_module("alira.shared.type").ModuleNotLoaded
 assert shared.ModuleNotLoadedError is import_module("alira.shared.type").ModuleNotLoadedError
 assert shared.Computer is import_module("alira.shared.computer").Computer
 assert shared.computer is import_module("alira.shared.computer").computer
 assert shared.Computer() is shared.computer
 assert utils.YamlConfig is import_module("alira.utils.config").YamlConfig
+assert utils.UniqueKeySafeLoader is import_module("alira.utils.yaml").UniqueKeySafeLoader
 assert shared.config is import_module("alira.shared.application.config")
 for name in ("ALIRA_HOME", "ALIRA_HOME_PROJECTS", "ALIRA_HOME_LOGS", "ALIRA_HOME_TMP"):
     assert getattr(shared, name) == getattr(shared.config, name)
 for name in ("COMPUTER_POOL_SIZE", "COMPUTER_KEEP_ALIVE_MS"):
     assert getattr(shared, name) == getattr(shared.config, name)
 assert kernel.module_manager is import_module("alira.kernel.module").module_manager
+assert kernel.module_metadata_manager is modules.module_metadata_manager
+assert modules.ModuleMetadataManager() is modules.module_metadata_manager
 assert kernel.lifespan is import_module("alira.kernel.initialize").lifespan
 assert not hasattr(kernel, "BaseHost")
 assert not hasattr(comlink, "BaseHost")
@@ -92,10 +96,15 @@ assert kernel.ModuleStatus is modules.ModuleStatus is import_module("alira.kerne
     ("utils", ("alira.shared", "alira.kernel", "alira.modules")),
     ("shared", ("alira.kernel", "alira.modules")),
     ("kernel", ("alira.modules",)),
+    ("kernel/module/metadata.py", (
+        "alira.kernel.comlink", "alira.kernel.module.base_module",
+        "alira.kernel.module.module_manager", "alira.kernel.module.runtime",
+        "alira.kernel.module.discovery", "alira.modules",
+    )),
 ])
 def test_public_layers_only_import_lower_layers(layer, forbidden):
     root = Path(__file__).resolve().parents[1] / "src/alira" / layer
-    for path in root.rglob("*.py"):
+    for path in ([root] if root.is_file() else root.rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.ImportFrom) and node.module:
                 names = [node.module]

@@ -6,6 +6,12 @@ from alira.kernel.module.dependencies import (
     DependencyInfo,
     ModuleLoadError,
 )
+from alira.kernel.module.metadata import (
+    ModuleMetadata,
+    ModuleMetadataManager,
+    ModuleSpec,
+    module_metadata_manager,
+)
 from alira.kernel.module.module_manager import ModuleManager, module_manager
 
 __all__ = [
@@ -14,6 +20,10 @@ __all__ = [
     "DependencyInfo",
     "ModuleLoadError",
     "ModuleManager",
+    "ModuleMetadata",
+    "ModuleMetadataManager",
+    "ModuleSpec",
     "ModuleStatus",
     "module_manager",
+    "module_metadata_manager",
 ]

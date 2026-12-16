@@ -2,7 +2,6 @@
 
 # ruff: noqa: S102 -- Fixed test sources emulate independent module repositories.
 
-from importlib import import_module
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call
 
@@ -23,18 +22,13 @@ from alira.kernel.comlink import (
     set_request,
     set_result,
 )
-from alira.kernel.module import BaseModule, ModuleLoadError
+from alira.kernel.module import ModuleLoadError
 
 
 @pytest.fixture(autouse=True)
-def comlink_manager(module_manager_factory, monkeypatch):
-    """Register this test's source directory as a runtime module."""
-    directory = Path(__file__).resolve().parent
-    manager = module_manager_factory(directory.parent)
-    manager.register(BaseModule(directory.name, "1"))
-    monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
-    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
-    return manager
+def comlink_sources(comlink_test_sources):
+    """Give test-defined callbacks the kernel test namespace."""
+    comlink_test_sources(Path(__file__).resolve().parent, "kernel")
 
 
 async def test_lifecycle_delegates_to_apixis(monkeypatch):
@@ -497,7 +491,7 @@ def test_comlink_rejects_unowned_source_at_decoration(tmp_path, monkeypatch):
     namespace = {"__name__": "alira.modules.kernel.fake"}
     dispatch = AsyncMock()
     monkeypatch.setattr("alira.kernel.comlink.decorator.bus._post_and_wait", dispatch)
-    with pytest.raises(ModuleLoadError, match="No registered module owns"):
+    with pytest.raises(ModuleLoadError, match="No module.yaml owns"):
         exec(
             compile(
                 "from alira.kernel.comlink import method_comlink\n"
@@ -514,12 +508,13 @@ def test_comlink_rejects_unowned_source_at_decoration(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("definition", ["other", "library"])
 async def test_comlink_ownership_follows_the_decorating_module(
-    definition, module_manager_factory, monkeypatch, tmp_path
+    definition, tmp_path
 ):
-    manager = module_manager_factory(tmp_path)
-    manager.register(BaseModule("owner", "1"))
-    manager.register(BaseModule("other", "1"))
-    monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
+    for name in ("owner", "other"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "module.yaml").write_text(f"name: {name}\nversion: '1'\n")
+        (directory / "main.py").touch()
     events = []
 
     @bus.subscribe("operation.entry", module="owner")

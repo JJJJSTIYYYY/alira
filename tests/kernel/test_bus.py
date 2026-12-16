@@ -3,22 +3,21 @@
 # ruff: noqa: S102 -- Fixed test sources emulate independent module repositories.
 
 import asyncio
-from importlib import import_module
 from unittest.mock import AsyncMock
 
 import pytest
 
 from alira.kernel.comlink import NotificationDTO, ReqRespDTO, bus, get_result
-from alira.kernel.module import BaseModule, ModuleLoadError
+from alira.kernel.module import ModuleLoadError
 
 
 @pytest.fixture
-def sources(tmp_path, module_manager_factory, monkeypatch):
-    manager = module_manager_factory(tmp_path)
+def sources(tmp_path):
     for name in ("publisher", "consumer", "other"):
-        manager.register(BaseModule(name, "1"))
-        (tmp_path / name).mkdir()
-    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "module.yaml").write_text(f"name: {name}\nversion: '1'\n")
+        (directory / "main.py").touch()
 
     def load(module, source, **values):
         namespace = {"bus": bus, "asyncio": asyncio, "NotificationDTO": NotificationDTO, "ReqRespDTO": ReqRespDTO, **values}
@@ -27,7 +26,7 @@ def sources(tmp_path, module_manager_factory, monkeypatch):
         exec(compile(source, str(path), "exec"), namespace)
         return namespace
 
-    return manager, load
+    return tmp_path, load
 
 
 @pytest.mark.parametrize("scheduled", [False, True])
@@ -234,22 +233,17 @@ async def test_source_module_glob_can_observe_multiple_publishers(sources):
     assert observed == ["publisher.ready", "other.ready"]
 
 
-async def test_nested_and_symlinked_repositories_use_real_innermost_owner(
-    sources, tmp_path, monkeypatch,
-):
-    manager, _ = sources
-    nested = tmp_path / "publisher" / "embedded"
-    nested.mkdir()
-    manager._registry.register(BaseModule("nested", "1"), directory=nested.resolve())
+async def test_symlinked_repository_uses_manifest_owner(sources, tmp_path, monkeypatch):
+    directory = tmp_path / "publisher"
     alias = tmp_path / "alias"
-    alias.symlink_to(nested, target_is_directory=True)
+    alias.symlink_to(directory, target_is_directory=True)
     source = "def publish():\n    return bus.post_and_wait(event_name='ready', context=NotificationDTO())\n"
-    (nested / "entry.py").write_text(source)
+    (directory / "entry.py").write_text(source)
     namespace = {"bus": bus, "NotificationDTO": NotificationDTO, "__name__": "unrelated.package"}
     exec(compile(source, str(alias / "entry.py"), "exec"), namespace)
     monkeypatch.chdir(tmp_path.parent)
     result = await namespace["publish"]()
-    assert result.event_name == "nested.ready"
+    assert result.event_name == "publisher.ready"
 
 
 @pytest.mark.parametrize("operation", [
@@ -261,17 +255,16 @@ async def test_nested_and_symlinked_repositories_use_real_innermost_owner(
     "bus.get_handler_meta('handler')",
     "bus.is_registered('handler')",
 ])
-def test_unregistered_source_fails_before_dispatch(sources, tmp_path, monkeypatch, operation):
+def test_source_without_manifest_fails_before_dispatch(sources, tmp_path, monkeypatch, operation):
     dispatch = AsyncMock()
     monkeypatch.setattr("apixis.post_event", dispatch)
     monkeypatch.setattr("apixis.post_and_wait", dispatch)
-    with pytest.raises(ModuleLoadError, match="No registered module owns"):
+    with pytest.raises(ModuleLoadError, match="No module.yaml owns"):
         exec(compile(operation, str(tmp_path / "unowned.py"), "exec"), {"bus": bus, "NotificationDTO": NotificationDTO})
     dispatch.assert_not_called()
 
 
-def test_module_registration_can_be_retried_without_stale_ownership(sources, tmp_path):
-    manager, _ = sources
+def test_missing_manifest_can_be_created_before_retry(sources, tmp_path):
     namespace = {"bus": bus}
     exec(compile(
         "def registration():\n    return bus.subscribe('ready', module='publisher')\n",
@@ -279,7 +272,10 @@ def test_module_registration_can_be_retried_without_stale_ownership(sources, tmp
     ), namespace)
     with pytest.raises(ModuleLoadError):
         namespace["registration"]()
-    manager.register(BaseModule("late", "1"))
+    directory = tmp_path / "late"
+    directory.mkdir()
+    (directory / "main.py").touch()
+    (directory / "module.yaml").write_text("name: late\nversion: '1'\n")
 
     async def handler(event):
         pass
@@ -412,7 +408,7 @@ def publish(name):
 
 
 def test_unowned_declaration_fails_at_import(sources, tmp_path):
-    with pytest.raises(ModuleLoadError, match="No registered module owns"):
+    with pytest.raises(ModuleLoadError, match="No module.yaml owns"):
         exec(compile(
             "@bus.handles('ready', module='publisher')\nasync def process(self, event): pass",
             str(tmp_path / "late" / "entry.py"), "exec",

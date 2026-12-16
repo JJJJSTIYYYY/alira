@@ -135,8 +135,6 @@ def test_discovery_rejects_invalid_declarations(
         manager.discover()
     assert not manager.modules
     assert not manager.loaded
-    with pytest.raises(ModuleLoadError):
-        manager.module_name_for_path(folder / "main.py")
 
 
 @pytest.mark.parametrize(

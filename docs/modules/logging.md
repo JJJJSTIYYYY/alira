@@ -1,4 +1,4 @@
-# 日志与字段校验
+# 日志与文件导出
 
 [返回模块指南](README.md)
 
@@ -27,6 +27,12 @@ finally:
 同步调用方可用 `with logger.file_logging():` 持有文件输出；可嵌套，最外层退出时关闭写入线程。
 作用域内的 `stop()` 只排空记录，不提前结束外层持有的写入线程。
 
+## 接入 Uvicorn 日志
+
+从 `alira.shared` 导入 `get_uvicorn_log_config`，将其返回值传给
+`uvicorn.Config(..., log_config=get_uvicorn_log_config())`。Uvicorn 日志统一转交共享日志器，
+由应用日志配置过滤级别。调用该函数仅构造配置，不启动日志服务；文件输出仍由应用生命周期管理。
+
 ## 显式文件导出
 
 `await logger.write_log(log_folder, log_file, message)` 在线程池中追加一条记录：
@@ -37,21 +43,4 @@ finally:
 - 此接口不经过普通日志队列，也不应用普通日志的文件大小轮转；完成与错误由本次 await 返回或抛出。
 
 实现见[Logger](../../src/alira/shared/logger.py)；配置与路径见[用户指南](../guides/configuration.md)，
-队列和生命周期机制见[框架开发](../development/configuration-logging.md)。
-
-## TypedDict 字段完整性
-
-`alira.utils.validate_typed_dict_fields(data, schema, *, non_empty=False) -> None`
-适用于数据进入模块边界时检查必填字段；内部已满足该契约时不重复检查。
-
-| 项目 | 行为 |
-| --- | --- |
-| 必填字段 | 使用 TypedDict 的 `__required_keys__`，遵循继承、`total=False`、`Required`、`NotRequired` |
-| 可选与额外字段 | 允许省略可选字段，保留额外字段 |
-| `non_empty=True` | 拒绝必填值为 `None`、空字符串或空容器；`0`、`False` 有效 |
-| 字段值 | 不检查或转换字段值类型，不复制或修改输入 |
-| 成功 | 返回 `None`，调用方继续使用原映射 |
-| 失败 | 输入不是 mapping 或 schema 不是 TypedDict 时抛 `TypeError`；缺失或不符合非空要求时抛 `ValueError` |
-
-这是结构完整性检查，不替代业务校验或完整类型验证。
-实现见[validation.py](../../src/alira/utils/validation.py)，契约测试见[test_validation.py](../../tests/utils/test_validation.py)。
+队列和生命周期机制见[框架开发](../development/logging.md)。

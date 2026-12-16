@@ -1,6 +1,5 @@
 """Resolve module names, versions and kernel compatibility before lifecycle hooks."""
 
-import keyword
 import re
 from collections.abc import Callable, Collection
 from graphlib import CycleError, TopologicalSorter
@@ -9,19 +8,8 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 from alira._version import __version__
-from alira.kernel.module.base_module import ModuleMetadata
 from alira.kernel.module.dependencies.types import DependencyError
-
-
-def validate_module_name(name: str) -> None:
-    """Reject invalid identifiers, Python keywords and reserved package names."""
-    if (
-        not isinstance(name, str)
-        or not name.isidentifier()
-        or keyword.iskeyword(name)
-        or name.startswith("__")
-    ):
-        raise DependencyError(f"Invalid module name: {name}")
+from alira.kernel.module.metadata import ModuleMetadata, validate_module_name
 
 
 def parse_module_requirement(value: str) -> tuple[str, SpecifierSet]:

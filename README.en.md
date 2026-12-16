@@ -48,7 +48,7 @@ alira list
 | Framework developers | [Framework Development](docs/development/README.md) | Implementation details, responsibility boundaries, key decisions, and code reviews |
 | Module authors | [Module Development](docs/modules/README.md) | Module conventions, lifecycle, interfaces, and communication contracts |
 
-[Full documentation index](docs/README.md).
+[Full documentation index](docs/README.md) · [System files and read/write flows](docs/guides/system-files.md) (Chinese).
 
 ## Community
 

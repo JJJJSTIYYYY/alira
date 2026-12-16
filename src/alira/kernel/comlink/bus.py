@@ -8,7 +8,7 @@ from typing import Any, Literal
 import apixis
 
 from alira.kernel.comlink.event import EventDTO, _prepare_context
-from alira.kernel.module import module_manager
+from alira.kernel.module.metadata import module_metadata_manager
 
 type HandlerReference = str | Callable[..., Awaitable[None]]
 
@@ -43,16 +43,17 @@ class ComlinkBus:
     source file. subscribe prefixes patterns with the explicit source module
     and prefixes handler names and groups registrations with the module owning
     the subscription call site.
-    Runtime-registered repository paths determine ownership, including external
-    and nested modules; Python package names and callback definitions do not.
-    Unregistered publishers/subscribers raise ModuleLoadError before dispatch.
+    Module manifests determine ownership independently of discovery and lifecycle.
+    Modules cannot be nested. Python package names and callback definitions do
+    not determine ownership. Sources without a manifest raise ModuleLoadError.
 
     Publishing methods resolve ownership synchronously before returning their
     coroutine, preserving the call site through create_task or delayed awaiting.
-    No caller frame is retained. ModuleRegistry owns the bounded source-path
-    LRU and invalidates it when registered source locations change. Constructing
-    this facade starts nothing and creates no isolated runtime. The kernel
-    starts the core before module startup and closes it after module shutdown.
+    No caller frame is retained. ModuleMetadataManager owns complete metadata
+    and its directory-prefix index. A cache hit performs no filesystem access.
+    Constructing this facade starts nothing and creates no isolated runtime.
+    The kernel starts the core before module startup and closes it after module
+    shutdown.
     """
 
     def subscribe[Handler: apixis.EventHandlerFunc](
@@ -94,14 +95,14 @@ class ComlinkBus:
             on_error: Callback for this handler's failure.
             on_cancelled: Callback for cancellation cleanup.
 
-        The call site's registered module name is always the group; group is
-        not accepted. Register during startup after discovery. Identical local
+        The call site's manifest module name is always the group; group is
+        not accepted. Register during startup after the event core is ready. Identical local
         names in different modules are independent. The module is captured when
         subscribe is called, even if its decorator is applied elsewhere later.
         The supplied handler is returned unchanged. Captured dispatch chains survive
         unregistration. Apixis validation and registration errors propagate.
         """
-        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        owner = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         qualified_events = tuple(f"{module}.{event_name}" for event_name in event_names)
         qualified_filters = (
             [f"{module}.{pattern}" for pattern in filter_event]
@@ -166,14 +167,14 @@ class ComlinkBus:
             on_error: Async callback(event, error) for this handler's failure.
             on_cancelled: Async callback for cancellation cleanup.
 
-        The kernel records source ownership before importing entries. The
-        declaring source determines the group and local string boundaries.
+        The declaring source's module.yaml determines the group and local string
+        boundaries without requiring module discovery.
         An unowned source raises ModuleLoadError at decoration. Apixis validates
         the method, collects inherited declarations and binds callbacks. Use
         bus.subscriber on each concrete class, then bus.handle(instance) after
         starting asynchronous resources. Declaration requires no event core.
         """
-        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        owner = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         return apixis.handles(
             *(f"{module}.{name}" for name in event_names),
             group=owner, priority=priority,
@@ -202,7 +203,7 @@ class ComlinkBus:
 
         Args:
             handler_name: Local registration name. None removes subscriptions
-                grouped under the call site's registered module name.
+                grouped under the call site's manifest module name.
             missing_ok: Ignore missing registrations/groups; otherwise propagate
                 Apixis's EventHandlerNotRegisteredError.
 
@@ -210,7 +211,7 @@ class ComlinkBus:
         admitted work or temporary expect_event/wait_event listeners. Modules
         must cancel/join their own tasks during shutdown.
         """
-        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        owner = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         if handler_name is None:
             apixis.unsubscribe(group=owner, missing_ok=missing_ok)
         else:
@@ -234,7 +235,7 @@ class ComlinkBus:
         Never await a handler's own unregistration from that handler or its child.
         Does not join independent business tasks. Apixis errors propagate.
         """
-        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        owner = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         if handler_name is None:
             return apixis.aunsubscribe(group=owner, missing_ok=missing_ok)
         return apixis.aunsubscribe(_handler_name(owner, handler_name), missing_ok=missing_ok)
@@ -252,12 +253,12 @@ class ComlinkBus:
                 at this call, before the returned coroutine is awaited).
 
         Ownership is resolved at this call, before the returned coroutine runs.
-        Unregistered source raises ModuleLoadError synchronously. Awaiting does
+        A source without module.yaml raises ModuleLoadError synchronously. Awaiting does
         not confirm processing/persistence. Admission and cancellation errors
         propagate without automatic retries. Notification deepcopy errors
         propagate synchronously before an upstream coroutine is constructed.
         """
-        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        owner = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         context = _prepare_context(context)
         return apixis.post_event(
             event_type=event_type, event_name=f"{owner}.{event_name}", context=context,
@@ -283,11 +284,11 @@ class ComlinkBus:
         has_error rather than treating completion as business success. Returns
         None for cancelled admitted work/core closure. Background handlers and
         events emitted by handlers are not awaited. Cancellation/timeout does
-        not retract admitted work or stop its handlers. Unregistered source
+        not retract admitted work or stop its handlers. A source without module.yaml
         raises ModuleLoadError before creating the coroutine.
         Notification deepcopy errors also propagate synchronously.
         """
-        owner = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+        owner = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         return self._post_and_wait(
             event_type=event_type, event_name=f"{owner}.{event_name}",
             context=context, time_out=time_out,
@@ -363,10 +364,10 @@ class ComlinkBus:
     ) -> dict | None:
         """Read a handler's metadata snapshot without creating a core.
 
-        handler_name is local to module, defaulting to the caller's registered module.
+        handler_name is local to module, defaulting to the caller's manifest module.
         Pass module explicitly to inspect another module's handler. Returned
         metadata retains fully qualified names, including between_handlers.
-        Unknown names return None; unregistered implicit callers raise ModuleLoadError.
+        Unknown names return None. Implicit callers without a manifest raise ModuleLoadError.
         A bound automatic method directly identifies its registration; omit module
         for method references. Invalid references retain Apixis TypeError behavior.
         """
@@ -375,7 +376,7 @@ class ComlinkBus:
                 raise TypeError("module only applies to local handler names.")
             return apixis.get_handler_meta(handler_name)
         if module is None:
-            module = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+            module = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         return apixis.get_handler_meta(_handler_name(module, handler_name))
 
     def is_registered(
@@ -383,8 +384,8 @@ class ComlinkBus:
     ) -> bool:
         """Check a local handler name in the caller's or explicitly chosen module.
 
-        This does not create a core. An implicit module requires a registered
-        call site; an explicit module supports cross-module inspection.
+        This does not create a core. An implicit module requires a source
+        manifest; an explicit module supports cross-module inspection.
         Bound automatic methods identify registrations directly without source
         lookup; module is only accepted with string names.
         """
@@ -393,7 +394,7 @@ class ComlinkBus:
                 raise TypeError("module only applies to local handler names.")
             return apixis.is_registered(handler_name)
         if module is None:
-            module = module_manager.module_name_for_path(sys._getframe(1).f_code.co_filename)
+            module = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
         return apixis.is_registered(_handler_name(module, handler_name))
 
     get_event_runtime_status = staticmethod(apixis.get_event_runtime_status)

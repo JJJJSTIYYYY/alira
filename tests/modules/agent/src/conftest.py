@@ -1,22 +1,13 @@
 """Shared generation configuration and module sources for agent service tests."""
 
-from importlib import import_module
 from pathlib import Path
 
 import pytest
 
-from alira.kernel.module import BaseModule
-
 
 @pytest.fixture
-def agent_sources(module_manager_factory, monkeypatch):
-    source = Path(__file__).resolve()
-    manager = module_manager_factory(source.parents[4] / "src/alira/modules")
-    manager.register(BaseModule("agent", "1"))
-    manager._registry.register(BaseModule("caller", "1"), directory=source.parent)
-    monkeypatch.setattr(
-        import_module("alira.kernel.comlink.bus"), "module_manager", manager
-    )
+def agent_sources(comlink_test_sources):
+    comlink_test_sources(Path(__file__).resolve().parent, "caller")
 
 
 @pytest.fixture

@@ -1,17 +1,16 @@
-"""Module source ownership, entry construction and dependency graphs."""
+"""Module entry construction and dependency graphs."""
 
 import importlib
-import os
 from collections.abc import Collection, Mapping
 from dataclasses import fields
-from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
 
-from alira.kernel.module.base_module import BaseModule, ModuleMetadata
+from alira.kernel.module.base_module import BaseModule
 from alira.kernel.module.dependencies.types import DependencyError, ModuleLoadError
 from alira.kernel.module.discovery.catalog import ModuleCatalog
 from alira.kernel.module.discovery.resolution import resolve_module_graph
+from alira.kernel.module.metadata import ModuleMetadata
 from alira.kernel.module.runtime.imports import ModuleFinder
 
 
@@ -22,7 +21,6 @@ class ModuleRegistry:
         directory: Root used for runtime manifest and entry lookup.
         package: Import prefix corresponding to the source root.
         modules: Registered names mapped to initialized BaseModule objects.
-        directories: Registered names mapped to their actual source directories.
         unavailable: Entries without a lifecycle class on the last discovery.
     """
 
@@ -36,69 +34,22 @@ class ModuleRegistry:
         self.directory = directory
         self.package = package
         self.modules: dict[str, BaseModule] = {}
-        self.directories: dict[str, Path] = {}
         self.unavailable: set[str] = set()
         self.discovered = False
-        self._source_module_index = lru_cache(maxsize=16384)(self._find_module_name_for_path)
 
-    def register(self, module: BaseModule, *, directory: Path | None = None) -> None:
-        """Register a valid initialized instance without invoking its lifecycle.
-
-        Args:
-            module: BaseModule object with a completed base constructor.
-            directory: Actual source directory during discovery; None uses
-                self.directory / module.name. Supplying a directory for an already
-                registered instance updates its source location.
+    def register(self, module: BaseModule) -> None:
+        """Register an initialized instance without invoking its lifecycle.
 
         Raises:
-            ModuleLoadError: Invalid object or another instance owns the same name.
+            ModuleLoadError: The object is invalid or another instance owns its name.
 
-        Notes:
-            Registering the same object without a directory is a no-op.
-
-            A new registration or source location clears this registry's bounded
-            path-to-module LRU so cached parent ownership cannot hide a nested module.
+        Registering the same object is a no-op.
         """
         if not isinstance(module, BaseModule) or not hasattr(module, "version"):
-            raise ModuleLoadError(
-                "Module declarations must be initialized BaseModule instances"
-            )
-        if module.name in self.modules:
-            if self.modules[module.name] is not module:
-                raise ModuleLoadError(f"Duplicate module name: {module.name}")
-            if directory is None:
-                return
+            raise ModuleLoadError("Module declarations must be initialized BaseModule instances")
+        if module.name in self.modules and self.modules[module.name] is not module:
+            raise ModuleLoadError(f"Duplicate module name: {module.name}")
         self.modules[module.name] = module
-        self.directories[module.name] = (
-            directory if directory is not None else self.directory / module.name
-        )
-        self._source_module_index.cache_clear()
-
-    def module_name_for_path(self, path: Path | str) -> str:
-        """Look up a source path using this registry's 16384-entry LRU.
-
-        Relative paths are made absolute against the current working directory
-        before indexing. Hits avoid filesystem resolution and directory scans.
-        Misses resolve symlinks and select the innermost registered source root.
-        Unowned paths raise ModuleLoadError and are not cached. Registration and
-        source-location updates invalidate all cached ownership results.
-        """
-        source = os.fspath(path)
-        if not os.path.isabs(source):
-            source = os.path.join(os.getcwd(), source)
-        return self._source_module_index(source)
-
-    def _find_module_name_for_path(self, path: str) -> str:
-        source = Path(path).resolve()
-        owner: tuple[str, Path] | None = None
-        for name, directory in self.directories.items():
-            if source.is_relative_to(directory) and (
-                owner is None or directory.is_relative_to(owner[1])
-            ):
-                owner = name, directory
-        if owner is None:
-            raise ModuleLoadError(f"No registered module owns source file: {source}")
-        return owner[0]
 
     def discover(
         self, locations: Mapping[str, Path], names: Collection[str] | None = None,
@@ -106,10 +57,11 @@ class ModuleRegistry:
         """Read the selected manifests before importing any lifecycle classes.
 
         None selects every source, an empty selection imports nothing. All
-        selected directories are visible to decorators before the first import.
+        manifests are read before the first import. Decorators resolve their
+        ownership independently from module.yaml.
         Entry modules define a single local BaseModule subclass. An empty entry
         is unavailable. Import or construction failure rolls back pending
-        ownership and releases the finder so discovery can be retried.
+        instances and releases the finder so discovery can be retried.
         """
         if self.discovered:
             return self.modules
@@ -124,11 +76,8 @@ class ModuleRegistry:
         except DependencyError as exc:
             raise ModuleLoadError(str(exc)) from exc
         if specs:
-            roots = {name: spec.directory for name, spec in specs.items()}
             finder = ModuleFinder(self.package, locations)
             finder.install()
-            self.directories.update(roots)
-            self._source_module_index.cache_clear()
             instances = {}
             unavailable = set()
             try:
@@ -144,9 +93,6 @@ class ModuleRegistry:
                     })
             except BaseException:
                 finder.uninstall()
-                for name in roots:
-                    del self.directories[name]
-                self._source_module_index.cache_clear()
                 raise
             self.modules.update(instances)
             self.unavailable = unavailable

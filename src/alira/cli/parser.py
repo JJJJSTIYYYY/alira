@@ -1,6 +1,6 @@
 """Build CLI syntax without discovering or importing modules."""
 
-from argparse import ArgumentParser
+from argparse import ArgumentParser, RawDescriptionHelpFormatter
 
 from alira.cli.commands import (
     add,
@@ -22,7 +22,15 @@ def build_parser() -> ArgumentParser:
     Building the parser does not discover modules or import their entry points.
     A subcommand is required, and runtime options belong exclusively to ``run``.
     """
-    parser = ArgumentParser(prog="alira", allow_abbrev=False)
+    parser = ArgumentParser(
+        prog="alira",
+        allow_abbrev=False,
+        formatter_class=RawDescriptionHelpFormatter,
+        epilog=(
+            "docs:\n"
+            "  https://github.com/JJJJSTIYYYY/alira/blob/develop/docs/guides/README.md"
+        ),
+    )
     parser.set_defaults(command_handler=None)
     commands = parser.add_subparsers(dest="command", required=True)
     runtime = commands.add_parser(

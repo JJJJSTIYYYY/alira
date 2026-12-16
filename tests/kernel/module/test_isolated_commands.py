@@ -98,7 +98,7 @@ class Installation:
 
     @property
     def state(self):
-        key = hashlib.sha256(str(self.modules.resolve()).encode()).hexdigest()[:16]
+        key = hashlib.sha256(os.fsencode(self.modules.parent.resolve())).hexdigest()[:16]
         return (Path(self.env["HOME"]) / ".alira") / "projects" / key
 
     def records(self):
@@ -157,7 +157,6 @@ def installation(tmp_path, isolated_wheel):
             "PYTHONPATH",
             "PYTHONHOME",
             "UV_PUBLISH_TOKEN",
-            "ALIRA_MODULES_DIR",
             "ZDOTDIR",
             "XDG_CONFIG_HOME",
         }
@@ -424,14 +423,14 @@ def test_installed_cli_manages_modules_outside_a_source_checkout(
     assert app.records()
 
 
-def test_checkouts_with_shared_home_keep_independent_declarations(installation):
+def test_deployments_with_shared_home_keep_independent_declarations(installation):
     app = installation
     app.declare("same")
     app.run("add", "same", "--no-sync")
     first = app.records()
     second_root = app.root / "other-checkout"
     second_modules = second_root / "src/alira/modules"
-    second_modules.mkdir(parents=True)
+    shutil.copytree(app.modules.parent, second_modules.parent)
     original = app.modules
     app.modules = second_modules
     app.declare("same")
@@ -440,7 +439,7 @@ def test_checkouts_with_shared_home_keep_independent_declarations(installation):
         [str(app.cli), "add", "same", "--no-sync"],
         check=False,
         cwd=second_root,
-        env=app.env | {"ALIRA_MODULES_DIR": str(second_modules)},
+        env=app.env | {"PYTHONPATH": str(second_modules.parent.parent)},
         capture_output=True,
         text=True,
         timeout=30,
@@ -572,7 +571,6 @@ def test_uv_run_sync_preserves_kernel_files_shared_with_removed_distribution(
         app.modules = (
             Path(app.python_run("import alira; print(alira.__path__[0])")) / "modules"
         )
-        app.env["ALIRA_MODULES_DIR"] = str(app.modules)
     normalized = obsolete_name.replace("-", "_")
     info = f"{normalized}-1.0.dist-info"
     archive = app.root / f"{normalized}-1.0-py3-none-any.whl"
@@ -852,7 +850,7 @@ def test_concurrent_cli_times_out_with_owner_and_preserves_state(
         before = app.records()
         failure = app.run("add", "demo", success=False)
         assert failure.returncode == 2
-        assert "another alira command is using this modules directory" in failure.stderr
+        assert "another alira command is using this deployment" in failure.stderr
         assert f"pid {process.pid}" in failure.stderr
         assert "operation: add" in failure.stderr
         assert app.records() == before
@@ -864,14 +862,14 @@ def test_concurrent_cli_times_out_with_owner_and_preserves_state(
     assert app.packages()["left-pkg"] == "1.0"
 
 
-def test_explicit_modules_root_works_outside_checkout(installation, tmp_path_factory):
+def test_obsolete_modules_override_is_ignored_outside_checkout(installation, tmp_path_factory):
     app = installation
     app.declare("explicit")
     unrelated = tmp_path_factory.mktemp("explicit-modules-root")
     result = subprocess.run(
         [str(app.cli), "add", "explicit", "--no-sync"],
         cwd=unrelated,
-        env=app.env | {"ALIRA_MODULES_DIR": str(app.modules)},
+        env=app.env | {"ALIRA_MODULES_DIR": str(unrelated / "ignored-modules")},
         capture_output=True,
         text=True,
         timeout=30,

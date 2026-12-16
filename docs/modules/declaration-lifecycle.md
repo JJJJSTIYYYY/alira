@@ -35,7 +35,6 @@ issue: https://example.org/reports/issues
 from alira.kernel.module import BaseModule
 from alira.shared import logger
 
-
 class ReportsModule(BaseModule):
     async def startup(self) -> None:
         logger.info(f"Starting {self.name} {self.version}")
@@ -50,7 +49,7 @@ class ReportsModule(BaseModule):
 - `requirements` 是 Python 包依赖列表，每项为一条 PEP 508 依赖，可包含 extras、版本范围和环境标记。不要填文件路径或 uv 命令选项。
 
 两个列表默认为空，`required_kernel` 默认为 `">=3.0.0"`。模块运行期间不要修改依赖声明。
-内核读取选中模块和全部传递依赖的清单，验证名称、版本、内核约束和循环依赖，再登记源码归属并导入入口。
+内核读取选中模块和全部传递依赖的清单，验证名称、版本、内核约束和循环依赖，再导入入口。
 清单或依赖图错误会阻止这次导入。入口顶层代码在服务启动前执行，业务依赖导入和资源获取应放在 `startup()`。
 安装与启动命令见[依赖管理](../guides/commands.md)。
 
@@ -78,7 +77,7 @@ class ReportsModule(BaseModule):
 事件登记和注销统一放在模块 `main.py` 的 `startup()` / `shutdown()` 中。
 Host 使用 `@bus.subscriber` 声明类、`@bus.handles(..., module=...)` 声明接收 `ApixEvent` 的异步方法，
 显式读取请求并写入响应。事件名传模块内名称，来源模块通过 `module` 指定，group 按声明处自动设置。
-`@bus.subscriber` 默认不在构造时登记，创建对象不需要事件核心。导入带有 `@bus.handles` 的类前，内核须已登记源码归属。
+`@bus.subscriber` 默认不在构造时登记，创建对象不需要事件核心。`@bus.handles` 通过源码所属的 `module.yaml` 确定归属，导入不依赖模块发现或启动。
 数据结构定义在所属模块的
 `src/shared/events.py`，继承内核的 `Request`、`Response` 或 `Notification`，见[通信接口](communication.md)。
 

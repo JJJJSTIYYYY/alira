@@ -2,7 +2,6 @@
 
 import asyncio
 from dataclasses import replace
-from importlib import import_module
 from pathlib import Path
 
 import apixis
@@ -15,7 +14,6 @@ from alira.kernel.comlink import (
     get_result,
     set_request,
 )
-from alira.kernel.module import BaseModule
 from alira.modules.agent.src.helper.message_helper import save_messages
 from alira.modules.agent.src.manager.generation_manager import GenerationManager
 from alira.modules.agent.src.shared.model.message import (
@@ -34,13 +32,8 @@ from alira.shared.type import ModuleNotLoadedError
 
 
 @pytest.fixture(autouse=True)
-def module_sources(module_manager_factory, monkeypatch):
-    source = Path(__file__).resolve()
-    manager = module_manager_factory(source.parents[4] / "src/alira/modules")
-    for name in ("agent", "database", "tool"):
-        manager.register(BaseModule(name, "1"))
-    manager._registry.register(BaseModule("caller", "1"), directory=source.parent)
-    monkeypatch.setattr(import_module("alira.kernel.comlink.bus"), "module_manager", manager)
+def module_sources(comlink_test_sources):
+    comlink_test_sources(Path(__file__).resolve().parent, "caller")
 
 
 @pytest.fixture

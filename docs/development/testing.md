@@ -39,6 +39,8 @@ uv pip install --python .venv/bin/python setuptools 'pydantic>=2,<3'
 
 独立 CLI 测试在临时环境离线安装本地 wheel，内核依赖的锁定版本需已在 uv 缓存中。
 
+模块通信测试无需创建 `ModuleManager` 来登记源码归属。临时源码测试直接在模块目录写入有效的 `module.yaml` 和 `main.py`，再通过真实 bus 验证声明与发布。业务 Host 可直接导入，实例化不需要模块发现或事件核心。测试函数本身需要发布或订阅时，可使用 `tests/conftest.py` 的 `comlink_test_sources` fixture 指定测试目录的命名空间。每个测试会隔离共享元数据管理中心的状态，测试来源的命名空间通过归属查询接口提供。独立快照测试使用 `ModuleMetadataManager._new_for_tests()`，不提供热重载入口。
+
 ## 覆盖率与发行检查
 
 ```bash

@@ -9,7 +9,7 @@ from starlette.types import Receive, Scope, Send
 
 from alira.modules.web.config import BASE_URL, SHUTDOWN_TIMEOUT, STARTUP_TIMEOUT
 from alira.modules.web.src.application import create_app
-from alira.modules.web.src.logging import get_uvicorn_log_config
+from alira.shared.logger import get_uvicorn_log_config
 
 
 class ModuleServer(uvicorn.Server):

@@ -9,7 +9,8 @@ from uuid import uuid4
 import pytest
 
 from alira.kernel.comlink import ApixEvent, subscribe, unsubscribe
-from alira.kernel.module import BaseModule, DependencyError
+from alira.kernel.module import DependencyError
+from alira.kernel.module.metadata import module_metadata_manager
 
 
 @pytest.fixture
@@ -77,14 +78,13 @@ async def test_separate_repositories_load_relative_and_shared_imports_after_rest
 
 
 async def test_selected_manifests_precede_entry_imports_and_bind_declaration_groups(
-    external_manager, tmp_path, monkeypatch,
+    external_manager, tmp_path,
 ):
     from alira.kernel.comlink import bus
 
     manager = external_manager
-    monkeypatch.setattr(importlib.import_module("alira.kernel.comlink.bus"), "module_manager", manager)
     base = repository(tmp_path / "provider-repo", "provider")
-    child = repository(base / "nested", "consumer", required=["provider"])
+    child = repository(tmp_path / "consumer-repo", "consumer", required=["provider"])
     unrelated = repository(manager.modules_dir / "unrelated", "unrelated")
     (unrelated / "module.yaml").write_text("invalid: [")
     (unrelated / "main.py").write_text("raise AssertionError('unselected entry imported')")
@@ -150,32 +150,23 @@ required_kernel: '>=3'
     assert module.requirements == ["httpx>=0.28"]
 
 
-async def test_discovery_replaces_cached_parent_with_actual_external_owner(
-    external_manager, tmp_path,
-):
+async def test_comlink_owner_is_available_without_discovery(external_manager, tmp_path):
     manager = external_manager
-    parent = tmp_path / "parent-repository"
-    child = repository(parent / "child-repository", "child")
-    manager._registry.register(BaseModule("parent", "1"), directory=parent)
-    source = child / "src" / "worker.py"
-    assert manager.module_name_for_path(source) == "parent"
-
-    await manager.add(str(child), no_sync=True)
+    root = repository(tmp_path / "independent-repository", "example")
+    source = root / "src" / "worker.py"
+    assert module_metadata_manager.find(source).name == "example"
+    assert not manager.modules
+    await manager.add(str(root), no_sync=True)
     manager.discover()
-    assert manager.module_name_for_path(source) == "child"
+    assert module_metadata_manager.find(source).name == "example"
 
 
-@pytest.mark.parametrize("nested", [False, True])
-async def test_comlink_uses_discovered_source_ownership_during_startup(
-    external_manager, tmp_path, monkeypatch, nested
+async def test_comlink_uses_manifest_ownership_during_startup(
+    external_manager, tmp_path, monkeypatch,
 ):
     manager = external_manager
     provider = repository(tmp_path / "provider-checkout", "provider")
-    consumer = repository(
-        (provider if nested else tmp_path) / "consumer-checkout",
-        "consumer",
-        required=["provider"],
-    )
+    consumer = repository(tmp_path / "consumer-checkout", "consumer", required=["provider"])
     (provider / "main.py").write_text(
         "from alira.kernel.module import BaseModule\n"
         "from alira.kernel.comlink import method_comlink\n"
@@ -201,7 +192,6 @@ async def test_comlink_uses_discovered_source_ownership_during_startup(
         "        self.result = (await provider_compute(3), await compute(4))\n"
     )
     await manager.add(str(provider), str(consumer), no_sync=True)
-    monkeypatch.setattr("alira.kernel.comlink.decorator.module_manager", manager)
     events = []
 
     @subscribe("*.compute.*", group="external-comlink")

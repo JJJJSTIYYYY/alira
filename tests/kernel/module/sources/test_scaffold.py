@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 
 from alira.kernel.module import BaseModule, DependencyError, ModuleStatus
-from alira.kernel.module.discovery.catalog import ModuleSpec
+from alira.kernel.module.metadata import ModuleMetadataManager
 
 
 @pytest.fixture
@@ -55,7 +55,7 @@ async def test_init_creates_importable_minimal_module_without_deployment(manager
     assert not manager.modules and not manager.loaded
     assert f"{manager.package}.{name}.main" not in sys.modules
 
-    spec = ModuleSpec.read(directory, name=name)
+    spec = ModuleMetadataManager._new_for_tests().read(directory, name=name)
     assert spec.name == name
     assert spec.required_modules == []
     assert spec.requirements == []

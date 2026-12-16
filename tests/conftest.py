@@ -15,6 +15,11 @@ from alira.kernel.comlink import ComlinkBus
 from alira.kernel.lifespan import AutoInit
 from alira.kernel.lifespan.resource_cleaner import ResourceCleaner
 from alira.kernel.module import ModuleManager
+from alira.kernel.module.dependencies.ledger import DependencyLedger
+from alira.kernel.module.metadata import (
+    ModuleSpec,
+    module_metadata_manager,
+)
 from alira.shared.application import config
 from alira.shared.logger import logger
 
@@ -48,8 +53,15 @@ def runtime_projects_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ALIRA_HOME_PROJECTS", str(tmp_path / "projects"))
 
 
+@pytest.fixture(autouse=True)
+def metadata_manager(monkeypatch):
+    """Each test starts with an empty process metadata snapshot."""
+    monkeypatch.setattr(module_metadata_manager, "_modules", {})
+    return module_metadata_manager
+
+
 @pytest.fixture
-def module_manager_factory(tmp_path, monkeypatch):
+def module_manager_factory(tmp_path):
     sequence = 0
 
     def create(modules_dir=None, *, package="alira.modules"):
@@ -57,7 +69,7 @@ def module_manager_factory(tmp_path, monkeypatch):
         state_dir = tmp_path / f"module-state-{sequence}"
         sequence += 1
         manager = ModuleManager._new_for_tests()
-        monkeypatch.setattr(manager, "_state_directory", lambda root: state_dir)
+        manager._dependencies.ledger = DependencyLedger(state_dir)
         manager.modules_dir = (
             Path(modules_dir) if modules_dir is not None else manager.modules_dir
         )
@@ -65,6 +77,24 @@ def module_manager_factory(tmp_path, monkeypatch):
         return manager
 
     return create
+
+
+@pytest.fixture
+def comlink_test_sources(monkeypatch):
+    """Give test-owned source files a module namespace without a module manager."""
+
+    def assign(directory: Path, name: str):
+        spec = ModuleSpec(name=name, version="1", directory=directory)
+        find = module_metadata_manager.find
+
+        def lookup(source):
+            if Path(source).is_relative_to(directory):
+                return spec
+            return find(source)
+
+        monkeypatch.setattr(module_metadata_manager, "find", lookup)
+
+    return assign
 
 
 @pytest.fixture

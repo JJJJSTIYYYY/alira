@@ -9,11 +9,11 @@ import pytest
 import uvicorn
 from uvicorn.middleware.message_logger import MessageLoggerMiddleware
 
-from alira.modules.web.src.logging import get_uvicorn_log_config
 from alira.shared.logger import (
     AliraLogHandler,
     Logger,
     LogWriter,
+    get_uvicorn_log_config,
 )
 
 application_logging = importlib.import_module("alira.shared.logger")

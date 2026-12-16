@@ -72,10 +72,27 @@
 先使用 Apixis 的等待、事件关联和图执行能力，不自行复制调度器或另建一套事件总线。
 对业务协议的补充应留在拥有该协议的模块，而不是塞入通用中间件参数。
 
-## 配置和日志
+## 边界字段校验
+
+`alira.utils.validate_typed_dict_fields(data, schema, *, non_empty=False) -> None`
+适用于数据进入模块边界时检查必填字段；内部已满足该契约时不重复检查。
+
+| 项目 | 行为 |
+| --- | --- |
+| 必填字段 | 使用 TypedDict 的 `__required_keys__`，遵循继承、`total=False`、`Required`、`NotRequired` |
+| 可选与额外字段 | 允许省略可选字段，保留额外字段 |
+| `non_empty=True` | 拒绝必填值为 `None`、空字符串或空容器；`0`、`False` 有效 |
+| 字段值 | 不检查或转换字段值类型，不复制或修改输入 |
+| 成功 | 返回 `None`，调用方继续使用原映射 |
+| 失败 | 输入不是 mapping 或 schema 不是 TypedDict 时抛 `TypeError`；缺失或不符合非空要求时抛 `ValueError` |
+
+这是结构完整性检查，不替代业务校验或完整类型验证。
+实现见[validation.py](../../src/alira/utils/validation.py)，契约测试见[test_validation.py](../../tests/utils/test_validation.py)。
+
+## 模块配置与公共支持
 
 复用应用级支持时从 `alira.shared` 导入 `config`、`logger` 和已公开配置常量。
-当前全局配置从工作目录的 `config.yaml` 加载；模块自有配置的解释、默认值和生命周期由模块负责，
+应用配置从当前部署的 `projects/<root-hash>/config.yaml` 加载，缺项回退到 `~/.alira/config.yaml`；模块自有配置的解释、默认值和生命周期由模块负责，
 框架没有承诺配置热更新。
 
 `ALIRA_HOME` 固定为 `~/.alira`，供内核和业务模块使用，不从配置文件读取。
@@ -85,7 +102,7 @@
 `ModuleNotLoaded` 是一个布尔值为假的不可用标记，`ModuleNotLoadedError` 用于说明缺少已加载模块。
 它们不会自动触发安装、启动或依赖声明，也不授权直接读取其他模块运行时状态。
 
-日志生命周期、显式文件导出与 TypedDict 字段校验见[日志与字段校验](shared-utilities.md)。
+日志调用和显式文件导出见[日志接口](logging.md)，配置字段见[使用者配置指南](../guides/configuration.md)。
 
 ## 提交前检查
 

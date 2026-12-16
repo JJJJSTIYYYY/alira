@@ -3,7 +3,8 @@
 import pytest
 
 from alira.kernel.module.dependencies import DependencyError
-from alira.kernel.module.discovery.catalog import ModuleCatalog, ModuleSpec
+from alira.kernel.module.discovery.catalog import ModuleCatalog
+from alira.kernel.module.metadata import ModuleMetadataManager
 
 
 def entry(root, name, manifest):
@@ -20,7 +21,7 @@ def test_listing_does_not_parse_entries_or_dependencies(tmp_path):
     entry(tmp_path, ".staging", "")
     (tmp_path / "legacy").mkdir()
     (tmp_path / "legacy/main.py").touch()
-    assert ModuleCatalog(tmp_path).names() == ["demo", "pending"]
+    assert ModuleMetadataManager._new_for_tests().names(tmp_path) == ["demo", "pending"]
 
 
 def test_metadata_is_read_without_parsing_entry_or_using_directory_name(tmp_path):
@@ -31,7 +32,7 @@ requirements:
   - "httpx[socks]>=0.28,<1"
   - 'fastapi; python_version >= "3.12"'
 """)
-    spec = ModuleSpec.read(folder)
+    spec = ModuleMetadataManager._new_for_tests().read(folder)
     assert spec.name == "demo"
     assert spec.required_modules == ["base"]
     assert spec.requirements == ["httpx[socks]>=0.28,<1", 'fastapi; python_version >= "3.12"']
@@ -59,7 +60,7 @@ requirements:
 def test_invalid_metadata_is_reported_before_execution(tmp_path, manifest, message):
     folder = entry(tmp_path, "demo", manifest)
     with pytest.raises(DependencyError, match=message):
-        ModuleSpec.read(folder, name="demo")
+        ModuleMetadataManager._new_for_tests().read(folder, name="demo")
 
 
 def test_selection_reports_missing_prerequisites_and_cycles(tmp_path):

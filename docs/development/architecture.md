@@ -25,19 +25,25 @@
 | 组件 | 源码 | 负责的事情 |
 | --- | --- | --- |
 | ModuleManager | [module_manager.py](../../src/alira/kernel/module/module_manager.py) | 串行化公开管理操作，组合来源、依赖与运行阶段 |
-| ModuleCatalog / ModuleSpec | [discovery/catalog.py](../../src/alira/kernel/module/discovery/catalog.py) | 读取和校验 `module.yaml`，选择传递依赖 |
+| ModuleMetadataManager / ModuleSpec | [metadata.py](../../src/alira/kernel/module/metadata.py) | 统一定位、读取、校验并持有完整模块元数据 |
+| ModuleCatalog | [discovery/catalog.py](../../src/alira/kernel/module/discovery/catalog.py) | 使用管理中心提供的声明，选择依赖闭包并排序 |
 | resolve_module_graph | [discovery/resolution.py](../../src/alira/kernel/module/discovery/resolution.py) | 迭代收集选中闭包，验证版本、缺失依赖和环 |
-| ModuleRegistry | [runtime/registry.py](../../src/alira/kernel/module/runtime/registry.py) | 先登记源码归属，再导入入口并构造 BaseModule 子类 |
+| ModuleRegistry | [runtime/registry.py](../../src/alira/kernel/module/runtime/registry.py) | 校验选中模块清单，导入入口并构造 BaseModule 子类 |
 | ModuleDependencies / DependencyLedger | [dependencies/](../../src/alira/kernel/module/dependencies/) | Python 依赖、持久声明与模块锁、事务恢复 |
 | ModuleRuntime | [runtime/lifecycle.py](../../src/alira/kernel/module/runtime/lifecycle.py) | 已校验图的启动与逆序清理 |
 | sources | [sources/](../../src/alira/kernel/module/sources/) | 来源准备、校验、原子发布、脚手架和源码移除 |
 
-## 静态声明与运行实例
+## 实现专题
 
-依赖命令和运行时共用 `ModuleCatalog.select` 与 `ModuleSpec.read`。`module.yaml` 是模块元数据的唯一来源。管理命令无需导入入口，无法由清单推断服务健康状态。
+- [模块管理](module-management.md)：元数据、发现、依赖解析、事务和模块调度。
+- [内核运行](kernel-runtime.md)：服务顺序、信号和周期清理。
+- [通信实现](communication.md)：事件核心、模块命名空间和方法扩展点。
+- [计算进程](computer.md)与[日志实现](logging.md)：各自的队列、错误和关闭边界。
 
-`run` 不带模块名时只启动内核。有选择时，`discover(names=...)` 先校验所选模块及其前置闭包的清单，再一次性登记这些源码目录。外部仓库通过 ModuleFinder 挂接，入口按前置顺序导入。入口顶层执行的 `@bus.handles` 已能解析自己的订阅组。Apixis 负责声明收集、对象注册和注销。
+## 配置读取
 
-内核查找每个 `main.py` 本地定义的唯一 `BaseModule` 子类，用清单字段构造实例。没有实现类的入口记入 `unavailable`。成功发现后复用同一批实例。入口导入或构造失败会释放本次查找器并撤销待登记的路径和实例。Python 已成功导入的模块仍可能被缓存。入口异常直接传播，`startup()` 的失败隔离仅适用于启动钩子。
+[`YamlConfig`](../../src/alira/utils/config.py)通过 `yaml.safe_load` 读取调用方指定的文件，只接受 YAML mapping；文件缺失或空文件得到空配置。点分路径逐层读取 mapping；缺键或 null 回退到 `defaults` 文件，再使用调用方默认值，不支持表达式执行。不深拷贝或合并配置映射。
 
-`modules` 是只读映射视图，所含实例仍可变；`loaded` 是运行状态快照；`deployments` 是持久声明中的期望成员；`dependencies` 来自模块锁，不是实时安装验证。这些视图承担不同职责，不能互相替代。
+[`shared/application/config.py`](../../src/alira/shared/application/config.py)在导入时读取当前部署的 `projects/<root-hash>/config.yaml`，以 `~/.alira/config.yaml` 为逐项默认，再导出常量，不提供热重载。shared 中的 `deployment_directory()` 定位实际加载的 Alira 包目录，`deployment_state_directory()` 对该部署目录计算状态命名空间。应用配置、ModuleManager 和全局命令安装询问共用此规则，模块发现目录不参与计算。导入只读，不创建文件。应用配置和日志属于 shared；业务模块拥有各自配置结构。内核和业务模块统一使用固定为 `~/.alira` 的 `ALIRA_HOME`；项目状态、日志、临时目录由对应 `ALIRA_HOME_*` 常量定义，均不从配置读取。
+
+`LOG.debug_level`、`LOG.trace`、`LOG.max_log_file_size`、`LOG.log_buffer_size` 控制日志；`RUNTIME.cache_clean_interval` 控制定时清理。配置名、默认值和运行命令见[使用指南](../guides/README.md)。更改默认值或读取位置时同步更新配置测试和用户说明；不要因配置名有全局前缀就把业务服务实现移入 shared。

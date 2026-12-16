@@ -1,29 +1,15 @@
 # 消息树与压缩消息存储
 
+[返回框架开发](../README.md)
+
 本文说明 database 模块的消息存储与分支装配实现。表定义位于
-[`schema.py`](../../src/alira/modules/database/src/services/data/schema.py)，事务读写位于
-[`service.py`](../../src/alira/modules/database/src/services/data/service.py)，消息装配位于
-[`executor.py`](../../src/alira/modules/database/src/executor.py)。
+[`schema.py`](../../../src/alira/modules/database/src/services/data/schema.py)，事务读写位于
+[`service.py`](../../../src/alira/modules/database/src/services/data/service.py)，消息装配位于
+[`executor.py`](../../../src/alira/modules/database/src/executor.py)。
 
-## 内置模块生命周期
+事件接口和存储生命周期见[Database 模块](../../modules/database/README.md)。
 
-[`module.yaml`](../../src/alira/modules/database/module.yaml) 声明数据库模块的版本和 Python 依赖。
-[`main.py`](../../src/alira/modules/database/main.py) 定义 `DatabaseModule`，内核在导入后创建实例。
-入口导入不加载存储实现、读取模块配置或启动线程。
-
-`DatabaseHost` 通过 `@bus.subscriber` / `@bus.handles` 声明对象订阅，构造时不登记。
-事件模式按来源模块补齐前缀，订阅组按声明源码的模块归属自动设置。
-`startup()` 创建 Host，启动其拥有的 `StoreManager`，待存储就绪后调用 `bus.handle(host)`。
-`shutdown()` 先 `await bus.aunhandle(host)`，等待已捕获处理链中的调用和取消清理完成，
-再关闭服务并回收线程；启动失败后的部分资源也按此顺序清理。
-注销等待期间存储保持可用，因此已捕获但尚未进入方法的请求可以完成。
-存储管理器不再通过导入副作用注册到内核 `auto_init`，生命周期由模块管理器统一调度。
-`health()` 检查存储线程是否就绪且接受请求，不启动服务，也不发出 SQL 探测。
-
-独立使用 `StoreManager.query` 仍保留首次查询时启动的能力，创建者负责关闭自己的实例。
-模块间通过 [database 事件接口](../modules/database.md)传递业务数据。
-agent 声明 database 为运行时前置模块，确保 AgentModule 注册生成请求前，数据库的上下文监听已就绪。
-database 只依赖 agent 的共享事件和消息定义，不需要反向等待 agent 启动。
+独立使用 `StoreManager.query` 时仍可在首次查询启动，创建者负责关闭自己的实例。模块运行时由 `main.py` 持有存储生命周期，入口导入不启动线程或读取模块配置。
 
 ## 表职责与外键
 
@@ -89,4 +75,4 @@ database 只依赖 agent 的共享事件和消息定义，不需要反向等待 
 
 当前 schema 初始化只创建新表，不升级既有 SQLite 表结构，也不搬迁已经写入主表的压缩消息。
 应用已有数据库前需单独完成结构和数据迁移。DatabaseHost 消费 agent 模块的上下文读写事件；
-AgentLoop 草稿没有接入此持久化入口。
+当前接入方式见 [Agent 运行入口](../../modules/agent/README.md)。
