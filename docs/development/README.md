@@ -13,6 +13,5 @@
 | [database 存储实现](modules/database.md) | 消息树、压缩消息、表结构、索引与删除事务 |
 | [测试命令](testing.md) | 环境准备、定向与全量验证、基准及发行检查 |
 | [审查记录](review-notes.md) | 已确认缺陷、历史问题、已知限制与设计取舍 |
-| [对象订阅历史草案](apixis-instance-subscription.md) | 早期设计思路，当前契约见模块通信指南 |
 
 命令与恢复操作见[使用指南](../guides/README.md)，公开生命周期和事件契约见[模块开发](../modules/README.md)。修改实现时同步更新对应说明、公开 docstring 和行为测试。
