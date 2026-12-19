@@ -25,15 +25,93 @@
             └── __init__.py
 ```
 
-`module.yaml` 声明元数据和依赖，`main.py` 定义生命周期类；业务实现按模块自身职责组织到 `src`，骨架不强制为每个模块建立无用服务层。
+`module.yaml` 声明模块元数据和依赖，`main.py` 定义生命周期类；业务实现按模块自身职责组织到 `src`，骨架不强制为每个模块建立无用服务层。
 `src/shared/events.py` 定义模块拥有的公开事件名称和 payload 契约，`src/shared/model` 放可复用的公共模型。
 生成的 `src/shared/__init__.py` 只重导出事件定义；新增公共模型时由作者明确决定导出面。
 运行时的包名为 `alira.modules.<BaseModule.name>`，与仓库目录名无关；内部优先使用相对导入。
-其他模块可通过此包名导入 `src/shared` 的公共契约，路径挂接由内核完成。
+其他模块可通过此包名导入 `src/shared` 的模块接口契约，路径挂接由内核完成。
 
 共享内容放在所有消费者可访问的最低所属层：只供一个模块复用的类型与方法留在该模块 `src/shared`；
 应用全局配置、日志、版本支持属于 `alira.shared`；与业务无关的通用工具属于 `alira.utils`。
 跨模块复用不等于把领域模型搬到全局 shared。
+
+## 独立仓库间导入 shared
+
+两个模块的源码可以分别放在不同目录和 Git 仓库中，无需复制到 Alira 项目内。
+例如 module_B 依赖 module_A，先创建两个仓库；下面的绝对路径替换为自己的目标路径：
+
+```bash
+alira init /work/module_A
+alira init /other/module_B
+```
+
+在 `/work/module_A/src/shared/model/__init__.py` 中定义公共模型：
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True, slots=True)
+class SharedItem:
+    item_id: str
+```
+
+在 `/work/module_A/src/shared/__init__.py` 中保留已有事件导出，并添加模型导出：
+
+```python
+from .events import *
+from .model import SharedItem
+```
+
+module_A 使用生成的模块元数据清单即可；在 `/other/module_B/module.yaml` 中将 `required_modules` 改为：
+
+```yaml
+required_modules:
+  - "module_A>=0.1,<1" # 版本要求视实际版本号来定
+```
+
+保留模块元数据清单中的 `name: module_B`、`version` 等其他字段。
+`required_modules` 声明 Alira 模块依赖，不会自动查找外部仓库；两个源码位置都需要登记。
+在 `/other/module_B/main.py` 中使用提供方的公共类型：
+
+```python
+from alira.kernel.module import BaseModule
+from alira.shared import logger
+
+class Module(BaseModule):
+    async def startup(self) -> None:
+        from alira.modules.module_A.src.shared import SharedItem
+
+        logger.info(f"Shared type: {SharedItem.__module__}.{SharedItem.__name__}")
+```
+
+通过同一个 Alira 部署执行登记和运行：
+
+```bash
+alira add /work/module_A /other/module_B
+alira run module_B
+```
+
+`add` 原地登记两个仓库并准备 Python 依赖；`run module_B` 发现选中模块及其前置模块，
+挂接导入路径，再按依赖顺序启动 module_A、module_B。导入路径中的名称来自 `module.yaml` 的 `name`，
+与仓库目录名无关。`alira.modules` 是运行时的包名映射，不要求源码位于 Alira 安装目录。
+模块自身的代码优先用相对导入，跨模块导入统一使用 `alira.modules.<name>.src.shared`，
+不混用 `module_A.src.shared` 等顶层包名。
+
+登记源码不会让普通 Python 进程自动获得外部包的导入路径。
+独立脚本或测试使用已登记的外部模块时，先在同一 Alira 部署完成模块发现，再导入公共类型：
+
+```python
+from alira.kernel.module import module_manager
+
+module_manager.discover(names=["module_B"])
+
+from alira.modules.module_A.src.shared import SharedItem
+```
+
+`discover()` 会导入选中模块及其前置模块的入口、创建模块实例，但不调用 `startup()`。
+因此 shared 只提供公共类型、事件常量和纯方法；导入不代表服务已经就绪。
+业务数据仍通过事件交付，不能借 shared 访问另一个模块的运行时实例。
+依赖与启动约定见[声明与生命周期](declaration-lifecycle.md)，源码来源和管理选项见[命令参考](../guides/commands.md#源码来源)。
 
 ## 导入方向
 
@@ -49,7 +127,7 @@
 绝对导入、相对导入、动态导入和 `TYPE_CHECKING` 导入都遵守同一边界。
 变更导出或移动实现时应保留 `tests/test_package_exports.py` 的依赖方向和导入顺序检查。
 
-## 模块间数据契约
+## 模块间事件数据约定
 
 模块通过 Apixis 事件请求、交付业务数据和返回结果。其他模块可以导入公开类型、纯方法和事件常量，
 但不能用共享模块访问所属模块的单例服务、缓存或可变运行时状态。携带业务数据的模型实例通过事件交付。
@@ -58,14 +136,14 @@
 业务请求参数和结果分别放入 `request`、`result`，通知数据放入 `data`；处理器不能用响应替换整个 context。
 请求读写、结果读写、发布方式和插件观察规则见[通信接口](communication.md#统一事件模型)。
 
-事件名建议采用 `<module>.<domain>.<action>`。契约至少说明：
+事件名建议采用 `<module>.<domain>.<action>`。事件数据约定至少说明：
 
 - 生产者、消费者，以及事件代表通知还是请求。
 - payload 类型、必填字段、回复类型与关联方式。
 - 失败、超时、取消和重复请求的语义。
 - 消费者必须完成的副作用，及其完成确认方式。
 
-等待得到的 event 是同一个可变事件对象，不是独立快照。处理器负责契约允许的变更；
+等待得到的 event 是同一个可变事件对象，不是独立快照。处理器负责事件接口约定允许的变更；
 等待者只消费结果，不修改 event 或 payload。`frozen=True` 数据类也不会冻结字段中的列表和字典，
 不能据此推断嵌套内容不可变。
 
@@ -75,7 +153,7 @@
 ## 边界字段校验
 
 `alira.utils.validate_typed_dict_fields(data, schema, *, non_empty=False) -> None`
-适用于数据进入模块边界时检查必填字段；内部已满足该契约时不重复检查。
+适用于数据进入模块边界时检查必填字段；内部已满足该字段校验约定时不重复检查。
 
 | 项目 | 行为 |
 | --- | --- |
@@ -109,10 +187,17 @@
 - 入口只定义生命周期类；业务导入、订阅和资源创建在 `startup()`。
 - 名称、版本、Python 包依赖和模块前置依赖分别声明，管理命令能读取 `module.yaml`。
 - `shutdown()` 能清理部分初始化状态，注销处理器并等待模块自己的任务和连接结束。
-- 公共模型和事件契约归属于提供方模块，运行时业务数据通过事件传递。
+- 公共模型和事件接口约定归属于提供方模块，运行时业务数据通过事件传递。
 - 等待使用正确的注册时机、关联方式和完成语义，并明确超时不自动取消已交付业务。
 - 测试验证模块对外契约，不重复测试 Apixis 或 MyLLM 内部实现。
 
 实现依据：[骨架生成](../../src/alira/kernel/module/sources/scaffold.py)、
 [全局公共接口](../../src/alira/shared/__init__.py)、[配置](../../src/alira/shared/application/config.py)、
 [层级检查](../../tests/test_package_exports.py)。
+
+## 术语说明
+
+| 术语 | 本文含义 |
+| --- | --- |
+| 模块元数据清单 | `module.yaml`；由模块作者维护，描述模块名称、版本、依赖及作者等信息。 |
+| 模块发现 | 校验所选模块及其前置模块的元数据，挂接 Python 导入路径、导入模块入口并创建模块实例；不执行启动钩子。 |

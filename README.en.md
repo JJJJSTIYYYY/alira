@@ -14,7 +14,7 @@
 
 </div>
 
-Alira is a modular Python framework for AI agent applications, providing infrastructure for module declarations, dependency management, lifecycle management, and event communication.
+Alira is a modular Python framework for AI agent applications, providing infrastructure for Alira module declarations, dependency management, lifecycle management, and event communication.
 
 ## Quick Start
 
@@ -29,9 +29,9 @@ uv run alira
 alira list
 ```
 
-## Built-in Modules
+## Built-in Alira Modules
 
-- [] agent: Provides an agent runtime and builds agent graphs with apixis
+- [] agent: Provides an agent runtime and builds agent execution graphs with apixis
 - [] database: Provides SQLite-based data storage services
 - [] mcp: Provides MCP extensions based on FastMCP
 - [] docker-sandbox: Provides a command-line entry point to an isolated environment based on a Docker sandbox
@@ -46,7 +46,7 @@ alira list
 | --- | --- | --- |
 | Alira users | [User Guide](docs/guides/README.md) | Environment setup, commands, configuration, and FAQ |
 | Framework developers | [Framework Development](docs/development/README.md) | Implementation details, responsibility boundaries, key decisions, and code reviews |
-| Module authors | [Module Development](docs/modules/README.md) | Module conventions, lifecycle, interfaces, and communication contracts |
+| Alira module authors | [Module Development](docs/modules/README.md) | Module conventions, lifecycle, interfaces, and module communication rules |
 
 [Full documentation index](docs/README.md) · [System files and read/write flows](docs/guides/system-files.md) (Chinese).
 
@@ -67,3 +67,9 @@ Alira is licensed under the [GNU GPL v3.0 only](https://github.com/JJJJSTIYYYY/a
 <img src="https://raw.githubusercontent.com/JJJJSTIYYYY/alira/develop/docs/image/alira-icon.png" alt="Alira" height="150">
 
 </div>
+
+## Terms
+
+| Term | Meaning in this document |
+| --- | --- |
+| Alira module | A functional unit described by `module.yaml` and integrated through `main.py`; distinct from a Python module or package. |

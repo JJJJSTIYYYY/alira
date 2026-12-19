@@ -14,7 +14,7 @@
 
 </div>
 
-Alira 是一个面向 AI Agent 应用的 Python 模块化框架，提供模块声明、依赖管理、生命周期与事件通信基础设施。
+Alira 是一个面向 AI Agent 应用的 Python 模块化框架，提供 Alira 模块声明、依赖管理、生命周期与事件通信基础设施。
 
 ## 快速开始
 
@@ -29,9 +29,9 @@ uv run alira
 alira list
 ```
 
-## 内置模块
+## 内置 Alira 模块
 
-- [] agent: 提供 agent 运行时，使用 apixis 构建 agent 图
+- [] agent: 提供 agent 运行时，使用 apixis 构建 agent 执行图
 - [] database: 提供基于 SQLite 数据库的数据存储服务
 - [] mcp: 提供基于 FastMCP 的 mcp 拓展
 - [] docker-sandbox: 提供基于 docker 沙箱的隔离环境的命令行入口
@@ -46,7 +46,7 @@ alira list
 | --- | --- | --- |
 | Alira 使用者 | [用户指南](docs/guides/README.md) | 环境准备、命令、配置、常见问题 |
 | 框架开发者 | [框架开发](docs/development/README.md) | 实现细节、职责边界、关键决策与代码审查 |
-| 模块作者 | [模块开发](docs/modules/README.md) | 模块规范、生命周期、接口与通信契约 |
+| Alira 模块作者 | [模块开发](docs/modules/README.md) | 模块规范、生命周期、接口与模块通信约定 |
 
 [完整文档导航](docs/README.md) · [系统文件与读写流程](docs/guides/system-files.md)。
 
@@ -67,3 +67,9 @@ Alira 采用 [GNU GPL v3.0（仅限此版本）](https://github.com/JJJJSTIYYYY/
 <img src="https://raw.githubusercontent.com/JJJJSTIYYYY/alira/develop/docs/image/alira-icon.png" alt="Alira" height="150">
 
 </div>
+
+## 术语说明
+
+| 术语 | 本文含义 |
+| --- | --- |
+| Alira 模块 | 由 `module.yaml` 描述、通过 `main.py` 接入 Alira 生命周期的功能单元；不等同于单个 Python 文件或 Python 包。 |

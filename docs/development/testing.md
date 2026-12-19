@@ -1,7 +1,7 @@
 # 常用测试命令
 
-从仓库根目录执行，需要 Python 3.12+ 和 uv。以下命令使用 macOS/Linux 路径；部分 CLI 测试夹具依赖 POSIX 环境。
-直接使用 `.venv` 的 Python，避免 `uv run` 自动同步项目锁而改动模块包版本；也可使用 `uv run --no-sync python -m pytest`。
+从仓库根目录执行，需要 Python 3.12+ 和 uv。以下命令使用 macOS/Linux 路径；部分 CLI pytest 测试夹具依赖 POSIX 环境。
+直接使用 `.venv` 的 Python，避免 `uv run` 自动同步项目依赖锁而改动模块包版本；也可使用 `uv run --no-sync python -m pytest`。
 
 ## 框架测试
 
@@ -39,7 +39,7 @@ uv pip install --python .venv/bin/python setuptools 'pydantic>=2,<3'
 
 独立 CLI 测试在临时环境离线安装本地 wheel，内核依赖的锁定版本需已在 uv 缓存中。
 
-模块通信测试无需创建 `ModuleManager` 来登记源码归属。临时源码测试直接在模块目录写入有效的 `module.yaml` 和 `main.py`，再通过真实 bus 验证声明与发布。业务 Host 可直接导入，实例化不需要模块发现或事件核心。测试函数本身需要发布或订阅时，可使用 `tests/conftest.py` 的 `comlink_test_sources` fixture 指定测试目录的命名空间。每个测试会隔离共享元数据管理中心的状态，测试来源的命名空间通过归属查询接口提供。独立快照测试使用 `ModuleMetadataManager._new_for_tests()`，不提供热重载入口。
+模块通信测试无需创建 `ModuleManager` 来登记源码归属。临时源码测试直接在模块目录写入有效的 `module.yaml` 和 `main.py`，再通过真实 bus 验证事件订阅声明与事件发布。业务 Host 可直接导入，实例化不需要模块发现或 Apixis 事件核心。测试函数本身需要发布或订阅时，可使用 `tests/conftest.py` 的 `comlink_test_sources` pytest 测试夹具指定测试目录的模块命名空间。每个测试会隔离共享元数据管理中心的状态，测试源码所属的模块命名空间通过源码归属查询接口提供。独立模块元数据快照测试使用 `ModuleMetadataManager._new_for_tests()`，不提供热重载入口。
 
 ## 覆盖率与发行检查
 
@@ -66,9 +66,9 @@ uv build
 .venv/bin/python benchmarks/computer.py --jobs 1200 --rounds 4 --pool-size 4
 ```
 
-基准先预热全部 worker，排除启动时间，再测量串行同步/异步调用、稀疏调用、并发调用、64 KiB 数据和 CPU 计算；每个返回值都会核对。输出每个任务的耗时、主进程 CPU 时间，以及单独统计的 Future、定时器分配数和任务记录本身的大小，后者不包含业务数据或进程 RSS。稀疏调用的延迟排除主动 sleep，其主进程 CPU 时间包含该阶段的后台开销。
+基准先预热全部计算工作协程，排除启动时间，再测量串行同步/异步调用、稀疏调用、并发调用、64 KiB 数据和 CPU 计算；每个返回值都会核对。输出每个任务的耗时、主进程 CPU 时间，以及单独统计的 Future、定时器分配数和任务记录本身的大小，后者不包含业务数据或进程 RSS。稀疏调用的延迟排除主动 sleep，其主进程 CPU 时间包含该阶段的后台开销。
 
-比较前后版本时使用相同参数，交替运行多个独立进程，并同时查看中位数和范围。可将旧版 `computer.py` 保存为可导入模块，通过 `PYTHONPATH` 和 `--module` 指定该快照。进程通信、系统负载和节能调度会影响耗时；分配次数减少不等于端到端耗时按相同比例下降。
+比较前后版本时使用相同参数，交替运行多个独立进程，并同时查看中位数和范围。可将旧版 `computer.py` 保存为可导入模块，通过 `PYTHONPATH` 和 `--module` 指定该实现代码副本。进程通信、系统负载和节能调度会影响耗时；分配次数减少不等于端到端耗时按相同比例下降。
 
 单次图片压缩对照使用 agent 的图片处理依赖，可在安装全量测试依赖后运行：
 
@@ -76,4 +76,11 @@ uv build
 .venv/bin/python benchmarks/image_normalization.py --image docs/image/alira-icon.png --normalize-to-px 512
 ```
 
-该脚本先直接压缩一次，再通过 `computer.compute` 调度相同压缩函数一次，两次写入独立临时文件，避免规范化缓存命中。只输出图片元数据及耗时，校验两份压缩结果相同，不输出图片内容。脚本直接导入 Agent 的 `src/helper/image_helper.py` 中的同步图片处理函数，避免启动子进程时加载消息模型等业务依赖。进程和常见格式读写模块的准备单独计时，使用 `Image.preinit()`，不主动初始化全部 Pillow 格式插件。正式的异步 `load_image` 同样调度该模块内的同步函数，Pillow 在实际压缩时按需加载，缓存命中不依赖 Pillow。调度与 IPC 开销取调度总耗时减去子进程内实际压缩耗时，避免将两次压缩本身的运行波动全部计入调度。
+该脚本先直接压缩一次，再通过 `computer.compute` 调度相同压缩函数一次，两次写入独立临时文件，避免规范化缓存命中。只输出图片元数据及耗时，校验两份压缩结果相同，不输出图片内容。脚本直接导入 Agent 的 `src/helper/image_helper.py` 中的同步图片处理函数，避免启动子进程时加载消息模型等业务依赖。进程和常见格式读写模块的准备单独计时，使用 `Image.preinit()`，不主动初始化全部 Pillow 格式插件。业务入口使用的异步 `load_image` 同样调度该模块内的同步函数，Pillow 在实际压缩时按需加载，缓存命中不依赖 Pillow。调度与 IPC 开销取调度总耗时减去子进程内实际压缩耗时，避免将两次压缩本身的运行波动全部计入调度。
+
+## 术语说明
+
+| 术语 | 本文含义 |
+| --- | --- |
+| pytest 测试夹具 | pytest fixture，用于为测试准备和回收运行环境、临时源码或替代状态；不属于生产运行接口。 |
+| 源码归属 | 源码文件所属的 Alira 模块，由其祖先目录中的 `module.yaml` 确定；与之后由谁调用该代码无关。 |

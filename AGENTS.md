@@ -72,3 +72,9 @@
 - Keep common test commands and their prerequisites in `docs/development/`. Do not maintain a separate testing documentation directory, test-result snapshots, or exhaustive regression checklists; executable tests define the expected behavior.
 - When reviewing source while writing documentation, distinguish deliberate design tradeoffs, known limitations, and confirmed defects. Record a defect's trigger, evidence, impact, and implementation location in development documentation. Do not describe a proposed fix as implemented.
 - Update navigation, relative links, anchors, and source references when moving or splitting documents. Check local links and code fragment syntax; execute examples only when needed to verify their stated behavior.
+
+### 4. Clarify Ambiguous Terminology
+
+- At the end of each document, briefly explain potentially ambiguous terms reused in that document. Keep the glossary small and specific to the document.
+- Throughout the document body, consistently qualify these terms by their object or purpose, including repeated occurrences. For example, distinguish a module metadata manifest from a source installation manifest instead of calling both a "manifest."
+- For ambiguous wording used only once, add the qualifier directly in the body rather than creating a glossary entry.

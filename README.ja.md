@@ -14,7 +14,7 @@
 
 </div>
 
-Alira は、AI エージェントアプリケーション向けの Python モジュール型フレームワークです。モジュール宣言、依存関係管理、ライフサイクル管理、イベント通信の基盤を提供します。
+Alira は、AI エージェントアプリケーション向けの Python モジュール型フレームワークです。Alira モジュール宣言、依存関係管理、ライフサイクル管理、イベント通信の基盤を提供します。
 
 ## クイックスタート
 
@@ -29,9 +29,9 @@ uv run alira
 alira list
 ```
 
-## 組み込みモジュール
+## 組み込み Alira モジュール
 
-- [] agent: エージェントのランタイムを提供し、apixis を使用してエージェントグラフを構築
+- [] agent: エージェントのランタイムを提供し、apixis を使用してエージェントの実行グラフを構築
 - [] database: SQLite データベースに基づくデータストレージサービスを提供
 - [] mcp: FastMCP に基づく MCP 拡張を提供
 - [] docker-sandbox: Docker サンドボックスに基づく隔離環境へのコマンドラインインターフェースを提供
@@ -46,7 +46,7 @@ alira list
 | --- | --- | --- |
 | Alira ユーザー | [ユーザーガイド](docs/guides/README.md) | 環境の準備、コマンド、設定、よくある質問 |
 | フレームワーク開発者 | [フレームワーク開発](docs/development/README.md) | 実装の詳細、責務の境界、重要な決定、コードレビュー |
-| モジュール開発者 | [モジュール開発](docs/modules/README.md) | モジュール規約、ライフサイクル、インターフェース、通信契約 |
+| Alira モジュール開発者 | [モジュール開発](docs/modules/README.md) | モジュール規約、ライフサイクル、インターフェース、モジュール通信の規約 |
 
 [ドキュメント一覧](docs/README.md) · [システムファイルと読み書きの流れ](docs/guides/system-files.md)（中国語）。
 
@@ -67,3 +67,9 @@ Alira は [GNU GPL v3.0（このバージョンのみ）](https://github.com/JJJ
 <img src="https://raw.githubusercontent.com/JJJJSTIYYYY/alira/develop/docs/image/alira-icon.png" alt="Alira" height="150">
 
 </div>
+
+## 用語
+
+| 用語 | 本文での意味 |
+| --- | --- |
+| Alira モジュール | `module.yaml` で定義し、`main.py` を通じて Alira のライフサイクルに組み込む機能単位。Python のモジュールやパッケージとは区別します。 |
