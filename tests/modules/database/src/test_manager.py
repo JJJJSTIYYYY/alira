@@ -12,11 +12,11 @@ import alira.modules.database.src as store_package
 from alira.kernel.lifespan.auto_init import auto_init
 from alira.modules.database.src import StoreManager
 from alira.modules.database.src import runtime as runtime_module
-from alira.modules.database.src.executor import StoreExecutor
+from alira.modules.database.src.helper.message_tree import MessageNodeTree
+from alira.modules.database.src.services.base import ServiceDefinition, query
 from alira.modules.database.src.services.cache import CacheService
-from alira.modules.database.src.services.data import DataService
+from alira.modules.database.src.services.database import DatabaseConnection
 from alira.modules.database.src.utils.errors import StoreError
-from alira.modules.database.src.utils.message_tree import MessageNodeTree
 
 
 async def wait_for_thread(event):
@@ -35,7 +35,6 @@ async def wait_in_store(event):
 async def manager(tmp_path):
     instance = StoreManager(
         db_path=tmp_path / "store.sqlite3",
-        cache_path=tmp_path / "cache.json",
         worker_count=1,
     )
     try:
@@ -45,18 +44,27 @@ async def manager(tmp_path):
 
 
 def extra_actions(monkeypatch, **actions):
-    original = StoreExecutor.export_handlers
+    original = runtime_module.get_service_definitions
+    attributes = {}
+    for name, action in actions.items():
+
+        async def bound(self, payload, operation=action):
+            return await operation(payload)
+
+        attributes[name] = query(name=name)(bound)
+    cls = type("TestActions", (), attributes)
+    definition = ServiceDefinition("test", cls, {name: name for name in actions})
     monkeypatch.setattr(
-        StoreExecutor,
-        "export_handlers",
-        lambda executor: {**original(executor), **actions},
+        runtime_module, "get_service_definitions", lambda: (*original(), definition)
     )
 
 
 async def create_conversation(manager):
-    user = await manager.query("create_user", {"user_name": "alice"})
+    user = await manager.query(
+        "account.create_user", {"user_name": "alice", "password": "test-password"}
+    )
     user_uid = user["messages"]["user_uid"]
-    created = await manager.query("create_conversation", {"user_uid": user_uid})
+    created = await manager.query("account.create_conversation", {"user_uid": user_uid})
     return {
         "user_uid": user_uid,
         "conversation_uid": created["messages"]["conversation_uid"],
@@ -66,7 +74,7 @@ async def create_conversation(manager):
 def test_public_surface_and_import_safe_lifecycle_owner():
     assert store_package.__all__ == ["StoreManager"]
     assert not any(
-        isinstance(service, (StoreManager, CacheService, DataService))
+        isinstance(service, (StoreManager, CacheService, DatabaseConnection))
         for service in auto_init._services
     )
     instance = StoreManager(db_path=":memory:")
@@ -82,7 +90,6 @@ async def test_store_round_trip_cache_isolation_and_restart(
 ):
     manager = StoreManager(
         db_path=tmp_path / "store.sqlite3",
-        cache_path=tmp_path / "cache.json",
         worker_count=worker_count,
     )
     try:
@@ -97,17 +104,19 @@ async def test_store_round_trip_cache_isolation_and_restart(
             "usage": {"total": 2},
         }
         if as_object:
-            from alira.modules.agent.src.shared.model.message import AliraAssistantMessage
+            from alira.modules.agent.src.shared.model.message import (
+                AliraAssistantMessage,
+            )
 
             message = AliraAssistantMessage.from_record(message)
-        await manager.query("append_message", {**payload, "message": message})
+        await manager.query("context.append_message", {**payload, "message": message})
         assert "msg_cursor" not in message
         assert not hasattr(message, "msg_cursor")
         request = {**payload, "current_node_id": "node-1"}
-        first = await manager.query("list_messages", request)
+        first = await manager.query("context.list_messages", request)
         assert not first.get("cache_hit", False)
         assert first["messages"]["next_cursor"] == 2
-        cached = await manager.query("list_messages", request)
+        cached = await manager.query("context.list_messages", request)
         assert set(cached) == {"success", "code", "messages"}
         assert cached["messages"]["cache_hit"]
         assert cached["messages"]["messages"] == first["messages"]["messages"]
@@ -128,13 +137,13 @@ async def test_store_round_trip_cache_isolation_and_restart(
         assert not state.thread.is_alive()
         assert state.loop.is_closed()
         assert manager._state is None
-        assert (tmp_path / "cache.json").exists()
-        restored = await manager.query("list_messages", request)
+        assert not (tmp_path / "cache.json").exists()
+        restored = await manager.query("context.list_messages", request)
         assert set(restored) == {"success", "code", "messages"}
-        assert restored["messages"]["cache_hit"]
+        assert not restored["messages"].get("cache_hit", False)
         assert restored["messages"]["messages"] == first["messages"]["messages"]
         assert manager._state is not state
-        assert (await manager.query("list_conversations", payload))["messages"]
+        assert (await manager.query("account.list_conversations", payload))["messages"]
     finally:
         await manager.stop()
 
@@ -146,53 +155,48 @@ async def test_services_and_actions_are_created_started_and_closed_on_store_thre
     caller_thread = threading.get_ident()
     caller_loop = asyncio.get_running_loop()
 
-    class TrackedCache(CacheService):
-        def __init__(self, *args):
-            records.append(
-                ("cache-init", threading.get_ident(), asyncio.get_running_loop())
-            )
-            super().__init__(*args)
+    for cls, names, label in (
+        (CacheService, ("__init__", "clear"), "cache"),
+        (DatabaseConnection, ("__init__", "start", "stop"), "data"),
+    ):
+        for method in names:
+            original = getattr(cls, method)
+            kind = "init" if method == "__init__" else method
+            if asyncio.iscoroutinefunction(original):
 
-        async def start(self):
-            records.append(
-                ("cache-start", threading.get_ident(), asyncio.get_running_loop())
-            )
-            await super().start()
+                async def tracked(self, _original=original, _kind=kind, _label=label):
+                    records.append(
+                        (
+                            f"{_label}-{_kind}",
+                            threading.get_ident(),
+                            asyncio.get_running_loop(),
+                        )
+                    )
+                    await _original(self)
 
-        async def stop(self):
-            records.append(
-                ("cache-stop", threading.get_ident(), asyncio.get_running_loop())
-            )
-            await super().stop()
+                monkeypatch.setattr(cls, method, tracked)
+            else:
 
-    class TrackedData(DataService):
-        def __init__(self, *args):
-            records.append(
-                ("data-init", threading.get_ident(), asyncio.get_running_loop())
-            )
-            super().__init__(*args)
+                def tracked(
+                    self, *args, _original=original, _kind=kind, _label=label, **kwargs
+                ):
+                    records.append(
+                        (
+                            f"{_label}-{_kind}",
+                            threading.get_ident(),
+                            asyncio.get_running_loop(),
+                        )
+                    )
+                    _original(self, *args, **kwargs)
 
-        async def start(self):
-            records.append(
-                ("data-start", threading.get_ident(), asyncio.get_running_loop())
-            )
-            await super().start()
-
-        async def stop(self):
-            records.append(
-                ("data-stop", threading.get_ident(), asyncio.get_running_loop())
-            )
-            await super().stop()
-            assert self._engine is None
+                monkeypatch.setattr(cls, method, tracked)
 
     async def location(payload):
         records.append(("action", threading.get_ident(), asyncio.get_running_loop()))
         return {"code": 0, "success": True, "messages": "located"}
 
-    monkeypatch.setattr(runtime_module, "CacheService", TrackedCache)
-    monkeypatch.setattr(runtime_module, "DataService", TrackedData)
     extra_actions(monkeypatch, location=location)
-    assert (await manager.query("location", {}))["messages"] == "located"
+    assert (await manager.query("test.location", {}))["messages"] == "located"
     state = manager._state
     await manager.stop()
     assert {record[1] for record in records} == {state.thread.ident}
@@ -203,11 +207,10 @@ async def test_services_and_actions_are_created_started_and_closed_on_store_thre
     assert [record[0] for record in records] == [
         "cache-init",
         "data-init",
-        "cache-start",
         "data-start",
         "action",
         "data-stop",
-        "cache-stop",
+        "cache-clear",
     ]
 
 
@@ -228,7 +231,7 @@ async def test_synchronous_message_work_does_not_block_the_caller_loop(
 ):
     payload = await create_conversation(manager)
     await manager.query(
-        "append_message",
+        "context.append_message",
         {
             **payload,
             "message": {
@@ -253,7 +256,7 @@ async def test_synchronous_message_work_does_not_block_the_caller_loop(
 
     monkeypatch.setattr(MessageNodeTree, "build_visible_messages", blocked_projection)
     query = asyncio.create_task(
-        manager.query("list_messages", {**payload, "current_node_id": "n1"})
+        manager.query("context.list_messages", {**payload, "current_node_id": "n1"})
     )
     try:
         await wait_for_thread(entered)
@@ -273,10 +276,10 @@ async def test_one_manager_accepts_queries_from_distinct_caller_event_loops(mana
     await create_conversation(manager)
 
     def other_loop():
-        return asyncio.run(manager.query("verify_user", {"user_name": "alice"}))
+        return asyncio.run(manager.query("account.get_user", {"user_name": "alice"}))
 
     results = await asyncio.gather(
-        manager.query("verify_user", {"user_name": "alice"}),
+        manager.query("account.get_user", {"user_name": "alice"}),
         asyncio.to_thread(other_loop),
         asyncio.to_thread(other_loop),
     )
@@ -300,19 +303,18 @@ async def test_timeout_abandons_queued_work_without_losing_workers(
     extra_actions(monkeypatch, blocked=blocked)
     manager = StoreManager(
         db_path=":memory:",
-        cache_path=tmp_path / "cache.json",
         worker_count=worker_count,
     )
-    active = asyncio.create_task(manager.query("blocked", {"id": "active"}))
+    active = asyncio.create_task(manager.query("test.blocked", {"id": "active"}))
     try:
         await wait_for_thread(entered)
         if worker_count == 1:
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(
-                    manager.query("blocked", {"id": "abandoned"}), timeout=0.02
+                    manager.query("test.blocked", {"id": "abandoned"}), timeout=0.02
                 )
         else:
-            assert (await manager.query("blocked", {"id": "concurrent"}))[
+            assert (await manager.query("test.blocked", {"id": "concurrent"}))[
                 "messages"
             ] == "concurrent"
             active.cancel()
@@ -321,7 +323,9 @@ async def test_timeout_abandons_queued_work_without_losing_workers(
         release.set()
         if not active.cancelled():
             assert (await active)["messages"] == "active"
-        assert (await manager.query("blocked", {"id": "next"}))["messages"] == "next"
+        assert (await manager.query("test.blocked", {"id": "next"}))[
+            "messages"
+        ] == "next"
         assert "abandoned" not in seen
     finally:
         release.set()
@@ -334,12 +338,15 @@ async def test_embedding_sync_survives_request_timeout_and_reuses_one_store_task
     import struct
 
     pytest.importorskip("sqlite_vec")
-    from alira.modules.database.src.services.data import service as data_module
-    from alira.modules.database.src.services.data.embedding import MessageEmbedding
+    from alira.modules.database.src.helper.message_embedding import (
+        MessageEmbedding,
+    )
+    from alira.modules.database.src.services.context import (
+        service as data_module,
+    )
 
     manager = StoreManager(
         db_path=tmp_path / "store.sqlite3",
-        cache_path=tmp_path / "cache.json",
         worker_count=1,
     )
     monkeypatch.setattr(data_module, "SQLITE_EMBEDDING_ENABLE", False)
@@ -356,14 +363,16 @@ async def test_embedding_sync_survives_request_timeout_and_reuses_one_store_task
     response_ready = asyncio.Event()
 
     async def request_handler():
-        responses.append(await manager.query("sync_messages_embedding", {}))
+        responses.append(await manager.query("context.sync_messages_embedding", {}))
         response_ready.set()
         # The request times out before its prepared response reaches the client.
         await asyncio.Event().wait()
 
     async def wait_completed():
         while True:
-            result = await manager.query("get_messages_embedding_sync_status", {})
+            result = await manager.query(
+                "context.get_messages_embedding_sync_status", {}
+            )
             if result["messages"]["status"] != "running":
                 return result["messages"]
             await asyncio.sleep(0.001)
@@ -372,7 +381,7 @@ async def test_embedding_sync_survives_request_timeout_and_reuses_one_store_task
     try:
         identity = await create_conversation(manager)
         await manager.query(
-            "append_message",
+            "context.append_message",
             {
                 **identity,
                 "message": {
@@ -399,16 +408,21 @@ async def test_embedding_sync_survives_request_timeout_and_reuses_one_store_task
         # Even with one request worker, an active sync cannot hold up these calls.
         duplicates = await asyncio.wait_for(
             asyncio.gather(
-                *(manager.query("sync_messages_embedding", {}) for _ in range(20))
+                *(
+                    manager.query("context.sync_messages_embedding", {})
+                    for _ in range(20)
+                )
             ),
             timeout=2,
         )
         assert all(result == responses[0] for result in duplicates)
         assert encoded == [["history body"]]
-        running = await manager.query("get_messages_embedding_sync_status", {})
+        running = await manager.query("context.get_messages_embedding_sync_status", {})
         assert running["messages"]["status"] == "running"
         assert running["messages"]["task_id"] == responses[0]["messages"]["task_id"]
-        assert (await manager.query("verify_user", {"user_name": "alice"}))["success"]
+        assert (await manager.query("account.get_user", {"user_name": "alice"}))[
+            "success"
+        ]
         release.set()
         completed = await asyncio.wait_for(wait_completed(), timeout=3)
         assert completed["status"] == "completed"
@@ -441,11 +455,10 @@ async def test_shutdown_cancels_all_pending_work_then_allows_restart(
     extra_actions(monkeypatch, blocked=blocked)
     manager = StoreManager(
         db_path=":memory:",
-        cache_path=tmp_path / "cache.json",
         worker_count=worker_count,
     )
     pending = [
-        asyncio.create_task(manager.query("blocked", {}))
+        asyncio.create_task(manager.query("test.blocked", {}))
         for _ in range(worker_count + 2)
     ]
     stopping = None
@@ -454,7 +467,9 @@ async def test_shutdown_cancels_all_pending_work_then_allows_restart(
         state = manager._state
         stopping = asyncio.create_task(manager.stop())
         await wait_for_thread(cleaning)
-        assert await manager.query("list_conversations", {"user_uid": "nobody"}) == {
+        assert await manager.query(
+            "account.list_conversations", {"user_uid": "nobody"}
+        ) == {
             "success": False,
             "code": 3004,
             "messages": "Database service is unavailable.",
@@ -474,7 +489,7 @@ async def test_shutdown_cancels_all_pending_work_then_allows_restart(
     assert not state.thread.is_alive()
     assert state.runtime._queue.empty()
     assert state.runtime._queue._unfinished_tasks == 0
-    assert (await manager.query("list_conversations", {"user_uid": "nobody"}))[
+    assert (await manager.query("account.list_conversations", {"user_uid": "nobody"}))[
         "success"
     ]
     await manager.stop()
@@ -484,14 +499,14 @@ async def test_cancelled_stop_caller_does_not_interrupt_service_cleanup(
     manager, monkeypatch
 ):
     cleaning, release = threading.Event(), threading.Event()
-    original = DataService.stop
+    original = DatabaseConnection.stop
 
     async def delayed_stop(service):
         cleaning.set()
         await wait_in_store(release)
         await original(service)
 
-    monkeypatch.setattr(DataService, "stop", delayed_stop)
+    monkeypatch.setattr(DatabaseConnection, "stop", delayed_stop)
     await manager.start()
     state = manager._state
     caller = asyncio.create_task(manager.stop())
@@ -512,14 +527,14 @@ async def test_stop_during_startup_waits_for_cleanup_and_can_retry(
     manager, monkeypatch
 ):
     entered, release = threading.Event(), threading.Event()
-    original = DataService.start
+    original = DatabaseConnection.start
 
     async def delayed_start(service):
         entered.set()
         await wait_in_store(release)
         await original(service)
 
-    monkeypatch.setattr(DataService, "start", delayed_start)
+    monkeypatch.setattr(DatabaseConnection, "start", delayed_start)
     starting = asyncio.create_task(manager.start())
     await wait_for_thread(entered)
     state = manager._state
@@ -540,14 +555,14 @@ async def test_cancelled_start_waiter_does_not_cancel_other_start_waiters(
     manager, monkeypatch
 ):
     entered, release = threading.Event(), threading.Event()
-    original = DataService.start
+    original = DatabaseConnection.start
 
     async def delayed_start(service):
         entered.set()
         await wait_in_store(release)
         await original(service)
 
-    monkeypatch.setattr(DataService, "start", delayed_start)
+    monkeypatch.setattr(DatabaseConnection, "start", delayed_start)
     first = asyncio.create_task(manager.start())
     await wait_for_thread(entered)
     second = asyncio.create_task(manager.start())
@@ -561,55 +576,49 @@ async def test_cancelled_start_waiter_does_not_cancel_other_start_waiters(
     assert manager._state.thread.is_alive()
 
 
-async def test_startup_failure_closes_started_services_and_allows_retry(
-    manager, monkeypatch
-):
-    cache_closed = []
-    original_stop = CacheService.stop
+async def test_startup_failure_clears_cache_and_allows_retry(manager, monkeypatch):
+    cache_cleared = []
+    original_clear = CacheService.clear
 
     async def fail_start(service):
         raise RuntimeError("database unavailable")
 
-    async def cache_stop(service):
-        await original_stop(service)
-        cache_closed.append(threading.get_ident())
+    def cache_clear(service):
+        original_clear(service)
+        cache_cleared.append(threading.get_ident())
 
     with monkeypatch.context() as patch:
-        patch.setattr(DataService, "start", fail_start)
-        patch.setattr(CacheService, "stop", cache_stop)
+        patch.setattr(DatabaseConnection, "start", fail_start)
+        patch.setattr(CacheService, "clear", cache_clear)
         with pytest.raises(RuntimeError, match="database unavailable"):
             await manager.start()
         state = manager._state
         await manager.stop()
     assert not state.thread.is_alive()
-    assert cache_closed == [state.thread.ident]
-    assert (await manager.query("list_conversations", {"user_uid": "nobody"}))[
+    assert cache_cleared == [state.thread.ident]
+    assert (await manager.query("account.list_conversations", {"user_uid": "nobody"}))[
         "success"
     ]
 
 
-async def test_shutdown_failure_still_closes_database_and_joins_thread(
-    manager, monkeypatch
-):
+async def test_shutdown_failure_clears_cache_and_joins_thread(manager, monkeypatch):
     closed = []
-    original_data_stop = DataService.stop
-    original_cache_stop = CacheService.stop
+    original_stop = DatabaseConnection.stop
 
-    async def data_stop(service):
-        await original_data_stop(service)
-        closed.append(service._engine is None)
+    async def fail_after_close(service):
+        await original_stop(service)
+        closed.append(service.engine is None)
+        raise OSError("database cleanup failure")
 
-    async def cache_stop(service):
-        await original_cache_stop(service)
-        raise OSError("persistence failure")
-
-    monkeypatch.setattr(DataService, "stop", data_stop)
-    monkeypatch.setattr(CacheService, "stop", cache_stop)
+    monkeypatch.setattr(DatabaseConnection, "stop", fail_after_close)
     await manager.start()
     state = manager._state
+    cache = state.runtime.get_service("cache")
+    state.loop.call_soon_threadsafe(cache.set, "key", "value")
     with pytest.raises(ExceptionGroup, match="Store shutdown failed"):
         await manager.stop()
     assert closed == [True]
+    assert not len(cache)
     assert not state.thread.is_alive()
     assert state.loop.is_closed()
     assert manager._state is None
@@ -630,14 +639,14 @@ async def test_action_errors_and_child_cancellation_do_not_kill_workers(
         "code": 1002,
         "messages": "Unknown database action.",
     }
-    assert await manager.query("explode", {}) == {
+    assert await manager.query("test.explode", {}) == {
         "success": False,
         "code": 1001,
         "messages": "Invalid request payload.",
     }
     with pytest.raises(asyncio.CancelledError):
-        await manager.query("cancel", {})
-    assert (await manager.query("list_conversations", {"user_uid": "nobody"}))[
+        await manager.query("test.cancel", {})
+    assert (await manager.query("account.list_conversations", {"user_uid": "nobody"}))[
         "success"
     ]
     assert all(not worker.done() for worker in manager._state.runtime._workers)
@@ -651,7 +660,7 @@ async def test_failure_after_waiter_cancellation_does_not_leave_unobserved_error
     errors = []
     loop = asyncio.get_running_loop()
     original_handler = loop.get_exception_handler()
-    original_operation = getattr(DataService, transition)
+    original_operation = getattr(DatabaseConnection, transition)
     if transition == "stop":
         await manager.start()
 
@@ -662,7 +671,7 @@ async def test_failure_after_waiter_cancellation_does_not_leave_unobserved_error
             await original_operation(service)
         raise RuntimeError("failure after waiter cancellation")
 
-    monkeypatch.setattr(DataService, transition, delayed_failure)
+    monkeypatch.setattr(DatabaseConnection, transition, delayed_failure)
     loop.set_exception_handler(lambda _loop, context: errors.append(context["message"]))
     caller = asyncio.create_task(getattr(manager, transition)())
     try:
@@ -690,7 +699,7 @@ async def test_stop_waits_for_active_driver_io_and_rolls_back_before_restart(
     manager, monkeypatch
 ):
     entered, release, stopping, cancelled = (threading.Event() for _ in range(4))
-    original_export = StoreExecutor.export_handlers
+    original_definitions = runtime_module.get_service_definitions
     original_stop = runtime_module._StoreRuntime.stop
 
     def slow_sql():
@@ -699,32 +708,41 @@ async def test_stop_waits_for_active_driver_io_and_rolls_back_before_restart(
             raise TimeoutError("driver query gate timed out")
         return "cancelled-user"
 
-    def export(executor):
-        async def slow_write(payload):
-            async with executor.data_store._transaction() as connection:
+    class SlowWriter:
+        def __init__(self, connection: DatabaseConnection):
+            self.connection = connection
+
+        @query
+        async def slow_write(self, payload):
+            async with self.connection.transaction() as connection:
                 await connection.run_sync(
                     lambda sync: sync.connection.create_function(
                         "slow_sql", 0, slow_sql
                     )
                 )
-            await executor.data_store._execute(
+            await self.connection.execute(
                 text(
-                    "INSERT INTO users (user_uid, user_name) "
-                    "VALUES ('cancelled-user', slow_sql())"
+                    "INSERT INTO users (user_uid, user_name) VALUES ('cancelled-user', slow_sql())"
                 )
             )
             return {"code": 0, "success": True, "messages": "unreachable"}
 
-        return {**original_export(executor), "slow_write": slow_write}
+    def declarations():
+        return (
+            *original_definitions(),
+            ServiceDefinition("test", SlowWriter, {"slow_write": "slow_write"}),
+        )
 
     async def stop(runtime):
         stopping.set()
         await original_stop(runtime)
 
-    monkeypatch.setattr(StoreExecutor, "export_handlers", export)
+    monkeypatch.setattr(runtime_module, "get_service_definitions", declarations)
     monkeypatch.setattr(runtime_module._StoreRuntime, "stop", stop)
-    existing = await manager.query("create_user", {"user_name": "existing"})
-    query = asyncio.create_task(manager.query("slow_write", {}))
+    existing = await manager.query(
+        "account.create_user", {"user_name": "existing", "password": "test-password"}
+    )
+    pending_query = asyncio.create_task(manager.query("test.slow_write", {}))
     shutdown = None
     try:
         await wait_for_thread(entered)
@@ -746,18 +764,19 @@ async def test_stop_waits_for_active_driver_io_and_rolls_back_before_restart(
         else:
             await manager.stop()
     with pytest.raises(asyncio.CancelledError):
-        await query
+        await pending_query
     assert not state.thread.is_alive()
-    assert (await manager.query("verify_user", {"user_name": "existing"}))["messages"][
-        "user_uid"
-    ] == existing["messages"]["user_uid"]
+    assert (await manager.query("account.get_user", {"user_name": "existing"}))[
+        "messages"
+    ]["user_uid"] == existing["messages"]["user_uid"]
     # Reusing the cancelled write's unique ID proves that its transaction rolled back.
     assert (
         await manager.query(
-            "create_user",
+            "account.create_user",
             {
                 "user_uid": "cancelled-user",
                 "user_name": "cancelled-user",
+                "password": "test-password",
             },
         )
     )["success"]
@@ -783,9 +802,9 @@ async def test_tool_role_survives_branch_filter_cache_and_restart(manager):
     for index, message in enumerate(original):
         message.node_id = f"n{index}"
         message.parent_id = f"n{index - 1}" if index else "-"
-        await manager.query("append_message", {**payload, "message": message})
+        await manager.query("context.append_message", {**payload, "message": message})
     request = {**payload, "current_node_id": "n3"}
-    cold = await manager.query("list_messages", request)
+    cold = await manager.query("context.list_messages", request)
     assert not cold.get("cache_hit", False)
     assert [row["role"] for row in cold["messages"]["messages"]] == [
         "user",
@@ -797,12 +816,12 @@ async def test_tool_role_survives_branch_filter_cache_and_restart(manager):
     assert all(isinstance(message, AliraMessageExtension) for message in restored)
     assert isinstance(restored[2], AliraToolMessage)
     assert restored[2].call_id == "c1"
-    hot = await manager.query("list_messages", request)
+    hot = await manager.query("context.list_messages", request)
     assert hot["messages"]["messages"] == cold["messages"]["messages"]
     await manager.stop()
-    restarted = await manager.query("list_messages", request)
+    restarted = await manager.query("context.list_messages", request)
     assert restarted["messages"]["messages"] == cold["messages"]["messages"]
-    visible = await manager.query("list_user_face_messages", request)
+    visible = await manager.query("context.list_user_face_messages", request)
     assert [row["role"] for row in visible["messages"]["messages"]] == [
         "user",
         "assistant",
@@ -844,7 +863,9 @@ async def test_full_generation_ids_keep_message_nodes_distinct_after_restart(man
                 content=[TextContent(generation_id)],
             )
             message.node_id = generation.get_node_id(message.role)
-            await manager.query("append_message", {**payload, "message": message})
+            await manager.query(
+                "context.append_message", {**payload, "message": message}
+            )
             original.append(message)
             parent_id = message.node_id
 
@@ -856,7 +877,8 @@ async def test_full_generation_ids_keep_message_nodes_distinct_after_restart(man
             (original[-1], original),
         ):
             result = await manager.query(
-                "list_messages", {**payload, "current_node_id": selected.node_id}
+                "context.list_messages",
+                {**payload, "current_node_id": selected.node_id},
             )
             assert [
                 message.to_record() for message in result["messages"]["messages"]
@@ -865,7 +887,7 @@ async def test_full_generation_ids_keep_message_nodes_distinct_after_restart(man
                 message.node_id for message in expected
             ]
         visible = await manager.query(
-            "list_user_face_messages",
+            "context.list_user_face_messages",
             {**payload, "current_node_id": original[-1].node_id},
         )
         assert [message.message_uid for message in visible["messages"]["messages"]] == [
@@ -886,24 +908,33 @@ async def test_system_messages_are_rejected_before_persistence(manager, as_recor
         if as_record
         else message
     )
-    assert await manager.query("append_message", {**payload, "message": value}) == {
+    assert await manager.query(
+        "context.append_message", {**payload, "message": value}
+    ) == {
         "success": False,
         "code": 1001,
         "messages": "Invalid request payload.",
     }
-    assert (await manager.query("list_messages", payload))["messages"]["messages"] == []
-    assert (await manager.query("get_conversation", payload))["messages"][0][
+    assert (await manager.query("context.list_messages", payload))["messages"][
+        "messages"
+    ] == []
+    assert (await manager.query("account.get_conversation", payload))["messages"][0][
         "latest_cursor"
     ] == 0
 
 
-@pytest.mark.parametrize("action", ["search_messages", "search_messages_vec"])
+@pytest.mark.parametrize(
+    "action", ["context.search_messages", "context.search_messages_vec"]
+)
 async def test_search_returns_business_messages_and_separate_conversation_details(
     manager, action
 ):
     from my_llm import TextContent, Usage
 
-    from alira.modules.agent.src.shared.model.message import AliraAssistantMessage, AliraUserMessage
+    from alira.modules.agent.src.shared.model.message import (
+        AliraAssistantMessage,
+        AliraUserMessage,
+    )
 
     payload = await create_conversation(manager)
     original = [
@@ -924,7 +955,9 @@ async def test_search_returns_business_messages_and_separate_conversation_detail
         message.parent_id = f"n{index - 1}" if index else "-"
         incoming = message.to_record() if index == 0 else message
         assert (
-            await manager.query("append_message", {**payload, "message": incoming})
+            await manager.query(
+                "context.append_message", {**payload, "message": incoming}
+            )
         )["success"]
 
     result = await manager.query(action, {**payload, "keyword": "find"})

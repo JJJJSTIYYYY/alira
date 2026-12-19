@@ -1,1 +1,1 @@
-"""Shared store response handling, row serialization, and message trees."""
+"""Storage utilities for paths, row serialization, and result codes."""

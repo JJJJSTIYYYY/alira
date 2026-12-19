@@ -5,34 +5,60 @@ import shutil
 from pathlib import Path
 from uuid import uuid4
 
-from alira.modules.database.src.services.files.packages import (
+from alira.modules.database.src.helper.skill_package import (
     inspect_skill_package,
-    next_available_package_path,
 )
-from alira.modules.database.src.utils.handlers import service_handler
+from alira.modules.database.src.services.base import query, service
+from alira.modules.database.src.utils.path import next_available_path
 from alira.shared.application.config import ALIRA_HOME
 from alira.shared.logger import logger
 
 
+@service(name="files")
 class FileService:
-    """Copy workspace uploads and import skill archives."""
+    """Copy workspace uploads and import skill archives without access checks."""
 
-    @service_handler
-    async def save_files(self, payload: dict) -> dict:
-        """Copy ``file_path`` entries into ``workspace/user_upload``.
+    @query
+    async def upload_files(self, payload: dict) -> dict:
+        """Copy selected files into the workspace.
 
         Args:
-            payload: Required ``file_path`` list of source paths and ``workspace``
-                directory path. Copies files to workspace/user_upload, retaining source
-                files.
+            payload: Required ``workspace`` directory path and ``file_path`` list
+                of source file paths. No user identity or token is required.
 
         Returns:
             ``{"success": True, "code": 0, "messages": result}``, where result is
             A list of dictionaries with ``file_name``, absolute ``saved_path`` and
             workspace-relative ``ws_saved_path``.
             Failure: ``{"success": False, "code": int, "messages": str}``, using
-            the standard database.utils.errors table.
+            the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
         """
+        return {"success": True, "messages": await self._save_files(payload)}
+
+    @query
+    async def create_skills(self, payload: dict) -> dict:
+        """Import skill archives without persisting database metadata.
+
+        Args:
+            payload: Required ``user_uid`` and ``file_path`` list of ZIP paths.
+                user_uid selects the destination directory without checking for
+                a registered account. Archives are moved there and inspected for
+                SKILL.md. The caller owns authentication and access control.
+
+        Returns:
+            ``{"success": True, "code": 0, "messages": result}``, where result is
+            A list of dictionaries with ``skill_id``, ``skill_name``,
+            ``skill_description``, ``skill_version``, ``package_path``,
+            ``package_size`` and ``package_sha256``. Invalid archives are removed.
+            Failure: ``{"success": False, "code": int, "messages": str}``, using
+            the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        return {"success": True, "messages": await self._import_skill_packages(payload)}
+
+    async def _save_files(self, payload: dict) -> list[dict]:
+        """Copy source files into the workspace; raise filesystem and payload errors."""
         source_paths: list[str] = payload["file_path"]
         workspace = Path(payload["workspace"]).expanduser().resolve()
         upload_dir = workspace / "user_upload"
@@ -55,26 +81,10 @@ class FileService:
             )
             logger.info(f"Copied source={source} destination={destination}")
 
-        return {"success": True, "messages": file_info}
+        return file_info
 
-    @service_handler
-    async def import_skill_packages(self, payload: dict) -> dict:
-        """Move ``file_path`` ZIP archives into the user's skill directory.
-
-        Args:
-            payload: Required ``user_uid`` string and ``file_path`` list of ZIP paths.
-                Moves archives to the user skill directory; removes invalid moved
-                archives. Requires SKILL.md frontmatter name and description; version
-                defaults to 0.0.1.
-
-        Returns:
-            ``{"success": True, "code": 0, "messages": result}``, where result is
-            A list of dictionaries with ``skill_id``, ``skill_name``,
-            ``skill_description``, ``skill_version``, ``package_path``, ``package_size``
-            and ``package_sha256``.
-            Failure: ``{"success": False, "code": int, "messages": str}``, using
-            the standard database.utils.errors table.
-        """
+    async def _import_skill_packages(self, payload: dict) -> list[dict]:
+        """Move and inspect skill archives, removing rejected packages before raising."""
         user_uid: str = payload["user_uid"]
         source_paths: list[str] = payload["file_path"]
         skills_dir = (
@@ -91,7 +101,7 @@ class FileService:
                 raise ValueError(f"Skill package must be a zip file: {source.name}")
 
             skill_id = uuid4().hex
-            package_path = next_available_package_path(skills_dir, source.name)
+            package_path = next_available_path(skills_dir / source.name)
             await asyncio.to_thread(shutil.move, str(source), str(package_path))
             try:
                 package_info = await asyncio.to_thread(
@@ -121,4 +131,4 @@ class FileService:
                 f"skill_name={package_info['skill_name']} package_path={package_path}"
             )
 
-        return {"success": True, "messages": skills_info}
+        return skills_info

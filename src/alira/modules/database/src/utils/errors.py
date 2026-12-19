@@ -14,6 +14,7 @@ class StoreCode(IntEnum):
     CONVERSATION_NOT_FOUND = 2003
     EMBEDDING_DISABLED = 2004
     SYNC_TASK_NOT_FOUND = 2005
+    AUTHENTICATION_FAILED = 2006
     CONSTRAINT_VIOLATION = 3001
     DATABASE_ERROR = 3002
     FILE_ERROR = 3003
@@ -29,12 +30,17 @@ ERROR_MESSAGES: dict[StoreCode, str] = {
     StoreCode.CONVERSATION_NOT_FOUND: "Conversation not found or deleted.",
     StoreCode.EMBEDDING_DISABLED: "Message embedding is disabled.",
     StoreCode.SYNC_TASK_NOT_FOUND: "Message embedding sync task not found.",
+    StoreCode.AUTHENTICATION_FAILED: "Invalid user credentials.",
     StoreCode.CONSTRAINT_VIOLATION: "Database constraint violation.",
     StoreCode.DATABASE_ERROR: "Database operation failed.",
     StoreCode.FILE_ERROR: "File operation failed.",
     StoreCode.STORE_UNAVAILABLE: "Database service is unavailable.",
     StoreCode.INTERNAL_ERROR: "Internal database service error.",
 }
+
+
+class TokenConfigurationError(RuntimeError):
+    """JWT signing or verification keys have not been configured correctly."""
 
 
 class StoreError(Exception):
@@ -88,7 +94,7 @@ def exception_code(exc: Exception) -> StoreCode:
     if isinstance(exc, OSError):
         return StoreCode.FILE_ERROR
 
-    # Keep importing the public manager inert; SQLAlchemy belongs to the runtime.
+    # Keep importing service decorators lightweight; classify SQL failures lazily.
     from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
     if isinstance(exc, IntegrityError):

@@ -8,6 +8,7 @@ requirements:
 - my-llm-py>=2.3.5
 - pydantic>=2.12
 - sqlalchemy[asyncio]>=2.0.44,<3
+- PyJWT>=2.10.1,<3
 author: JJJJSTIYYYY
 email: ''
 repository: https://github.com/JJJJSTIYYYY/alira

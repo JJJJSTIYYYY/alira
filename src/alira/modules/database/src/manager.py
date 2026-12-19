@@ -5,14 +5,11 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, Thread
-from typing import TYPE_CHECKING
 
-from alira.modules.database.config import WORKER_COUNT
+from alira.modules.database.config import CACHE_MAX_SIZE, WORKER_COUNT
+from alira.modules.database.src.runtime import _StoreRuntime
+from alira.modules.database.src.services.base import query
 from alira.modules.database.src.utils.errors import StoreCode, StoreError
-from alira.modules.database.src.utils.handlers import service_handler
-
-if TYPE_CHECKING:
-    from alira.modules.database.src.runtime import _StoreRuntime
 
 __all__ = ["StoreManager"]
 
@@ -24,7 +21,7 @@ class _ThreadState:
     thread: Thread | None = None
     loop: asyncio.AbstractEventLoop | None = None
     stop_signal: asyncio.Event | None = None
-    runtime: "_StoreRuntime | None" = None
+    runtime: _StoreRuntime | None = None
     stopping: bool = False
 
 
@@ -47,19 +44,33 @@ class StoreManager:
     Construction is inert. ``start()`` or the first ``query()`` creates the
     thread; ``stop()`` closes services and joins it. Instances may be used from
     multiple caller event loops. New queries are rejected during shutdown.
+
+    Args:
+        db_path: SQLite path, or ``":memory:"`` for a thread-local in-memory
+            database. Defaults to the module's configured database file.
+        cache_max_size: Maximum LRU entries, shared across all cache namespaces.
+            Values expire according to the business services' configured TTLs. Cache
+            entries are discarded on stop and are never written to disk.
+        worker_count: Number of concurrent action workers on the store loop.
+            Database transactions still share one serialized connection pool.
+
+    Raises:
+        ValueError: Worker count or cache capacity is less than one.
     """
 
     def __init__(
         self,
         *,
         db_path: str | Path | None = None,
-        cache_path: str | Path | None = None,
+        cache_max_size: int = CACHE_MAX_SIZE,
         worker_count: int = WORKER_COUNT,
     ):
         if worker_count < 1:
             raise ValueError("worker_count must be greater than zero")
+        if cache_max_size < 1:
+            raise ValueError("cache_max_size must be greater than zero")
         self._db_path = db_path
-        self._cache_path = cache_path
+        self._cache_max_size = cache_max_size
         self._worker_count = worker_count
         self._guard = Lock()
         self._state: _ThreadState | None = None
@@ -84,7 +95,7 @@ class StoreManager:
         """Start once, waiting for thread-local services to become ready."""
         await self._ensure_started()
 
-    @service_handler
+    @query
     async def query(self, action: str, payload: dict) -> dict:
         """Execute an action on the store thread.
 
@@ -93,8 +104,8 @@ class StoreManager:
         its result; a write already being executed may still finish.
 
         Args:
-            action: Registered StoreExecutor action name.
-            payload: Action-specific dictionary documented on the executor.
+            action: Registered ``service_name.handler_name`` action.
+            payload: Action-specific dictionary documented on the service method.
 
         Returns:
             ``{"success": bool, "code": int, "messages": dict | list | str}``.
@@ -187,10 +198,6 @@ class StoreManager:
                     state.finished.set_result(None)
 
     async def _serve(self, state: _ThreadState) -> None:
-        # Importing the execution layer here also keeps service construction and
-        # its SQLAlchemy imports on the store thread during ordinary application use.
-        from alira.modules.database.src.runtime import _StoreRuntime
-
         with self._guard:
             state.loop = asyncio.get_running_loop()
             state.stop_signal = asyncio.Event()
@@ -198,7 +205,7 @@ class StoreManager:
                 state.stop_signal.set()
         runtime = _StoreRuntime(
             db_path=self._db_path,
-            cache_path=self._cache_path,
+            cache_max_size=self._cache_max_size,
             worker_count=self._worker_count,
         )
         state.runtime = runtime

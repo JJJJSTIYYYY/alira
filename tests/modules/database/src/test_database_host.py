@@ -39,7 +39,7 @@ def module_sources(comlink_test_sources):
 @pytest.fixture
 async def host(tmp_path, database_module, monkeypatch):
     store = StoreManager(
-        db_path=tmp_path / "host.sqlite3", cache_path=tmp_path / "cache.json",
+        db_path=tmp_path / "host.sqlite3",
     )
     from alira.modules.database.src import database_host as host_module
 
@@ -60,7 +60,11 @@ async def query(action, payload):
     response = get_result(event)
     if response is None:
         return None
-    return {"success": response.success, "code": response.code, "messages": response.messages}
+    return {
+        "success": response.success,
+        "code": response.code,
+        "messages": response.messages,
+    }
 
 
 @pytest.fixture
@@ -71,11 +75,17 @@ def database_module():
 @pytest.fixture
 async def identity(host, database_module):
     await database_module.startup()
-    created = await query("create_user", {"user_name": "host-user"})
+    created = await query(
+        "account.create_user", {"user_name": "host-user", "password": "test-password"}
+    )
     user = created["messages"]
-    conversation = await query("create_conversation", {"user_uid": user["user_uid"]})
+    conversation = await query(
+        "account.create_conversation", {"user_uid": user["user_uid"]}
+    )
     return {
-        "id": user["user_uid"], "name": user["user_name"], "platform": "test",
+        "id": user["user_uid"],
+        "name": user["user_name"],
+        "platform": "test",
         "conversation_uid": conversation["messages"]["conversation_uid"],
     }
 
@@ -86,35 +96,55 @@ def message(node, parent="-"):
 
 async def history(identity, selection=None):
     generation = await GenerationManager().create_generation(
-        identity=identity, config={"sandbox": None}, previous_response_id=selection,
+        identity=identity,
+        config={"sandbox": None},
+        previous_response_id=selection,
     )
     return generation.loop_parameter["context"]["messages"]
 
 
 async def test_agent_save_load_and_separate_compression_preserve_inputs(host, identity):
     assert await history(identity) == []
-    rows = [message(f"msg-{index}", f"msg-{index - 1}" if index > 1 else "-") for index in range(1, 5)]
+    rows = [
+        message(f"msg-{index}", f"msg-{index - 1}" if index > 1 else "-")
+        for index in range(1, 5)
+    ]
     before = [row.to_record() for row in rows]
     await save_messages(rows, identity)
     summary = AliraCompressedMessage(
-        node_id="summary", parent_id="msg-2", content=[TextContent("summary")],
+        node_id="summary",
+        parent_id="msg-2",
+        content=[TextContent("summary")],
     )
     await save_messages([summary], identity)
     loaded = await history(identity, "msg-4")
-    assert [row.node_id for row in loaded] == ["msg-1", "msg-2", "summary", "msg-3", "msg-4"]
+    assert [row.node_id for row in loaded] == [
+        "msg-1",
+        "msg-2",
+        "summary",
+        "msg-3",
+        "msg-4",
+    ]
     assert isinstance(loaded[2], AliraCompressedMessage)
     assert [row.to_record() for row in rows] == before
     assert summary.parent_id == "msg-2"
-    scope = {"user_uid": identity["id"], "conversation_uid": identity["conversation_uid"]}
-    main = (await query("list_messages", {**scope, "current_node_id": "msg-4"}))["messages"]
+    scope = {
+        "user_uid": identity["id"],
+        "conversation_uid": identity["conversation_uid"],
+    }
+    main = (
+        await query("context.list_messages", {**scope, "current_node_id": "msg-4"})
+    )["messages"]
     assert main["current_chain"] == ["msg-1", "msg-2", "summary", "msg-3", "msg-4"]
-    summaries = (await query("list_compressed_contexts", scope))["messages"]
+    summaries = (await query("context.list_compressed_contexts", scope))["messages"]
     assert summaries[0]["last_node_id"] == "msg-2"
-    chain = await query("get_branch_chain", scope)
+    chain = await query("context.get_branch_chain", scope)
     assert chain["messages"] == ["msg-1", "msg-2", "msg-3", "msg-4"]
 
 
-async def test_request_plugins_can_edit_messages_and_replace_the_save_delta(host, identity):
+async def test_request_plugins_can_edit_messages_and_replace_the_save_delta(
+    host, identity
+):
     original = message("original")
 
     @bus.subscribe("context.save.messages", module="agent", priority=10)
@@ -122,9 +152,13 @@ async def test_request_plugins_can_edit_messages_and_replace_the_save_delta(host
         request = get_request(event)
         request.messages[0].node_id = "edited"
         request.messages[0].content[0].text = "plugin content"
-        set_request(event, replace(
-            request, messages=[*request.messages, message("added", "edited")],
-        ))
+        set_request(
+            event,
+            replace(
+                request,
+                messages=[*request.messages, message("added", "edited")],
+            ),
+        )
 
     await save_messages([original], identity)
     assert original.node_id == "edited"
@@ -134,14 +168,29 @@ async def test_request_plugins_can_edit_messages_and_replace_the_save_delta(host
     assert loaded[0].content[0].text == "plugin content"
 
 
-async def test_agent_branch_selection_does_not_load_other_branch_summaries(host, identity):
-    await save_messages([message("root"), message("left", "root"), message("right", "root")], identity)
-    await save_messages([AliraCompressedMessage(node_id="summary-left", parent_id="left")], identity)
-    assert [row.node_id for row in await history(identity, "left")] == ["root", "left", "summary-left"]
-    assert [row.node_id for row in await history(identity, "right")] == ["root", "right"]
+async def test_agent_branch_selection_does_not_load_other_branch_summaries(
+    host, identity
+):
+    await save_messages(
+        [message("root"), message("left", "root"), message("right", "root")], identity
+    )
+    await save_messages(
+        [AliraCompressedMessage(node_id="summary-left", parent_id="left")], identity
+    )
+    assert [row.node_id for row in await history(identity, "left")] == [
+        "root",
+        "left",
+        "summary-left",
+    ]
+    assert [row.node_id for row in await history(identity, "right")] == [
+        "root",
+        "right",
+    ]
 
 
-async def test_save_acknowledges_empty_delta_and_reports_partially_committed_failure(host, identity):
+async def test_save_acknowledges_empty_delta_and_reports_partially_committed_failure(
+    host, identity
+):
     assert await save_messages([], identity) is None
     first = message("first")
     invalid = AliraCompressedMessage(node_id="summary", parent_id="missing")
@@ -150,12 +199,18 @@ async def test_save_acknowledges_empty_delta_and_reports_partially_committed_fai
     assert [row.node_id for row in await history(identity)] == ["first"]
 
 
-async def test_context_load_exposes_store_failure_instead_of_empty_history(host, identity, monkeypatch):
+async def test_context_load_exposes_store_failure_instead_of_empty_history(
+    host, identity, monkeypatch
+):
     original = host._store.query
 
     async def fail(action, payload):
-        if action == "list_messages":
-            return {"success": False, "code": 3002, "messages": "Database operation failed."}
+        if action == "context.list_messages":
+            return {
+                "success": False,
+                "code": 3002,
+                "messages": "Database operation failed.",
+            }
         return await original(action, payload)
 
     monkeypatch.setattr(host._store, "query", fail)
@@ -163,14 +218,21 @@ async def test_context_load_exposes_store_failure_instead_of_empty_history(host,
         await history(identity)
 
 
-async def test_general_requests_keep_business_codes_and_tool_metadata_uses_events(host, database_module, identity):
-    result = await query("verify_user", {"user_uid": "missing"})
+async def test_general_requests_keep_business_codes_and_tool_metadata_uses_events(
+    host, database_module, identity
+):
+    result = await query("account.get_user", {"user_uid": "missing"})
     assert result["success"] is True and result["code"] == 2001
     assert (await query("unknown", {}))["code"] == 1002
-    created = await query("create_mcp_server", {
-        "mcp_name": "test-server", "transport": "stdio", "endpoint": None,
-        "config": {"command": "test"},
-    })
+    created = await query(
+        "integration.create_mcp_server",
+        {
+            "mcp_name": "test-server",
+            "transport": "stdio",
+            "endpoint": None,
+            "config": {"command": "test"},
+        },
+    )
     assert created["code"] == 0
     rows = await MCPToolManager().get_mcp_meta()
     assert len(rows) == 1 and rows[0]["mcp_name"] == "test-server"
@@ -179,14 +241,16 @@ async def test_general_requests_keep_business_codes_and_tool_metadata_uses_event
         await MCPToolManager().get_mcp_meta()
 
 
-async def test_registration_is_idempotent_and_shutdown_unregisters_before_draining(host, database_module, identity, monkeypatch):
+async def test_registration_is_idempotent_and_shutdown_unregisters_before_draining(
+    host, database_module, identity, monkeypatch
+):
     await database_module.shutdown()
     entered = asyncio.Event()
     release = asyncio.Event()
     original = host._store.query
 
     async def blocked(action, payload):
-        if action == "list_messages":
+        if action == "context.list_messages":
             entered.set()
             await release.wait()
         return await original(action, payload)
@@ -210,18 +274,23 @@ async def test_registration_is_idempotent_and_shutdown_unregisters_before_draini
         await stopping
     assert host._store._state is None
     await database_module.shutdown()
-    assert await query("list_all_user", {}) is None
+    assert await query("account.list_all_user", {}) is None
     assert host._store._state is None
 
 
 async def test_registration_failure_preserves_other_handlers_and_closes_store(
-    host, database_module, monkeypatch,
+    host,
+    database_module,
+    monkeypatch,
 ):
     async def existing(event):
         pass
 
     apixis.subscribe(
-        "*.collision", name="database.context.save.messages", group="database", exist_ok=False,
+        "*.collision",
+        name="database.context.save.messages",
+        group="database",
+        exist_ok=False,
     )(existing)
 
     def fail_registration(target):
@@ -241,13 +310,18 @@ async def test_registration_failure_preserves_other_handlers_and_closes_store(
 
 @pytest.mark.parametrize("cancel_shutdown", [False, True])
 async def test_shutdown_drains_captured_requests_before_closing_storage(
-    host, database_module, identity, cancel_shutdown,
+    host,
+    database_module,
+    identity,
+    cancel_shutdown,
 ):
     entered = asyncio.Event()
     release = asyncio.Event()
 
     @bus.subscribe(
-        "context.load.messages", module="agent", name="test.before-database",
+        "context.load.messages",
+        module="agent",
+        name="test.before-database",
         priority=1000,
     )
     async def gate(event):
@@ -282,19 +356,24 @@ async def test_shutdown_drains_captured_requests_before_closing_storage(
 
 async def test_construction_does_not_register_requests_or_start_storage(host):
     assert not bus.is_registered(host.handle_query)
-    assert await query("list_all_user", {}) is None
+    assert await query("account.list_all_user", {}) is None
     assert host._store._state is None
 
 
 async def test_stopping_one_database_module_preserves_another_host(
-    host, database_module, tmp_path, monkeypatch,
+    host,
+    database_module,
+    tmp_path,
+    monkeypatch,
 ):
     await database_module.startup()
     from alira.modules.database.src import database_host as host_module
 
-    other = type(host)(StoreManager(
-        db_path=tmp_path / "other.sqlite3", cache_path=tmp_path / "other.json",
-    ))
+    other = type(host)(
+        StoreManager(
+            db_path=tmp_path / "other.sqlite3",
+        )
+    )
     monkeypatch.setattr(host_module, "DatabaseHost", lambda: other)
     other_module = DatabaseModule("database", "1")
     try:
@@ -302,7 +381,7 @@ async def test_stopping_one_database_module_preserves_another_host(
         await database_module.shutdown()
         assert not bus.is_registered(host.handle_query)
         assert bus.is_registered(other.handle_query)
-        assert (await query("list_all_user", {}))["code"] == 0
+        assert (await query("account.list_all_user", {}))["code"] == 0
     finally:
         await other_module.shutdown()
 
@@ -311,7 +390,8 @@ async def test_context_requests_keep_agent_source_restriction(host, database_mod
     await database_module.startup()
     event = await bus.post_and_wait(
         event_name="context.load.messages",
-        context=ReqRespDTO(request=DatabaseQueryRequest("list_all_user")), time_out=1,
+        context=ReqRespDTO(request=DatabaseQueryRequest("account.list_all_user")),
+        time_out=1,
     )
     assert not event.has_error
     assert get_result(event) is None

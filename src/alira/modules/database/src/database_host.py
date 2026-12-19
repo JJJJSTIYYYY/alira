@@ -11,7 +11,9 @@ from alira.modules.agent.src.shared.events import (
 )
 from alira.modules.database.src.manager import StoreManager
 from alira.modules.database.src.shared.events import (
-    DATABASE_QUERY, DatabaseQueryRequest, DatabaseQueryResponse,
+    DATABASE_QUERY,
+    DatabaseQueryRequest,
+    DatabaseQueryResponse,
 )
 from alira.modules.database.src.utils.errors import StoreCode, StoreError
 
@@ -66,7 +68,7 @@ class DatabaseHost:
         """
         request: ContextLoadMessagesRequest = get_request(event)
         result = await self._execute(
-            "list_messages",
+            "context.list_messages",
             {
                 "user_uid": request.user_uid,
                 "conversation_uid": request.conversation_uid,
@@ -93,14 +95,14 @@ class DatabaseHost:
         user_uid, conversation_uid = request.user_uid, request.conversation_uid
         messages = request.messages
         for message in messages:
-            action = "append_message"
+            action = "context.append_message"
             payload = {
                 "user_uid": user_uid,
                 "conversation_uid": conversation_uid,
                 "message": message,
             }
             if message.name == "__COMPRESSOR__":
-                action = "create_compressed_context"
+                action = "context.create_compressed_context"
                 payload["last_node_id"] = message.parent_id
             await self._execute(action, payload)
         set_result(event, ContextSaveMessagesResponse(len(messages)))

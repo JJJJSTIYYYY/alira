@@ -3,6 +3,7 @@
 import ast
 import subprocess
 import sys
+from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
@@ -114,6 +115,50 @@ def test_public_layers_only_import_lower_layers(layer, forbidden):
                 continue
             for name in names:
                 assert not any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden), (
+                    path, node.lineno, name,
+                )
+
+
+@pytest.mark.parametrize(("layer", "forbidden_layers"), [
+    ("utils", ("services", "runtime", "manager", "database_host")),
+    ("shared", ("services", "runtime", "manager", "database_host")),
+    ("schema", ("helper", "services", "runtime", "manager", "database_host")),
+    ("helper", ("services", "runtime", "manager", "database_host")),
+    ("services", ("runtime", "manager", "database_host")),
+])
+def test_database_internal_layers_only_import_lower_layers(layer, forbidden_layers):
+    source = Path(__file__).resolve().parents[1] / "src"
+    prefix = "alira.modules.database.src."
+    forbidden = tuple(prefix + name for name in forbidden_layers)
+    root = source / "alira/modules/database/src" / layer
+    assert root.is_dir()
+    for path in root.rglob("*.py"):
+        module = ".".join(path.relative_to(source).with_suffix("").parts)
+        package = module.rsplit(".", 1)[0]
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                imported = "." * node.level + (node.module or "")
+                imported = resolve_name(imported, package) if node.level else imported
+                names = [imported, *(f"{imported}.{alias.name}" for alias in node.names)]
+            elif isinstance(node, ast.Call) and node.args:
+                function = node.func
+                name = function.id if isinstance(function, ast.Name) else (
+                    function.attr if isinstance(function, ast.Attribute) else None
+                )
+                argument = node.args[0]
+                if name in {"import_module", "__import__"} and isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                    imported = argument.value
+                    if imported.startswith("."):
+                        dynamic_package = node.args[1].value if (
+                            len(node.args) > 1 and isinstance(node.args[1], ast.Constant)
+                        ) else package
+                        imported = resolve_name(imported, dynamic_package)
+                    names = [imported]
+            for name in names:
+                assert not any(name == item or name.startswith(item + ".") for item in forbidden), (
                     path, node.lineno, name,
                 )
 

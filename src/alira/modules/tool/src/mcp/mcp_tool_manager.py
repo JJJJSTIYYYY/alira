@@ -166,7 +166,7 @@ class MCPToolManager(ToolManager):
     async def get_mcp_meta(self) -> list[McpMetaSchema]:
         event = await bus.post_and_wait(
             event_name=DATABASE_QUERY,
-            context=ReqRespDTO(request=DatabaseQueryRequest(action="list_enabled_mcp_servers")),
+            context=ReqRespDTO(request=DatabaseQueryRequest(action="integration.list_enabled_mcp_servers")),
         )
         result: DatabaseQueryResponse = get_result(event)
         if result is None:

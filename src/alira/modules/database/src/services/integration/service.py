@@ -1,0 +1,363 @@
+"""LLM providers and MCP server configuration with read-through caching."""
+
+from copy import deepcopy
+from uuid import uuid4
+
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.sql import Executable
+
+from alira.modules.database.config import STATIC_CACHE_DEFAULT_EXPIRE_SECONDS
+from alira.modules.database.src.helper.cache_keys import (
+    build_resource_key,
+    build_resource_prefix,
+)
+from alira.modules.database.src.schema.tables import (
+    llm_provider,
+    mcp_server,
+)
+from alira.modules.database.src.services.base import query, service
+from alira.modules.database.src.services.cache import CacheService
+from alira.modules.database.src.services.database import DatabaseConnection
+from alira.modules.database.src.utils.serialization import (
+    encode_json,
+    encode_optional_json,
+)
+
+
+@service(name="integration")
+class IntegrationService:
+    """Own provider and MCP metadata, resource snapshots and invalidation.
+
+    Returned values are independently mutable. Empty resource lists are cached;
+    successful writes invalidate affected items after their transaction commits.
+    """
+
+    def __init__(self, connection: DatabaseConnection, cache: CacheService) -> None:
+        self.connection = connection
+        self.cache = cache
+
+    async def _read_resource(
+        self,
+        statement: Executable,
+        *,
+        cache_group: str,
+        cache_key: str,
+        json_fields: tuple[str, ...] = (),
+    ) -> list[dict]:
+        """Read a disposable snapshot, populating only successful database reads."""
+        key = build_resource_key({"cache_group": cache_group, "cache_key": cache_key})
+        cached = self.cache.get(key)
+        if cached is not None:
+            return deepcopy(cached)
+        rows = await self.connection.fetch_all(statement, json_fields=json_fields)
+        self.cache.set(key, deepcopy(rows), STATIC_CACHE_DEFAULT_EXPIRE_SECONDS)
+        return rows
+
+    def _invalidate_resource(
+        self, cache_group: str, cache_key: str | None = None
+    ) -> None:
+        """Drop one resource or a whole group after its committed write."""
+        target = {"cache_group": cache_group}
+        if cache_key is None:
+            self.cache.delete_prefix(build_resource_prefix(target))
+        else:
+            self.cache.delete(build_resource_key({**target, "cache_key": cache_key}))
+
+    @query
+    async def create_llm_provider(self, payload: dict) -> dict:
+        """Create a provider and invalidate its list and item caches.
+
+        Args:
+            payload: Required ``provider_name``,
+                ``endpoint`` and JSON-serializable ``model_list`` (normally a list).
+                ``type`` defaults to ``"openai"`` when absent or falsey and is
+                lowercased; the schema permits ``openai`` and ``anthropic``.
+                ``description`` defaults to ``None``. Generates a fresh provider_id.
+
+        Returns:
+            Success: ``{"success": True, "code": 0, "messages": {"provider_id": provider_id}}``.
+            Failure: ``{"success": False, "code": int, "messages": str}``
+                using the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        provider_id = uuid4().hex
+        await self.connection.execute(
+            insert(llm_provider).values(
+                provider_id=provider_id,
+                provider_name=payload["provider_name"],
+                type=(payload.get("type", "openai") or "openai").lower(),
+                endpoint=payload["endpoint"],
+                model_list=encode_json(payload["model_list"]),
+                description=payload.get("description"),
+            )
+        )
+        self._invalidate_resource("providers:list", "all")
+        self._invalidate_resource("providers:item", provider_id)
+        return {"success": True, "messages": {"provider_id": provider_id}}
+
+    @query
+    async def list_llm_providers(self, payload: dict) -> dict:
+        """List all providers.
+
+        Args:
+            payload: No required keys; use an empty dictionary.
+
+        Returns:
+            Success: ``{"success": True, "code": 0, "messages": rows}``, possibly empty.
+                Rows have ``provider_id``, ``provider_name``, ``type``, ``endpoint``,
+                decoded ``model_list``, nullable ``description`` and string
+                ``created_at``.
+            Failure: ``{"success": False, "code": int, "messages": str}``
+                using the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        rows = await self._read_resource(
+            select(
+                llm_provider.c.provider_id,
+                llm_provider.c.provider_name,
+                llm_provider.c.type,
+                llm_provider.c.endpoint,
+                llm_provider.c.model_list,
+                llm_provider.c.description,
+                llm_provider.c.created_at,
+            )
+            .where(llm_provider.c.is_deleted == 0)
+            .order_by(llm_provider.c.created_at.desc()),
+            cache_group="providers:list",
+            cache_key="all",
+            json_fields=("model_list",),
+        )
+        return {"success": True, "messages": rows}
+
+    @query
+    async def get_llm_provider(self, payload: dict) -> dict:
+        """Get one provider by id.
+
+        Args:
+            payload: Required ``provider_id``.
+
+        Returns:
+            Success: ``{"success": True, "code": 0, "messages": rows}``, with zero or one row
+                shaped as in ``list_llm_providers``; ``model_list`` is decoded.
+            Failure: ``{"success": False, "code": int, "messages": str}``
+                using the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        rows = await self._read_resource(
+            select(
+                llm_provider.c.provider_id,
+                llm_provider.c.provider_name,
+                llm_provider.c.type,
+                llm_provider.c.endpoint,
+                llm_provider.c.model_list,
+                llm_provider.c.description,
+                llm_provider.c.created_at,
+            )
+            .where(
+                llm_provider.c.provider_id == payload["provider_id"],
+                llm_provider.c.is_deleted == 0,
+            )
+            .limit(1),
+            cache_group="providers:item",
+            cache_key=payload["provider_id"],
+            json_fields=("model_list",),
+        )
+        return {"success": True, "messages": rows}
+
+    @query
+    async def update_llm_provider(self, payload: dict) -> dict:
+        """Update a provider and invalidate its list and item caches.
+
+        Args:
+            payload: Required ``provider_id``. Optional
+                ``provider_name``, ``type``, ``endpoint``, ``model_list``,
+                ``description`` and ``is_deleted``; absent or ``None`` values
+                leave fields unchanged. String ``type`` is lowercased. A list
+                ``model_list`` is encoded as a native JSON value.
+
+        Returns:
+            Success: ``{"success": True, "code": 0, "messages": {}}``, even if no
+                undeleted provider matches. Deleted providers cannot be restored.
+            Failure: ``{"success": False, "code": int, "messages": str}``
+                using the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        provider_type = payload.get("type")
+        if isinstance(provider_type, str):
+            provider_type = provider_type.lower()
+        model_list = encode_optional_json(payload.get("model_list"))
+        await self.connection.execute(
+            update(llm_provider)
+            .where(
+                llm_provider.c.provider_id == payload["provider_id"],
+                llm_provider.c.is_deleted == 0,
+            )
+            .values(
+                provider_name=func.coalesce(
+                    payload.get("provider_name"), llm_provider.c.provider_name
+                ),
+                type=func.coalesce(provider_type, llm_provider.c.type),
+                endpoint=func.coalesce(
+                    payload.get("endpoint"), llm_provider.c.endpoint
+                ),
+                model_list=func.coalesce(model_list, llm_provider.c.model_list),
+                description=func.coalesce(
+                    payload.get("description"), llm_provider.c.description
+                ),
+                is_deleted=func.coalesce(
+                    payload.get("is_deleted"), llm_provider.c.is_deleted
+                ),
+            )
+        )
+        self._invalidate_resource("providers:list", "all")
+        self._invalidate_resource("providers:item", payload["provider_id"])
+        return {"success": True, "messages": {}}
+
+    @query
+    async def create_mcp_server(self, payload: dict) -> dict:
+        """Create an MCP server and invalidate the shared server lists.
+
+        Args:
+            payload: Required ``mcp_name``, ``transport``
+                and ``endpoint`` (which may be ``None``). Transport must be
+                ``stdio``, ``http``, ``streamable_http``, ``websocket`` or ``sse``.
+                Optional JSON-serializable ``config`` defaults to an empty object
+                when absent; ``description`` defaults to ``None``. Generates a fresh mcp_id.
+
+        Returns:
+            Success: ``{"success": True, "code": 0, "messages": {"mcp_id": mcp_id}}``.
+                New servers are enabled with a tool count of zero.
+            Failure: ``{"success": False, "code": int, "messages": str}``
+                using the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        mcp_id = uuid4().hex
+        await self.connection.execute(
+            insert(mcp_server).values(
+                mcp_id=mcp_id,
+                mcp_name=payload["mcp_name"],
+                transport=payload["transport"],
+                endpoint=payload["endpoint"],
+                config=encode_json(payload.get("config", {})),
+                description=payload.get("description"),
+            )
+        )
+        self._invalidate_resource("mcp")
+        return {"success": True, "messages": {"mcp_id": mcp_id}}
+
+    @query
+    async def list_mcp_servers(self, payload: dict) -> dict:
+        """List all MCP servers.
+
+        Args:
+            payload: No required keys; use an empty dictionary.
+
+        Returns:
+            Success: ``{"success": True, "code": 0, "messages": rows}``, possibly empty.
+                Rows have ``mcp_id``, ``mcp_name``, ``transport``, nullable
+                ``endpoint``, decoded ``config``, nullable ``description``,
+                integer ``enabled`` and ``tool_count``, and string ``created_at``.
+            Failure: ``{"success": False, "code": int, "messages": str}``
+                using the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        rows = await self._read_resource(
+            select(
+                mcp_server.c.mcp_id,
+                mcp_server.c.mcp_name,
+                mcp_server.c.transport,
+                mcp_server.c.endpoint,
+                mcp_server.c.config,
+                mcp_server.c.description,
+                mcp_server.c.enabled,
+                mcp_server.c.tool_count,
+                mcp_server.c.created_at,
+            )
+            .where(mcp_server.c.is_deleted == 0)
+            .order_by(mcp_server.c.created_at.desc()),
+            cache_group="mcp",
+            cache_key="all",
+            json_fields=("config",),
+        )
+        return {"success": True, "messages": rows}
+
+    @query
+    async def list_enabled_mcp_servers(self, payload: dict) -> dict:
+        """List all enabled MCP servers.
+
+        Args:
+            payload: No required keys; use an empty dictionary.
+
+        Returns:
+            Success: ``{"success": True, "code": 0, "messages": rows}``, possibly empty.
+                Rows have ``mcp_id``, ``mcp_name``, ``transport``, nullable
+                ``endpoint`` and decoded ``config``.
+            Failure: ``{"success": False, "code": int, "messages": str}``
+                using the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        rows = await self._read_resource(
+            select(
+                mcp_server.c.mcp_id,
+                mcp_server.c.mcp_name,
+                mcp_server.c.transport,
+                mcp_server.c.endpoint,
+                mcp_server.c.config,
+            )
+            .where(
+                mcp_server.c.enabled == 1,
+                mcp_server.c.is_deleted == 0,
+            )
+            .order_by(mcp_server.c.created_at.asc()),
+            cache_group="mcp",
+            cache_key="enabled",
+            json_fields=("config",),
+        )
+        return {"success": True, "messages": rows}
+
+    @query
+    async def update_mcp_server(self, payload: dict) -> dict:
+        """Update an MCP server and invalidate the shared server lists.
+
+        Args:
+            payload: Required ``mcp_id``. Optional ``mcp_name``,
+                ``transport``, ``endpoint``, ``config``, ``description``, ``enabled``,
+                ``tool_count`` and ``is_deleted``; absent or ``None`` values leave
+                fields unchanged. Config is encoded as a native JSON value.
+                Transport retains its schema constraints.
+
+        Returns:
+            Success: ``{"success": True, "code": 0, "messages": {}}``, even if no
+                undeleted server matches. Deleted servers cannot be restored.
+            Failure: ``{"success": False, "code": int, "messages": str}``
+                using the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
+        config = encode_optional_json(payload.get("config"))
+        await self.connection.execute(
+            update(mcp_server)
+            .where(
+                mcp_server.c.mcp_id == payload["mcp_id"],
+                mcp_server.c.is_deleted == 0,
+            )
+            .values(
+                mcp_name=func.coalesce(payload.get("mcp_name"), mcp_server.c.mcp_name),
+                transport=func.coalesce(
+                    payload.get("transport"), mcp_server.c.transport
+                ),
+                endpoint=func.coalesce(payload.get("endpoint"), mcp_server.c.endpoint),
+                config=func.coalesce(config, mcp_server.c.config),
+                description=func.coalesce(
+                    payload.get("description"), mcp_server.c.description
+                ),
+                enabled=func.coalesce(payload.get("enabled"), mcp_server.c.enabled),
+                tool_count=func.coalesce(
+                    payload.get("tool_count"), mcp_server.c.tool_count
+                ),
+                is_deleted=func.coalesce(
+                    payload.get("is_deleted"), mcp_server.c.is_deleted
+                ),
+            )
+        )
+        self._invalidate_resource("mcp")
+        return {"success": True, "messages": {}}

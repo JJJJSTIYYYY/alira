@@ -16,7 +16,7 @@ from alira.modules.agent.src.shared.events import (
 )
 from alira.modules.database.main import DatabaseModule
 from alira.modules.database.src import StoreManager
-from alira.modules.database.src.services.data import DataService
+from alira.modules.database.src.services.database import DatabaseConnection
 
 
 @pytest.fixture
@@ -25,7 +25,6 @@ async def store(tmp_path, monkeypatch):
 
     manager = StoreManager(
         db_path=tmp_path / "store.sqlite3",
-        cache_path=tmp_path / "cache.json",
     )
     host = host_module.DatabaseHost(manager)
     monkeypatch.setattr(host_module, "DatabaseHost", lambda: host)
@@ -57,7 +56,10 @@ assert 'alira.modules.agent.src' not in sys.modules
 assert not any(name in sys.modules for name in ('sqlalchemy', 'my_llm', 'pydantic'))
 """
     subprocess.run(
-        [sys.executable, "-c", script], check=True, capture_output=True, text=True,
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
     )
     directory = Path(__file__).resolve().parents[3] / "src/alira/modules/database"
     spec = ModuleMetadataManager._new_for_tests().read(directory, name="database")
@@ -77,12 +79,42 @@ assert 'alira.modules.agent.src' not in sys.modules
 assert not any(name in sys.modules for name in ('sqlalchemy', 'my_llm', 'pydantic'))
 """
     subprocess.run(
-        [sys.executable, "-c", script], check=True, capture_output=True, text=True,
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_declarations_import_is_lightweight_and_manager_construction_is_inert():
+    script = """
+import sys
+import threading
+from alira.modules.database.src.services.base import get_service_definitions, query, service
+
+assert get_service_definitions() == ()
+assert not any(name in sys.modules for name in ("sqlalchemy", "my_llm", "pydantic"))
+assert "alira.modules.database.src.services.account" not in sys.modules
+
+threads = set(threading.enumerate())
+from alira.modules.database.src import StoreManager
+manager = StoreManager(db_path=":memory:")
+assert manager._state is None
+assert set(threading.enumerate()) == threads
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
     )
 
 
 async def test_builtin_discovery_load_health_and_kernel_shutdown(
-    store, core_lifecycle, module_manager_factory, kernel_lifecycle,
+    store,
+    core_lifecycle,
+    module_manager_factory,
+    kernel_lifecycle,
 ):
     manager = module_manager_factory()
     manager.discover(names=["database"])
@@ -100,7 +132,10 @@ async def test_builtin_discovery_load_health_and_kernel_shutdown(
         assert manager.modules["database"]._runtime._store is store
         assert store.is_running
         assert (await manager.check_health("database"))["database"]["health"]
-        result = await store.query("create_user", {"user_name": "module-user"})
+        result = await store.query(
+            "account.create_user",
+            {"user_name": "module-user", "password": "test-password"},
+        )
         assert result["code"] == 0
         assert result["messages"]["user_name"] == "module-user"
         state = store._state
@@ -115,12 +150,15 @@ async def test_builtin_discovery_load_health_and_kernel_shutdown(
 
 
 async def test_failed_startup_cleans_partial_store_and_reports_unhealthy(
-    store, tmp_path, monkeypatch, module_manager_factory,
+    store,
+    tmp_path,
+    monkeypatch,
+    module_manager_factory,
 ):
     async def fail_start(_):
         raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(DataService, "start", fail_start)
+    monkeypatch.setattr(DatabaseConnection, "start", fail_start)
     manager = module_manager_factory(tmp_path)
     module = DatabaseModule("database", "1")
     manager.register(module)
@@ -135,13 +173,17 @@ async def test_failed_startup_cleans_partial_store_and_reports_unhealthy(
             thread.name == f"alira-store-{id(store):x}"
             for thread in threading.enumerate()
         )
-        assert (tmp_path / "cache.json").exists()
+        assert not (tmp_path / "cache.json").exists()
     finally:
         await manager.stop()
 
 
 async def test_loading_agent_starts_database_before_generation_requests(
-    store, core_lifecycle, module_manager_factory, kernel_lifecycle, comlink_test_sources,
+    store,
+    core_lifecycle,
+    module_manager_factory,
+    kernel_lifecycle,
+    comlink_test_sources,
 ):
     manager = module_manager_factory()
     comlink_test_sources(Path(__file__).resolve().parent, "caller")
@@ -150,19 +192,31 @@ async def test_loading_agent_starts_database_before_generation_requests(
         await manager.load("agent", verify_dependencies=False)
         assert manager.loaded == {"agent", "database"}
         assert store.is_running
-        user = (await store.query("create_user", {"user_name": "agent-user"}))["messages"]
-        conversation = (await store.query(
-            "create_conversation", {"user_uid": user["user_uid"]},
-        ))["messages"]
+        user = (
+            await store.query(
+                "account.create_user",
+                {"user_name": "agent-user", "password": "test-password"},
+            )
+        )["messages"]
+        conversation = (
+            await store.query(
+                "account.create_conversation",
+                {"user_uid": user["user_uid"]},
+            )
+        )["messages"]
         event = await bus.post_and_wait(
             event_name=AGENT_GENERATION_CREATE,
-            context=ReqRespDTO(request=GenerationCreateRequest(
-                config={"sandbox": None},
-                identity={
-                    "id": user["user_uid"], "name": user["user_name"], "platform": "test",
-                    "conversation_uid": conversation["conversation_uid"],
-                },
-            )),
+            context=ReqRespDTO(
+                request=GenerationCreateRequest(
+                    config={"sandbox": None},
+                    identity={
+                        "id": user["user_uid"],
+                        "name": user["user_name"],
+                        "platform": "test",
+                        "conversation_uid": conversation["conversation_uid"],
+                    },
+                )
+            ),
             time_out=2,
         )
         assert get_result(event).generation.status == "pending"

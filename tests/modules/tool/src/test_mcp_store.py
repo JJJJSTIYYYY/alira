@@ -33,5 +33,5 @@ async def test_get_mcp_meta_handles_structured_database_results(
     assert await MCPToolManager().get_mcp_meta() == (rows if code == 0 else [])
     publish.assert_awaited_once_with(
         event_name=DATABASE_QUERY,
-        context=ReqRespDTO(request=DatabaseQueryRequest("list_enabled_mcp_servers")),
+        context=ReqRespDTO(request=DatabaseQueryRequest("integration.list_enabled_mcp_servers")),
     )

@@ -8,7 +8,13 @@ from alira.kernel.comlink import Request, Response
 
 @dataclass(slots=True)
 class DatabaseQueryRequest(Request):
-    """Store action and action-specific arguments, published by the caller."""
+    """Registered service action and its arguments, published by the caller.
+
+    ``action`` uses ``service_name.method_alias``, for example
+    ``account.create_user`` or ``context.list_messages``. Only methods declared
+    with ``query`` are queryable; service lifecycle methods are private
+    to the storage runtime. ``payload`` follows the selected method's contract.
+    """
 
     action: str
     payload: dict[str, Any] = field(default_factory=dict)
