@@ -11,13 +11,13 @@ from typing import Any, AsyncGenerator, Self
 
 import yaml
 from my_llm import Omit, ReasoningEffort
+from pydantic import TypeAdapter
 
 from alira.modules.agent.src.core.bot.provider import BaseProvider
 from alira.modules.agent.src.core.context import get_generation
 from alira.modules.agent.src.helper.context_helper import cut_compressed_context
 from alira.modules.agent.src.shared.model.controller import RoleDefinition
 from alira.modules.agent.src.shared.model.message import *
-from alira.modules.agent.src.shared.model.message import Decision
 from alira.modules.agent.src.shared.model.tools import *
 from alira.modules.agent.src.shared.prompt.compressor import (
     SYSTEM_COMPRESS_NO_STRUCTURE,
@@ -624,23 +624,114 @@ class AliraBot:
 
     async def decide(
         self,
-        messages: list[AliraMessage],
+        context: list[AliraMessage],
         system_prompt: list[AliraMessage] | None = None,
+        choices: list[DecisionChoice] | None = None,
+        *,
+        max_retries: int = 0,
+        api_key: str | Omit | None = None,
+        max_tokens: int | Omit | None | EllipsisType = ...,
+        reasoning: bool | None = None,
+        reasoning_effort: ReasoningEffort = "none",
+        extra_headers: dict[str, str | Omit] | Omit | None = None,
+        extra_body: dict[str, Any] | Omit | None = None,
+        previous_response_id: str | Omit | None = None,
     ) -> Decision:
-        ...
-        # Todo
+        """Generate a rationale followed by a decision using structured output.
+
+        Args:
+            context: Conversation history, trimmed from the latest compressed
+                message by generate_json. The input list is not modified.
+            system_prompt: Optional fixed instructions, placed before the bound
+                role prompt and context, as in generate_json.
+            choices: Allowed decision values and their descriptions. None or an
+                empty list allows a free-form decision. Supplied decision values
+                must be unique; descriptions guide selection and are not returned
+                in place of the selected value.
+            max_retries: Additional attempts after JSON or schema errors. Must be
+                a nonnegative integer; 0 allows only the initial attempt.
+                Independent of SDK connection retries configured in the profile.
+            api_key: Authentication override. None inherits the profile value;
+                omit removes it.
+            max_tokens: Positive output limit. Unspecified (...) inherits the
+                profile default. None is forwarded explicitly; omit removes
+                the configured target key.
+            reasoning: Enable reasoning with medium effort when no effort is
+                given. False conflicts with a non-"none" reasoning_effort.
+            reasoning_effort: Requested reasoning level: none, low, medium, high,
+                xhigh or max, subject to the model's support and mapping.
+            extra_headers: Request headers merged over profile defaults by key.
+                None inherits defaults; omit clears them. An omit value removes
+                an individual header.
+            extra_body: Native generation options merged over profile defaults
+                by key. Managed request fields cannot be replaced. None inherits
+                defaults; omit clears them. Individual values may use omit to
+                remove configured keys.
+            previous_response_id: Server-side history ID for openai_responses.
+                None or omit leaves it out. Other protocols follow the configured
+                semantic-loss policy.
+
+        Returns:
+            A Decision parsed from the final validated JSON content block.
+            The schema places rationale before decision to prompt models without
+            native reasoning to explain the evidence before committing to a
+            choice. Field order guides generation but does not enforce the
+            model's output order or guarantee decision accuracy.
+            get_last_completed_message() retains the complete assistant response,
+            including usage and fields from the active generation_context.
+            Bound business tools are not supplied or executed.
+
+        Raises:
+            RuntimeError: No generation_context is bound when filling the result.
+
+        Input, schema, provider, generation and cancellation errors propagate
+        from generate_json.
+
+        Example:
+            decision = await bot.decide(context, choices=[
+                DecisionChoice("reply", "The context is sufficient to answer."),
+                DecisionChoice("clarify", "Essential information is missing."),
+            ])
+        """
+        schema = TypeAdapter(Decision).json_schema()
+        schema["additionalProperties"] = False
+        schema["properties"]["rationale"]["description"] = (
+            "Explain the evidence in the context before selecting a decision."
+        )
+        if choices:
+            schema["properties"]["decision"].update(
+                enum=[choice.decision for choice in choices],
+                description="Select one of these decision values and descriptions: "
+                + json.dumps(
+                    {choice.decision: choice.description for choice in choices},
+                    ensure_ascii=False,
+                ),
+            )
+        completed_message = await self.generate_json(
+            context, system_prompt, schema=schema, fake_tool_name="make_decision",
+            max_retries=max_retries,
+            api_key=api_key,
+            reasoning=reasoning,
+            reasoning_effort=reasoning_effort,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
+            previous_response_id=previous_response_id,
+            **({} if max_tokens is ... else {"max_tokens": max_tokens}),
+        )
+        return Decision(**json.loads(completed_message.content[-1].text))
 
     def get_last_completed_message(self) -> AliraAssistantMessage | None:
         """Return the last successful result, or None before completion.
 
-        invoke, generate_json, stream and compress clear this value when generation starts.
-        A stream starts on first iteration. Incomplete or failed requests leave
-        it unset.
+        invoke, generate_json, stream, compress and decide clear this value when
+        generation starts. A stream starts on first iteration. Incomplete or
+        failed requests leave it unset.
 
         This interface is not concurrency-safe: the result belongs to this bot
         instance, not to an asyncio task. You must retrieve it immediately after
-        invoke, generate_json or compress returns, or stream finishes iterating, before
-        the next operation that yields control to the event loop. Concurrent
-        requests on the same bot can clear or overwrite the stored result.
+        invoke, generate_json, compress or decide returns, or stream finishes
+        iterating, before the next operation that yields control to the event
+        loop. Concurrent requests on the same bot can clear or overwrite the
+        stored result.
         """
         return self.last_completed_message

@@ -36,6 +36,8 @@ from alira.modules.agent.src.shared.model.message import (
     AliraToolMessage,
     AliraUserMessage,
     CompressedContext,
+    Decision,
+    DecisionChoice,
 )
 from alira.modules.agent.src.shared.prompt.compressor import (
     SYSTEM_COMPRESS_NO_STRUCTURE,
@@ -120,7 +122,7 @@ def test_tool_binding_exposes_independent_schema_copies():
     assert bot.tool_schemas == [weather.get_schema()]
 
 
-@pytest.mark.parametrize("method", ["invoke", "stream", "generate_json"])
+@pytest.mark.parametrize("method", ["invoke", "stream", "generate_json", "decide"])
 @pytest.mark.parametrize("max_tokens", [40, None, omit])
 async def test_generation_options_are_forwarded(monkeypatch, method, max_tokens):
     bot = make_bot()
@@ -137,22 +139,26 @@ async def test_generation_options_are_forwarded(monkeypatch, method, max_tokens)
         "extra_body": {"temperature": 0.2},
         "previous_response_id": "response-1",
     }
-    if method == "generate_json":
-        options.update(schema={"type": "object"}, max_retries=2)
-        generate = AsyncMock(return_value=AssistantMessage("assistant", [TextContent('{"answer":"ok"}')]))
+    if method in {"generate_json", "decide"}:
+        options["max_retries"] = 2
+        if method == "generate_json":
+            options["schema"] = {"type": "object"}
+        generate = AsyncMock(return_value=AssistantMessage("assistant", [
+            TextContent('{"rationale":"enough context","decision":"reply"}'),
+        ]))
         monkeypatch.setattr(bot.llm, "generate_json", generate)
 
     await run_bot_method(bot, method, [AliraUserMessage(content=[TextContent("hi")])], **options)
 
     sent = generate.await_args.kwargs
     assert {name: sent[name] for name in options} == options
-    if method == "generate_json":
+    if method in {"generate_json", "decide"}:
         assert "stream" not in sent
     else:
         assert sent["stream"] is (method == "stream")
 
 
-@pytest.mark.parametrize("method", ["invoke", "stream", "generate_json"])
+@pytest.mark.parametrize("method", ["invoke", "stream", "generate_json", "decide"])
 async def test_unspecified_token_limit_is_left_to_library(monkeypatch, method):
     bot = make_bot()
     generate = make_generate(
@@ -160,9 +166,12 @@ async def test_unspecified_token_limit_is_left_to_library(monkeypatch, method):
     )
     monkeypatch.setattr(bot.llm, "generate", generate)
     options = {}
-    if method == "generate_json":
-        options["schema"] = {"type": "object"}
-        generate = AsyncMock(return_value=AssistantMessage("assistant", [TextContent("{}")]))
+    if method in {"generate_json", "decide"}:
+        if method == "generate_json":
+            options["schema"] = {"type": "object"}
+        generate = AsyncMock(return_value=AssistantMessage("assistant", [
+            TextContent('{"rationale":"enough context","decision":"reply"}'),
+        ]))
         monkeypatch.setattr(bot.llm, "generate_json", generate)
 
     await run_bot_method(bot, method, [AliraUserMessage(content=[TextContent("hi")])], **options)
@@ -202,6 +211,73 @@ async def test_generate_json_orders_context_and_returns_library_result(monkeypat
     assert len(history) == len(prompts) == 1
     assert "tools" not in sent and "stream" not in sent
     assert bot.tool_schemas == [weather.get_schema()]
+
+
+@pytest.mark.parametrize("choices", [
+    None,
+    [],
+    [
+        DecisionChoice("reply", "上下文足以回答。"),
+        DecisionChoice("clarify", "缺少必要信息。"),
+    ],
+])
+async def test_decide_uses_rationale_first_schema_and_parses_final_json(
+    monkeypatch, agent_generation, choices,
+):
+    bot = make_bot(role_schema={"name": "Alice", "definition": "Be concise"})
+    bot.bind_tools([weather.get_schema()])
+    data = {"rationale": "上下文足以回答。", "decision": "reply"}
+    usage = Usage(input=4, output=2)
+    generate_json = AsyncMock(return_value=AssistantMessage("assistant", [
+        TextContent("response preamble"),
+        ReasoningContent("native reasoning"),
+        TextContent(json.dumps(data, ensure_ascii=False)),
+    ], usage=usage))
+    monkeypatch.setattr(bot.llm, "generate_json", generate_json)
+    structured_output = AsyncMock(wraps=bot.generate_json)
+    monkeypatch.setattr(bot, "generate_json", structured_output)
+    history = [AliraUserMessage(node_id="question", content=[TextContent("请回答")])]
+    prompts = [AliraSystemMessage(content=[TextContent("先说明理由，再做决策。")])]
+
+    decision = await bot.decide(history, prompts, choices)
+
+    assert decision == Decision(**data)
+    structured_output.assert_awaited_once()
+    generate_json.assert_awaited_once()
+    sent = generate_json.await_args.kwargs
+    schema = sent["schema"]
+    assert list(schema["properties"]) == ["rationale", "decision"]
+    assert schema["required"] == ["rationale", "decision"]
+    assert schema["additionalProperties"] is False
+    decision_schema = schema["properties"]["decision"]
+    if choices:
+        assert decision_schema["enum"] == ["reply", "clarify"]
+        assert all(choice.description in decision_schema["description"] for choice in choices)
+    else:
+        assert "enum" not in decision_schema
+    assert sent["messages"][0] is prompts[0]
+    assert "Alice" in sent["messages"][1].content[0].text
+    assert sent["messages"][2:] == history
+    assert len(history) == len(prompts) == 1
+    assert "tools" not in sent
+    completed = bot.get_last_completed_message()
+    assert json.loads(completed.content[-1].text) == data
+    assert completed.usage is usage
+    assert completed.parent_id == "question"
+    assert completed.generation_id == agent_generation.generation_id
+
+
+@pytest.mark.parametrize("error", [ValueError("generation failed"), asyncio.CancelledError()])
+async def test_decide_propagates_failure_and_clears_previous_completion(monkeypatch, error):
+    bot = make_bot()
+    bot.last_completed_message = AliraAssistantMessage()
+    monkeypatch.setattr(bot.llm, "generate_json", AsyncMock(side_effect=error))
+
+    with pytest.raises(type(error)) as raised:
+        await bot.decide([])
+
+    assert raised.value is error
+    assert bot.get_last_completed_message() is None
 
 
 @pytest.mark.parametrize("method", ["invoke", "stream", "generate_json"])

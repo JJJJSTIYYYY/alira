@@ -280,11 +280,23 @@ class CompressedContext(BaseModel):
 
 
 @dataclass(slots=True)
-class Decision:
-    """A single decision with its rationale."""
+class DecisionChoice:
+    """An allowed decision value and the description used to evaluate it."""
 
     decision: str
+    description: str
+
+
+@dataclass(slots=True)
+class Decision:
+    """A decision whose output schema presents the rationale before the choice.
+
+    Keep rationale first so models without native reasoning are prompted to
+    explain the evidence before committing to a decision.
+    """
+
     rationale: str
+    decision: str
 
 
 __all__ = [
@@ -298,6 +310,8 @@ __all__ = [
     "AliraToolMessage",
     "AliraUserMessage",
     "CompressedContext",
+    "Decision",
+    "DecisionChoice",
     "message_wire_from_record",
     "ImageContent",
     "MessageContent",
