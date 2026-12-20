@@ -9,7 +9,7 @@ from my_llm import (
     MyLLM,
     ProviderProfile,
 )
-from my_llm.codec.openai.chat.prebuilt import chat_semantic_loss_hook
+from my_llm.prebuilt.hooks.openai_chat import chat_semantic_loss_hook
 
 
 class BaseProvider:
