@@ -83,7 +83,12 @@ class MessageEmbedding:
         self.table = create_embedding_table(identity, dimension)
 
     async def encode(self, texts: list[str], *, query: bool = False) -> list[bytes]:
-        """Embed documents or search queries without blocking the event loop."""
+        """Embed text in a worker thread, reusing this instance's loaded model.
+
+        The model and inference lock stay local; submitting the bound encoder to
+        Computer would transfer model state between processes on each call.
+        Cancellation waits for inference before releasing the lock and model.
+        """
         if not texts:
             return []
         async with self._lock:

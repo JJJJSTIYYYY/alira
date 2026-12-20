@@ -299,15 +299,14 @@ async def test_compressed_context(db, monkeypatch):
     created = await db.context.create_compressed_context(
         {
             **payload,
-            "last_node_id": "anchor",
-            "message": AliraCompressedMessage(message_uid="summary-1").to_record(),
+            "message": AliraCompressedMessage(message_uid="summary-1", parent_id="anchor").to_record(),
         }
     )
     assert created["code"] == 0
     assert created["messages"]["msg_cursor"] == 2
     memory = (await db.context.list_compressed_contexts(payload))["messages"][0]
     assert memory["message_uid"] == "summary-1"
-    assert memory["last_node_id"] == "anchor"
+    assert memory["parent_id"] == "anchor"
     await db.context.delete_compressed_contexts(
         {
             "message_uids": ["summary-1"],
@@ -417,9 +416,12 @@ async def test_shared_configuration_tables_have_no_user_dependency(db):
         text("PRAGMA foreign_key_list(cron_task)")
     )
     assert {(key["from"], key["table"], key["to"]) for key in cron_keys} == {
-        ("user_uid", "users", "user_uid"),
+        ("user_uid", "conversations", "user_uid"),
         ("conversation_uid", "conversations", "conversation_uid"),
     }
+    assert len({key["id"] for key in cron_keys}) == 1
+    assert {key["seq"] for key in cron_keys} == {0, 1}
+    assert all(key["on_delete"] == "CASCADE" for key in cron_keys)
 
 
 @pytest.mark.asyncio
@@ -546,13 +548,11 @@ async def test_provider_mcp_and_cron_crud(db, monkeypatch):
     )
     assert task["extra_config"] == {"weekday": 1}
     assert (await db.schedule.list_enabled_cron_tasks({}))["messages"] == []
-    await db.schedule.update_cron_task({"task_id": "task-1", "is_deleted": True})
+    await db.schedule.delete_cron_task({"task_id": "task-1"})
     assert (await db.schedule.get_cron_task({"task_id": "task-1"}))["messages"] == []
 
-    await db.integration.update_llm_provider(
-        {"provider_id": "provider-1", "is_deleted": True}
-    )
-    await db.integration.update_mcp_server({"mcp_id": "mcp-1", "is_deleted": True})
+    await db.integration.delete_llm_provider({"provider_id": "provider-1"})
+    await db.integration.delete_mcp_server({"mcp_id": "mcp-1"})
     assert (await db.integration.list_llm_providers({}))["messages"] == []
     assert (await db.integration.list_mcp_servers({}))["messages"] == []
 

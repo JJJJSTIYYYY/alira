@@ -44,8 +44,7 @@ class DatabaseConnection:
 
         The runtime calls this before dependent services start. Initialization
         failures dispose the partial engine; a later start may retry. Existing
-        users tables gain a nullable password column; other existing table
-        structures are not migrated. Repeated starts preserve the current engine.
+        table structures are not changed. Repeated starts preserve the current engine.
         """
         async with self.lock:
             if self.engine is not None:

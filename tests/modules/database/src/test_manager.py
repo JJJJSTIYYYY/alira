@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import os
 import threading
 from uuid import UUID
 
@@ -12,11 +13,12 @@ import alira.modules.database.src as store_package
 from alira.kernel.lifespan.auto_init import auto_init
 from alira.modules.database.src import StoreManager
 from alira.modules.database.src import runtime as runtime_module
-from alira.modules.database.src.helper.message_tree import MessageNodeTree
 from alira.modules.database.src.services.base import ServiceDefinition, query
 from alira.modules.database.src.services.cache import CacheService
+from alira.modules.database.src.services.context import service as context_module
 from alira.modules.database.src.services.database import DatabaseConnection
 from alira.modules.database.src.utils.errors import StoreError
+from tests.modules.database.computation_support import blocked_projection, wait_for_file
 
 
 async def wait_for_thread(event):
@@ -226,8 +228,8 @@ async def test_concurrent_start_and_stop_share_a_single_thread(manager):
     await manager.stop()
 
 
-async def test_synchronous_message_work_does_not_block_the_caller_loop(
-    manager, monkeypatch
+async def test_message_projection_runs_in_a_child_without_blocking_either_loop(
+    manager, monkeypatch, tmp_path
 ):
     payload = await create_conversation(manager)
     await manager.query(
@@ -240,33 +242,26 @@ async def test_synchronous_message_work_does_not_block_the_caller_loop(
                 "parent_id": "-",
                 "role": "user",
                 "content": [{"type": "text", "text": "hello"}],
+                "metadata": {"compute_gate": str(tmp_path / "projection")},
             },
         },
     )
-    entered, release = threading.Event(), threading.Event()
-    original = MessageNodeTree.build_visible_messages
-    executed_on = []
-
-    def blocked_projection(helper, *args, **kwargs):
-        executed_on.append(threading.get_ident())
-        entered.set()
-        if not release.wait(timeout=3):
-            raise TimeoutError("projection gate timed out")
-        return original(helper, *args, **kwargs)
-
-    monkeypatch.setattr(MessageNodeTree, "build_visible_messages", blocked_projection)
+    started, release = tmp_path / "projection.started", tmp_path / "projection.release"
+    monkeypatch.setattr(context_module, "build_visible_messages", blocked_projection)
     query = asyncio.create_task(
         manager.query("context.list_messages", {**payload, "current_node_id": "n1"})
     )
     try:
-        await wait_for_thread(entered)
-        # This callback must run while the store's synchronous code is blocked.
+        await wait_for_file(started)
+        # Both the caller loop and the store loop progress while the child waits.
         await asyncio.wait_for(asyncio.sleep(0.01), timeout=0.5)
+        store_progress = threading.Event()
+        manager._state.loop.call_soon_threadsafe(store_progress.set)
+        await wait_for_thread(store_progress)
         assert not query.done()
-        assert executed_on == [manager._state.thread.ident]
-        assert executed_on[0] != threading.get_ident()
+        assert int(started.read_text()) != os.getpid()
     finally:
-        release.set()
+        release.touch()
     assert (await query)["messages"]["messages"][0]["content"] == [
         {"type": "text", "text": "hello"}
     ]
@@ -722,7 +717,8 @@ async def test_stop_waits_for_active_driver_io_and_rolls_back_before_restart(
                 )
             await self.connection.execute(
                 text(
-                    "INSERT INTO users (user_uid, user_name) VALUES ('cancelled-user', slow_sql())"
+                    "INSERT INTO users (user_uid, user_name, password) "
+                    "VALUES ('cancelled-user', slow_sql(), 'test-only-hash')"
                 )
             )
             return {"code": 0, "success": True, "messages": "unreachable"}

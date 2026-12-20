@@ -14,7 +14,6 @@ from typing import Any, ClassVar, Self, TypeVar
 from alira.shared.application import config
 from alira.shared.logger import logger
 
-
 R = TypeVar("R")
 
 
@@ -65,7 +64,9 @@ class Computer:
 
     Use the global computer singleton, registered by kernel.initialize() with
     auto_init. Repeated Computer() construction preserves state. compute() is
-    available after start() finishes and until stop() begins, on the owning loop.
+    available after start() finishes and until stop() begins, from any running
+    event loop. Calls from other threads are submitted to the loop that started
+    the service; start() and stop() remain owned by that loop.
     Imports start no processes or tasks. The service cannot restart after stop().
     Executable entry points must guard startup with ``if __name__ == "__main__":``.
 
@@ -97,6 +98,7 @@ class Computer:
         self._started = False
         self._ready = False
         self._closed = True
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_task: asyncio.Task[None] | None = None
         self._initialized = True
 
@@ -109,6 +111,9 @@ class Computer:
 
     async def start(self) -> None:
         """Validate settings and wait for the initial warm process to be ready.
+
+        The current event loop becomes the service owner. Keep it running and
+        call stop() on it; compute() may subsequently be awaited from other loops.
 
         Raises:
             RuntimeError: Startup or stop was already attempted.
@@ -129,7 +134,8 @@ class Computer:
         self._keep_alive = keep_alive_ms / 1000
         self._started = True
         self._closed = False
-        ready = asyncio.get_running_loop().create_future()
+        self._loop = asyncio.get_running_loop()
+        ready = self._loop.create_future()
         self._spawn(ready)
         try:
             await asyncio.shield(ready)
@@ -164,6 +170,13 @@ class Computer:
         Computation, serialization and startup failures can be retried; the last
         error propagates after exhaustion. Attempts may have produced side effects.
 
+        May be awaited from another thread's event loop after startup. Submission
+        is marshalled to the service's owning loop; its queue, limits and retries
+        are shared with local callers. Results and exceptions return to the
+        caller's loop. The owning loop must stay running until stop() completes.
+        Keep mutable arguments stable until the call completes; submission does
+        not snapshot them before the process executor serializes them.
+
         Raises:
             ValueError: The pool's max_retries is not a nonnegative integer.
             RuntimeError: The service is not ready or is stopping/stopped.
@@ -171,9 +184,24 @@ class Computer:
             asyncio.CancelledError: The caller was cancelled. Queued work is removed;
                 running work retains its slot until completion, with no more retries.
 
+        Cancellation from another loop is forwarded to the owning loop, which
+        removes queued work or abandons a running result without retrying it.
+        Forwarding cancellation does not wait for running child work to finish.
         Closing rejects queued work and suppresses retries. Running computations
         finish normally before their children are joined. No results are cached.
         """
+        if not self._ready:
+            raise RuntimeError("Computer is not running")
+        loop = asyncio.get_running_loop()
+        if loop is not self._loop:
+            request = self.compute(function, *args, **kwargs)
+            try:
+                submitted = asyncio.run_coroutine_threadsafe(request, self._loop)
+            except RuntimeError:
+                request.close()
+                raise
+            return await asyncio.wrap_future(submitted)
+
         max_retries = 0
         if "max_retries" in kwargs:
             try:
@@ -187,9 +215,7 @@ class Computer:
                 max_retries = kwargs.pop("max_retries")
         if type(max_retries) is not int or max_retries < 0:
             raise ValueError("max_retries must be a nonnegative integer")
-        if not self._ready:
-            raise RuntimeError("Computer is not running")
-        future = asyncio.get_running_loop().create_future()
+        future = loop.create_future()
         self._enqueue(_Job(function, args, kwargs, future, max_retries))
         try:
             return await asyncio.shield(future)
@@ -331,6 +357,7 @@ class Computer:
     async def stop(self) -> None:
         """Reject queued/new work and await running jobs and every process exit.
 
+        Call on the event loop that started this service.
         Queued callers receive RuntimeError; running jobs finish without retries.
         Cancelling this wait does not cancel cleanup, which later stop() calls
         can await. Safe before start() or after a failed start. Stop is permanent.

@@ -1,14 +1,20 @@
 """Account registration and conversation metadata with owned cache invalidation."""
 
-import asyncio
+from dataclasses import asdict
 from uuid import uuid4
 
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 
-from alira.modules.database.src.helper.cache_keys import build_conversation_key
+from alira.modules.database.src.helper.cache_keys import (
+    build_conversation_key,
+    build_user_cache_prefix,
+)
+from alira.modules.database.src.helper.deletion import deletion_statement
 from alira.modules.database.src.helper.password import hash_password, verify_password
-from alira.modules.database.src.helper.token import issue_token
+from alira.modules.database.src.helper.token import decode_token, issue_token
+from alira.modules.database.src.helper.visibility import active_account
 from alira.modules.database.src.schema.tables import (
     conversations,
     users,
@@ -16,7 +22,9 @@ from alira.modules.database.src.schema.tables import (
 from alira.modules.database.src.services.base import query, service
 from alira.modules.database.src.services.cache import CacheService
 from alira.modules.database.src.services.database import DatabaseConnection
+from alira.modules.database.src.shared.auth import TokenAuthenticationError
 from alira.modules.database.src.utils.errors import StoreCode, business_error_result
+from alira.shared.computer import computer
 
 
 @service(name="account")
@@ -25,6 +33,7 @@ class AccountService:
 
     Uses the database module's shared connection and memory cache. Account
     creation always generates a fresh UID; callers retain their input payloads.
+    Password operations require the framework's shared Computer to be running.
     """
 
     def __init__(self, connection: DatabaseConnection, cache: CacheService) -> None:
@@ -43,7 +52,7 @@ class AccountService:
                 nonempty after stripping; the password must contain 1–1024
                 characters and is not stripped. Any supplied user_uid is replaced
                 by a new UUID; the input is not mutated. Only a salted PBKDF2
-                hash is persisted, using a worker thread for password derivation.
+                hash is persisted, using the running shared Computer for derivation.
 
         Returns:
             ``{"success": True, "code": 0, "messages": {"user_uid": str,
@@ -60,7 +69,7 @@ class AccountService:
             or not 1 <= len(password) <= 1024
         ):
             return business_error_result(StoreCode.INVALID_PAYLOAD)
-        encoded = await asyncio.to_thread(hash_password, password)
+        encoded = await computer.compute(hash_password, password)
         user_uid = self._new_user_id()
         statement = (
             sqlite_insert(users)
@@ -84,12 +93,12 @@ class AccountService:
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {"token": str}}``.
-            Missing users, unset passwords and wrong passwords all return code
+            Missing users and wrong passwords both return code
             2006 with the same message. Malformed payloads return code 1001.
             Signing configuration or unexpected failures use success=False.
 
         This method only authenticates and signs tokens. Database services do
-        not require tokens; callers opt in to shared.verify_token or require_token.
+        not require tokens; callers opt in to shared.verify_token.
         """
         password = payload.get("password")
         if not isinstance(password, str) or not 1 <= len(password) <= 1024:
@@ -98,15 +107,161 @@ class AccountService:
         if result.get("code") == StoreCode.INVALID_PAYLOAD:
             return result
         record = result["messages"] if result.get("code", 0) == 0 else None
-        valid = await asyncio.to_thread(
+        valid = await computer.compute(
             verify_password,
             password,
             record["password"] if record is not None else None,
         )
         if not valid:
             return business_error_result(StoreCode.AUTHENTICATION_FAILED)
-        token = issue_token(record["user_uid"], record["user_name"])
+        # Password computation yields to concurrent account changes. Recheck
+        # the verified snapshot before issuing a token for its account version.
+        current = await self.connection.fetch_all(
+            select(users.c.user_uid).where(
+                users.c.user_uid == record["user_uid"],
+                users.c.password == record["password"],
+                users.c.token_version == record["token_version"],
+                users.c.is_deleted == 0,
+            )
+        )
+        if not current:
+            return business_error_result(StoreCode.AUTHENTICATION_FAILED)
+        token = issue_token(
+            record["user_uid"], record["user_name"], record["token_version"]
+        )
         return {"success": True, "messages": {"token": token}}
+
+    @query
+    async def verify_token(self, payload: dict) -> dict:
+        """Authenticate a JWT against the latest committed account state.
+
+        Args:
+            payload: Required raw ``token``. Its signed sub selects the account;
+                callers cannot supply a different identity or token version.
+
+        Returns:
+            Success with TokenClaims fields in messages. Invalid signatures,
+            claims, expiry, deleted accounts or outdated token versions return
+            success=False/code 2006. Configuration and database faults retain
+            their failure codes. No account-state cache is used.
+
+        This explicit authentication action supports shared.verify_token;
+        ordinary storage actions do not invoke it for access control.
+        """
+        claims = decode_token(payload.get("token"))
+        rows = await self.connection.fetch_all(
+            select(users.c.token_version).where(
+                users.c.user_uid == claims.user_uid, users.c.is_deleted == 0
+            )
+        )
+        if not rows or rows[0]["token_version"] != claims.token_version:
+            raise TokenAuthenticationError()
+        return {"success": True, "messages": asdict(claims)}
+
+    @query
+    async def update_password(self, payload: dict) -> dict:
+        """Replace a password and revoke all existing tokens in one transaction.
+
+        Args:
+            payload: Required nonempty ``user_uid`` and ``new_password`` of
+                1–1024 characters. Whitespace is preserved. Inputs are borrowed
+                without modification. The shared Computer derives the hash.
+
+        Returns:
+            Success with empty messages after the hash and incremented
+            token_version commit together. Even setting the same password
+            revokes existing tokens. Missing users return code 2001; invalid
+            payloads return 1001; unexpected failures use success=False.
+
+        No old password or token is required here. The external request entry
+        owns authorization; this is a trusted account mutation action.
+        """
+        user_uid = payload.get("user_uid")
+        password = payload.get("new_password")
+        if (
+            not isinstance(user_uid, str)
+            or not user_uid.strip()
+            or not isinstance(password, str)
+            or not 1 <= len(password) <= 1024
+        ):
+            return business_error_result(StoreCode.INVALID_PAYLOAD)
+        encoded = await computer.compute(hash_password, password)
+        rows = await self.connection.fetch_all(
+            update(users)
+            .where(users.c.user_uid == user_uid, users.c.is_deleted == 0)
+            .values(password=encoded, token_version=users.c.token_version + 1)
+            .returning(users.c.user_uid)
+        )
+        if not rows:
+            return business_error_result(StoreCode.USER_NOT_FOUND)
+        return {"success": True, "messages": {}}
+
+    @query
+    async def update_account(self, payload: dict) -> dict:
+        """Rename a live account without changing its password or token version.
+
+        Args:
+            payload: Required nonempty strings user_uid and user_name. The name
+                follows registration rules and must be unique. Inputs are not
+                modified. Authorization belongs to the external request entry.
+
+        Returns:
+            Success with empty messages. Missing/deleted accounts return 2001,
+            duplicate names return 2002, invalid inputs return 1001. Existing
+            tokens remain valid and retain their signed name; new logins use
+            the updated name. Unexpected failures use success=False.
+        """
+        user_uid, user_name = payload.get("user_uid"), payload.get("user_name")
+        if not all(
+            isinstance(value, str) and value.strip() for value in (user_uid, user_name)
+        ):
+            return business_error_result(StoreCode.INVALID_PAYLOAD)
+        try:
+            rows = await self.connection.fetch_all(
+                update(users)
+                .where(users.c.user_uid == user_uid, users.c.is_deleted == 0)
+                .values(user_name=user_name)
+                .returning(users.c.user_uid)
+            )
+        except IntegrityError:
+            return business_error_result(StoreCode.USER_ALREADY_EXISTS)
+        if not rows:
+            return business_error_result(StoreCode.USER_NOT_FOUND)
+        return {"success": True, "messages": {}}
+
+    @query
+    async def delete_account(self, payload: dict) -> dict:
+        """Soft-delete an account, or physically delete it with forever=True.
+
+        Args:
+            payload: Required nonempty ``user_uid``. The external caller owns
+                authorization; no password or token precheck is performed.
+                Optional boolean forever defaults to False.
+
+        Returns:
+            Success with empty messages after deletion commits. Existing tokens
+            then fail account authentication. Soft deletion hides the account
+            and its owned records by setting is_deleted and atomically incrementing
+            token_version on that same account row to revoke old tokens. Physical deletion
+            cascades conversations, messages, tasks and vectors through foreign
+            keys, including previously soft-deleted rows. This runtime's account
+            message/branch caches are cleared after either deletion.
+            Uploaded files and skills are retained. Missing accounts return code
+            2001; invalid payloads return 1001; failures use success=False.
+        """
+        user_uid = payload.get("user_uid")
+        if not isinstance(user_uid, str) or not user_uid.strip():
+            return business_error_result(StoreCode.INVALID_PAYLOAD)
+        rows = await self.connection.fetch_all(
+            deletion_statement(users, payload, token_version=users.c.token_version + 1)
+            .where(users.c.user_uid == user_uid)
+            .returning(users.c.user_uid)
+        )
+        if not rows:
+            return business_error_result(StoreCode.USER_NOT_FOUND)
+        for prefix in ("memo", "chain"):
+            self.cache.delete_prefix(build_user_cache_prefix(user_uid, prefix))
+        return {"success": True, "messages": {}}
 
     @query
     async def get_user(self, payload: dict) -> dict:
@@ -143,8 +298,10 @@ class AccountService:
             return business_error_result(StoreCode.INVALID_PAYLOAD)
         columns = [users.c.user_uid, users.c.user_name]
         if include_password:
-            columns.append(users.c.password)
-        rows = await self.connection.fetch_all(select(*columns).where(*criteria))
+            columns.extend((users.c.password, users.c.token_version))
+        rows = await self.connection.fetch_all(
+            select(*columns).where(users.c.is_deleted == 0, *criteria)
+        )
         if not rows:
             return business_error_result(StoreCode.USER_NOT_FOUND)
         return {"success": True, "messages": rows[0]}
@@ -162,7 +319,9 @@ class AccountService:
             Failures use a nonzero code and a standard message string.
         """
         rows = await self.connection.fetch_all(
-            select(users.c.user_uid, users.c.user_name).order_by(users.c.id)
+            select(users.c.user_uid, users.c.user_name)
+            .where(users.c.is_deleted == 0)
+            .order_by(users.c.id)
         )
         return {"success": True, "messages": rows}
 
@@ -199,7 +358,8 @@ class AccountService:
             )
             .where(
                 conversations.c.user_uid == str(payload["user_uid"]),
-                conversations.c.is_deleted != 1,
+                conversations.c.is_deleted == 0,
+                active_account(conversations.c.user_uid),
             )
             .order_by(
                 conversations.c.is_pinned.desc(), conversations.c.last_active_at.desc()
@@ -236,7 +396,8 @@ class AccountService:
             )
             .where(
                 conversations.c.conversation_uid == payload["conversation_uid"],
-                conversations.c.is_deleted != 1,
+                conversations.c.is_deleted == 0,
+                active_account(conversations.c.user_uid),
             )
             .limit(1)
         )
@@ -277,14 +438,35 @@ class AccountService:
         return {"success": True, "messages": {"conversation_uid": conversation_uid}}
 
     @query
+    async def delete_conversation(self, payload: dict) -> dict:
+        """Delete a scoped conversation softly, or physically with forever=True.
+
+        Requires user_uid and conversation_uid; optional forever must be boolean.
+        Success has empty messages, including no matches. Physical deletion
+        cascades nodes, messages, compressed contexts, tasks and vectors through
+        foreign keys. Message and branch caches are cleared after commit.
+        """
+        await self.connection.execute(
+            deletion_statement(conversations, payload).where(
+                conversations.c.user_uid == payload["user_uid"],
+                conversations.c.conversation_uid == payload["conversation_uid"],
+            )
+        )
+        for prefix in ("memo", "chain"):
+            self.cache.delete(build_conversation_key(payload, prefix))
+        return {"success": True, "messages": {}}
+
+    @query
     async def update_conversation(self, payload: dict) -> dict:
-        """Invalidate conversation messages only after its deletion succeeds.
+        """Update live conversation metadata without discarding message caches.
 
         Args:
             payload: Required ``user_uid`` and ``conversation_uid``. Optional
-                ``title``, ``workspace``, ``is_pinned``, ``is_deleted`` and
+                ``title``, ``workspace``, ``is_pinned`` and
                 ``has_new_message``; absent or ``None`` values leave fields unchanged.
-                Deleted rows can also be updated or restored by this method.
+                Deletion belongs to delete_conversation; this method does not
+                delete or restore records. Message and branch cache values are
+                unaffected by metadata changes.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {}}``, even if no
@@ -298,6 +480,8 @@ class AccountService:
             .where(
                 conversations.c.user_uid == payload["user_uid"],
                 conversations.c.conversation_uid == payload["conversation_uid"],
+                conversations.c.is_deleted == 0,
+                active_account(conversations.c.user_uid),
             )
             .values(
                 title=func.coalesce(payload.get("title"), conversations.c.title),
@@ -307,14 +491,9 @@ class AccountService:
                 is_pinned=func.coalesce(
                     payload.get("is_pinned"), conversations.c.is_pinned
                 ),
-                is_deleted=func.coalesce(
-                    payload.get("is_deleted"), conversations.c.is_deleted
-                ),
                 has_new_message=func.coalesce(
                     payload.get("has_new_message"), conversations.c.has_new_message
                 ),
             )
         )
-        if payload.get("is_deleted"):
-            self.cache.delete(build_conversation_key(payload))
         return {"success": True, "messages": {}}

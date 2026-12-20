@@ -6,6 +6,24 @@ from operator import itemgetter
 from typing import Any
 
 
+def build_visible_messages(
+    rows: list[dict[str, Any]],
+    current_node_id: str | None,
+    *,
+    allow_roles: Collection[str],
+    guess_children: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, str | int]]], list[str]]:
+    """Build a message tree and project its selected branch in one computation.
+
+    This importable entry point allows Computer to perform both tree construction
+    and selection in the same child process. Pass a stable record list; rows are
+    borrowed within the computation and returned records reference those rows.
+    """
+    return MessageNodeTree(rows).build_visible_messages(
+        current_node_id, allow_roles=allow_roles, guess_children=guess_children
+    )
+
+
 class MessageNodeTree:
     def __init__(self, rows: list[dict[str, Any]]):
         self.rows = rows

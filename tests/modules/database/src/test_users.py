@@ -6,7 +6,6 @@ from uuid import UUID
 import pytest
 
 from alira.modules.database.src import StoreManager
-from alira.modules.database.src.shared import verify_token
 from alira.modules.database.src.utils.errors import (
     StoreCode,
     business_error_result,
@@ -70,10 +69,14 @@ async def test_registration_login_listing_and_restart(store, token_settings):
         "account.verify_user", {"user_name": "alice", "password": "test-password"}
     )
     token = login["messages"]["token"]
-    assert verify_token(token).user_uid == identity["user_uid"]
+    assert (await store.query("account.verify_token", {"token": token}))["messages"][
+        "user_uid"
+    ] == identity["user_uid"]
     await store.stop()
     await store.start()
-    assert verify_token(token).user_uid == identity["user_uid"]
+    assert (await store.query("account.verify_token", {"token": token}))["messages"][
+        "user_uid"
+    ] == identity["user_uid"]
     assert await store.query("account.list_all_user", {}) == {
         "success": True,
         "code": 0,

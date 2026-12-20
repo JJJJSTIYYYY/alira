@@ -13,7 +13,7 @@ from tests.modules.agent.src.sdk.test_bot_protocols import install_sdk
     "provider,model", [("deepseek", "deepseek-flash"), ("anthropic", "claude-opus-5-5")]
 )
 async def test_sdk_reasoning_and_usage_survive_database_restart_and_cached_reads(
-    tmp_path, monkeypatch, provider, model
+    tmp_path, monkeypatch, provider, model, database_computer
 ):
     from alira.modules.agent.src.core.bot import AliraBot
     from alira.modules.agent.src.shared.model.message import (

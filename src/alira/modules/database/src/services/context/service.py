@@ -2,22 +2,16 @@
 
 import copy
 import re
-from collections import defaultdict
 from collections.abc import Awaitable, Callable
 
 from sqlalchemy import (
-    Column,
-    Integer,
-    MetaData,
     Table,
     case,
-    delete,
     event,
     func,
-    inspect,
     select,
     tuple_,
-    update,
+    union_all,
 )
 from sqlalchemy.sql import ColumnElement
 
@@ -31,12 +25,19 @@ from alira.modules.database.config import (
     VECTOR_DIMENSION,
 )
 from alira.modules.database.src.helper.cache_keys import build_conversation_key
+from alira.modules.database.src.helper.deletion import deletion_statement
 from alira.modules.database.src.helper.message_embedding import MessageEmbedding
-from alira.modules.database.src.helper.message_tree import MessageNodeTree
+from alira.modules.database.src.helper.message_tree import (
+    build_visible_messages,
+)
 from alira.modules.database.src.helper.sqlite import (
     configure_vector_engine,
     database_io,
     engine_transaction,
+)
+from alira.modules.database.src.helper.visibility import (
+    active_account,
+    active_conversation,
 )
 from alira.modules.database.src.schema.tables import (
     compressed_context,
@@ -54,6 +55,7 @@ from alira.modules.database.src.services.context.records import (
 from alira.modules.database.src.services.database import DatabaseConnection
 from alira.modules.database.src.utils.errors import StoreCode, business_error_result
 from alira.modules.database.src.utils.serialization import decode_message_row
+from alira.shared.computer import computer
 from alira.shared.logger import logger
 
 MESSAGE_RECORD_COLUMNS = tuple(
@@ -74,6 +76,7 @@ class ContextService:
     results. Message reads return independent Alira messages; writes snapshot
     caller-owned messages before their first await. The shared connection owns
     SQLite transactions and the cache stores service-owned records by reference.
+    Branch projections require the shared Computer to be running.
 
     Start after the connection; stop before closing it. Startup creates only the
     optional model-specific vector table, and never backfills historical vectors.
@@ -159,7 +162,10 @@ class ContextService:
                 and ``parent_id`` default to empty strings. ``metadata`` and
                 ``extensions`` default to objects. ``name``, ``protocol``, ``item``
                 and flat ``usage`` fields follow the Alira message record contract.
-                Tool messages require ``call_id``. Source provenance is not persisted. The caller retains ownership.
+                Tool messages require ``call_id``. A name of ``__COMPRESSOR__``
+                routes to compressed_context; other names route to messages.
+                node_id and parent_id are logical topology without node foreign
+                keys. Source provenance is not persisted. The caller retains ownership.
 
         Returns:
             ``{"success": True, "code": 0, "messages": result}``, where result is
@@ -169,11 +175,25 @@ class ContextService:
             return success=True with a nonzero code and a standard message.
         """
         message = payload["message"]
+        name = (
+            message.name
+            if isinstance(message, AliraMessageExtension)
+            else message.get("name")
+        )
+        table = compressed_context if name == "__COMPRESSOR__" else messages
+        result = await self._append_message(payload, table)
+        if result.get("code", StoreCode.SUCCESS) != StoreCode.SUCCESS:
+            return result
+        return {"success": True, "messages": {}}
+
+    async def _append_message(self, payload: dict, table: Table) -> dict:
+        """Snapshot, persist and cache either message subtype with its topology."""
+        message = payload["message"]
         if isinstance(message, AliraMessageExtension):
             message = message.to_record()
         message = copy.deepcopy(message)
         write_payload = {**payload, "message": message}
-        result = await self.writer.append(write_payload, messages)
+        result = await self.writer.append(write_payload, table)
         if result.get("code", StoreCode.SUCCESS) != StoreCode.SUCCESS:
             return result
 
@@ -187,6 +207,8 @@ class ContextService:
         if cached is not None:
             cached.append(message)
             self.cache.set(key, cached, HOT_CACHE_DEFAULT_EXPIRE_SECONDS)
+        else:
+            self.cache.touch(key)
         chain_key = build_conversation_key(payload, prefix="chain")
         chain = self.cache.get(chain_key)
         parent_id = message.get("parent_id", "")
@@ -203,7 +225,7 @@ class ContextService:
                         chain[: parent_index + 1] + [node_id],
                         STATIC_CACHE_DEFAULT_EXPIRE_SECONDS,
                     )
-        return {"success": True, "messages": {}}
+        return result
 
     @query
     async def delete_messages(self, payload: dict) -> dict:
@@ -211,8 +233,11 @@ class ContextService:
 
         Args:
             payload: Required ``user_uid``, ``conversation_uid`` and nonempty
-                ``messages`` list of node IDs. Deletes matching nodes and linked
-                compressed contexts.
+                ``messages`` list of node IDs. Marks matching messages deleted;
+                optional ``name="__COMPRESSOR__"`` routes to compressed_context,
+                otherwise messages are selected from the ordinary table.
+                Other messages and vectors retain their records. Only soft deletion is supported so the
+                message-chain topology remains available. forever=True is invalid.
 
         Returns:
             ``{"success": True, "code": 0, "messages": result}``, where result is
@@ -238,74 +263,63 @@ class ContextService:
         allow_roles: tuple[str, ...],
         guess_children: bool,
     ) -> dict:
-        """Build the main branch, then insert its independently stored summaries."""
-        current_node_id = payload.get("current_node_id")
-        if current_node_id == "-":
-            chain = self.cache.get(build_conversation_key(payload, prefix="chain"))
-            if chain:
-                current_node_id = chain[-1]
-
+        """Build one branch from both message tables before filtering deleted rows."""
         key = build_conversation_key(payload)
         cached = self.cache.get(key)
-        if cached:
-            result = {"messages": cached, "cache_hit": True}
-        else:
-            result = await self._read_messages({**payload, "cursor": 1})
-            if result["messages"]:
-                self.cache.set(
-                    key, result["messages"], HOT_CACHE_DEFAULT_EXPIRE_SECONDS
+        with self.cache.optimistic(key) as unchanged:
+            visible = await self.connection.fetch_all(
+                select(conversations.c.id).where(
+                    conversations.c.user_uid == payload["user_uid"],
+                    conversations.c.conversation_uid == payload["conversation_uid"],
+                    conversations.c.is_deleted == 0,
+                    active_account(conversations.c.user_uid),
                 )
-            result = {
-                name: value
-                for name, value in result.items()
-                if name not in {"success", "code"}
-            }
-
-        records, branches, chain = MessageNodeTree(
-            result["messages"]
-        ).build_visible_messages(
-            current_node_id,
-            allow_roles=allow_roles,
-            guess_children=guess_children,
-        )
-        compressed_records = []
-        if chain:
-            contexts = await self._read_compressed_contexts(
-                {
-                    "user_uid": payload["user_uid"],
-                    "conversation_uid": payload["conversation_uid"],
-                    "node_ids": list(dict.fromkeys(chain)),
-                }
             )
-            compressed_records = contexts["messages"]
-        records = copy.deepcopy(records)
-        visible_chain = chain
-        if compressed_records:
-            by_anchor = defaultdict(list)
-            for context in compressed_records:
-                by_anchor[context["last_node_id"]].append(context)
-            last_positions = {
-                record["node_id"]: index for index, record in enumerate(records)
-            }
-            merged = []
-            visible_chain = []
-            for index, record in enumerate(records):
-                merged.append(record)
-                if index == last_positions[record["node_id"]]:
-                    merged.extend(by_anchor.get(record["node_id"], ()))
-            records = merged
-            for record in records:
-                if not visible_chain or visible_chain[-1] != record["node_id"]:
-                    visible_chain.append(record["node_id"])
-        messages = [AliraMessageExtension.from_record(record) for record in records]
-        logger.info("Current node_id_chain: %s", chain)
-        self.cache.set(
-            build_conversation_key(payload, prefix="chain"),
-            chain.copy(),
-            STATIC_CACHE_DEFAULT_EXPIRE_SECONDS,
-        )
-        result.update(messages=messages, branches=branches, current_chain=visible_chain)
-        return {"success": True, "messages": result}
+            if not visible:
+                return {
+                    "success": True,
+                    "messages": {"messages": [], "branches": {}, "current_chain": []},
+                }
+            current_node_id = payload.get("current_node_id")
+            if current_node_id == "-":
+                chain = self.cache.get(build_conversation_key(payload, prefix="chain"))
+                current_node_id = chain[-1] if chain else None
+
+            if cached:
+                result = {"messages": cached, "cache_hit": True}
+            else:
+                result = await self._read_messages({**payload, "cursor": 1})
+                result = {
+                    name: value
+                    for name, value in result.items()
+                    if name not in {"success", "code"}
+                }
+
+            records, branches, chain = await computer.compute(
+                build_visible_messages,
+                # Appends may extend the cached list while the job is queued. Stored
+                # records are immutable here; only list membership needs a snapshot.
+                result["messages"].copy(),
+                current_node_id,
+                allow_roles=allow_roles,
+                guess_children=guess_children,
+            )
+            messages = [AliraMessageExtension.from_record(record) for record in records]
+            logger.info("Current node_id_chain: %s", chain)
+            if unchanged():
+                if not cached and result["messages"]:
+                    self.cache.set(
+                        key, result["messages"], HOT_CACHE_DEFAULT_EXPIRE_SECONDS
+                    )
+                else:
+                    self.cache.touch(key)
+                self.cache.set(
+                    build_conversation_key(payload, prefix="chain"),
+                    chain.copy(),
+                    STATIC_CACHE_DEFAULT_EXPIRE_SECONDS,
+                )
+            result.update(messages=messages, branches=branches, current_chain=chain)
+            return {"success": True, "messages": result}
 
     @query
     async def list_messages(self, payload: dict) -> dict:
@@ -314,17 +328,18 @@ class ContextService:
         Args:
             payload: Required ``user_uid`` and ``conversation_uid``. Optional
                 ``current_node_id`` selects the final node; ``"-"`` reuses the cached
-                branch when available. Omitting it selects the default branch.
+                branch when available, otherwise selects the default branch.
+                Omitting it also selects the default branch.
 
         Returns:
             ``{"success": True, "code": 0, "messages": result}``, where result is
             ``{"messages": list[AliraMessage], "branches": dict, "current_chain":
             list[str]}``. Messages contain only the selected branch through the
-            requested main node. Compressed messages are inserted after the last
-            visible row of their anchor node, regardless of their creation cursor.
-            ``current_chain`` includes their node IDs; cached branch selections
-            and ``branches`` contain only main nodes. Optional next_cursor and
-            cache_hit describe the main-message read and are retained here.
+            requested node. Ordinary and compressed records, including deleted
+            rows, form one message tree; deleted content is filtered after branch
+            selection. ``current_chain``, cached selection and ``branches`` use
+            node IDs from both message types. Optional next_cursor and cache_hit
+            describe the combined history read.
             Failure: ``{"success": False, "code": int, "messages": str}``, using
             the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
@@ -348,10 +363,11 @@ class ContextService:
             ``{"success": True, "code": 0, "messages": result}``, where result is
             ``{"messages": list[AliraMessage], "branches": dict, "current_chain":
             list[str]}``. Messages include the selected branch through its leaf.
-            Compressed messages follow their main-node anchors, in creation order
-            when several share an anchor. ``current_chain`` includes compressed
-            node IDs; cached selections and branch metadata contain only main
-            nodes. Optional next_cursor and cache_hit describe main-message reads.
+            Both ordinary and compressed records participate in the same tree,
+            including deleted rows used to connect live descendants. Returned
+            content excludes deleted rows. Chains and branch metadata can contain
+            compressed node IDs. Optional next_cursor and cache_hit describe the
+            combined history read.
             Failure: ``{"success": False, "code": int, "messages": str}``, using
             the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
@@ -464,7 +480,8 @@ class ContextService:
         Returns:
             Success: ``{"success": True, "code": 0, "messages": status}``. Status contains
                 ``task_id``, ``status`` (running/completed/failed), ``inserted``
-                and ``deleted`` committed record counts, and nullable ``error``.
+                committed record count, ``deleted`` (always zero because indexes
+                are retained), and nullable ``error``.
                 Only the most recent task is retained; restarting the service
                 clears this in-memory status.
             Missing or mismatched task: ``{"success": True, "code": 2005,
@@ -476,18 +493,30 @@ class ContextService:
 
     @query
     async def get_branch_chain(self, payload: dict) -> dict:
-        """Get branch chain.
+        """Get the cached branch only while its owning conversation is visible.
 
         Args:
             payload: Required ``user_uid`` and ``conversation_uid`` strings.
 
         Returns:
             ``{"success": True, "code": 0, "messages": result}``, where result is
-            A list of node ID strings; missing or expired entries return an empty list.
+            A list of node ID strings; missing/expired entries or deleted parent
+            accounts/conversations return an empty list, including when deletion
+            was committed by another storage runtime.
             Failure: ``{"success": False, "code": int, "messages": str}``, using
             the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
         """
+        visible = await self.connection.fetch_all(
+            select(conversations.c.id).where(
+                conversations.c.user_uid == payload["user_uid"],
+                conversations.c.conversation_uid == payload["conversation_uid"],
+                conversations.c.is_deleted == 0,
+                active_account(conversations.c.user_uid),
+            )
+        )
+        if not visible:
+            return {"success": True, "messages": []}
         chain = self.cache.get(build_conversation_key(payload, prefix="chain"), [])
         return {"success": True, "messages": chain.copy()}
 
@@ -497,14 +526,15 @@ class ContextService:
 
         Args:
             payload: Required ``user_uid`` and ``conversation_uid``. Optional
-                ``node_ids`` limits anchor nodes; an empty list returns no rows.
+                ``node_ids`` selects compressed messages' own node IDs; an empty
+                list returns no rows. No ordinary-message parent is required.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": rows}``.
-                Rows contain decoded message-record fields and ``last_node_id``,
-                ordered by anchor, then creation cursor. Reads go directly to
-                SQLite so branch filters and summary mutations cannot share a
-                stale conversation-wide resource-cache entry.
+                Rows contain decoded message-record fields ordered by creation
+                cursor. Deleted records and invisible parent accounts/conversations
+                are excluded. This subtype listing reads directly from SQLite;
+                list_messages constructs branches from both subtypes.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
@@ -513,36 +543,33 @@ class ContextService:
 
     @query
     async def create_compressed_context(self, payload: dict) -> dict:
-        """Snapshot and persist a compressed message outside the main message tree.
+        """Persist an independent compressed message and update conversation caches.
 
         Args:
-            payload: Required ``user_uid``, ``conversation_uid``, ``last_node_id``
-                and ``message`` (AliraCompressedMessage or flat record). The
-                anchor must exist in the same conversation. The caller retains
+            payload: Required ``user_uid``, ``conversation_uid`` and ``message``
+                (AliraCompressedMessage or flat record). Its node_id/parent_id
+                describe logical topology without node foreign keys. The caller retains
                 ownership. The message role must be ``user`` and its name must be
                 ``__COMPRESSOR__``; other fields follow ``append_message``.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {"msg_cursor": int, "timestamp": str}}``.
-                Does not add main-message records or change the cached branch.
+                Writes only compressed_context. Existing cached history and
+                branch selections are updated just as for append_message.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
         """
-        message = payload["message"]
-        if isinstance(message, AliraMessageExtension):
-            message = message.to_record()
-        return await self.writer.append(
-            {**payload, "message": copy.deepcopy(message)}, compressed_context
-        )
+        return await self._append_message(payload, compressed_context)
 
     @query
     async def delete_compressed_contexts(self, payload: dict) -> dict:
-        """Soft-delete matching compressed contexts in a user's conversation.
+        """Soft-delete matching compressed contexts while retaining their records.
 
         Args:
             payload: Required ``message_uids`` list. When nonempty, also requires
-                ``user_uid`` and ``conversation_uid``. Only undeleted rows match.
+                ``user_uid`` and ``conversation_uid``. Physical message deletion
+                is unsupported; forever=True returns invalid payload code 1001.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {}}``, including
@@ -551,36 +578,35 @@ class ContextService:
                 using the standard database.utils.errors table.
         """
         message_uids = payload["message_uids"]
+        statement = deletion_statement(compressed_context, payload, allow_forever=False)
         if message_uids:
             await self.connection.execute(
-                update(compressed_context)
-                .where(
+                statement.where(
                     compressed_context.c.user_uid == payload["user_uid"],
                     compressed_context.c.conversation_uid
                     == payload["conversation_uid"],
-                    compressed_context.c.is_deleted == 0,
                     compressed_context.c.message_uid.in_(message_uids),
                 )
-                .values(is_deleted=1)
             )
+            self.cache.delete(build_conversation_key(payload))
         return {"success": True, "messages": {}}
 
     async def _delete_message_records(self, payload: dict) -> dict:
-        """Soft-delete every message matching any supplied node ID.
+        """Soft-delete selected message nodes, retaining chain construction data.
 
         Args:
             payload: Required ``user_uid``, ``conversation_uid`` and nonempty
                 ``messages`` (a list of node IDs, not message IDs). Matches are
-                scoped to the user and conversation, including already deleted
-                messages. The caller supplies distinct node IDs.
+                scoped to the user and conversation. Physical deletion is not
+                supported; forever=True returns invalid payload code 1001.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": [{"message_uid": str}, ...]}``.
                 Only truthy stored message IDs are returned. Unmatched node IDs
                 contribute no rows; empty input is a failure.
-                Contexts anchored to the deleted nodes are soft-deleted in the
-                same transaction. Matching vectors are physically removed from
-                every model table, including when embedding is disabled.
+                The name field selects the table, as in append_message.
+                Deleted rows and parent links remain available for chain
+                construction. Other messages and vectors are not changed.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table.
             Business rejection: ``{"success": True, "code": int, "messages": str}``,
@@ -591,56 +617,23 @@ class ContextService:
             return business_error_result(StoreCode.INVALID_PAYLOAD)
         user_uid = payload["user_uid"]
         conversation_uid = payload["conversation_uid"]
-        async with self.connection.transaction() as connection:
-            result = await database_io(
-                connection.execute(
-                    update(messages)
-                    .where(
-                        messages.c.user_uid == user_uid,
-                        messages.c.conversation_uid == conversation_uid,
-                        messages.c.node_id.in_(node_ids),
-                    )
-                    .values(is_deleted=1)
-                    .returning(messages.c.id, messages.c.message_uid)
-                )
+        table = (
+            compressed_context if payload.get("name") == "__COMPRESSOR__" else messages
+        )
+        deleted_rows = await self.connection.fetch_all(
+            deletion_statement(table, payload, allow_forever=False)
+            .where(
+                table.c.user_uid == user_uid,
+                table.c.conversation_uid == conversation_uid,
+                table.c.node_id.in_(node_ids),
             )
-            deleted_rows = result.mappings().all()
-            await database_io(
-                connection.execute(
-                    update(compressed_context)
-                    .where(
-                        compressed_context.c.user_uid == user_uid,
-                        compressed_context.c.conversation_uid == conversation_uid,
-                        compressed_context.c.last_node_id.in_(node_ids),
-                        compressed_context.c.is_deleted == 0,
-                    )
-                    .values(is_deleted=1)
-                )
-            )
-            if deleted_rows:
-                # Old model tables remain searchable after switching back, so
-                # deletions must also remove their entries while embedding is off.
-                table_names = await database_io(
-                    connection.run_sync(lambda conn: inspect(conn).get_table_names())
-                )
-                message_ids = [row["id"] for row in deleted_rows]
-                for name in table_names:
-                    if re.fullmatch(r"messages_embedding_[0-9a-f]{64}", name):
-                        table = Table(name, MetaData(), Column("message_id", Integer))
-                        await database_io(
-                            connection.execute(
-                                delete(table).where(table.c.message_id.in_(message_ids))
-                            )
-                        )
-            deleted = [
-                {"message_uid": row["message_uid"]}
-                for row in deleted_rows
-                if row["message_uid"]
-            ]
+            .returning(table.c.message_uid)
+        )
+        deleted = [row for row in deleted_rows if row["message_uid"]]
         return {"success": True, "messages": deleted}
 
     async def _read_messages(self, payload: dict) -> dict:
-        """Fetch messages at or after a cursor, including soft-deleted messages.
+        """Fetch both message subtypes after a cursor, including deleted topology.
 
         Args:
             payload: Required ``user_uid`` and ``conversation_uid``. ``cursor``
@@ -664,14 +657,20 @@ class ContextService:
                 no ``next_cursor`` key.
         """
         after_cursor = max(int(payload.get("cursor", 0)), 0)
-        rows = await self.connection.fetch_all(
-            select(*MESSAGE_RECORD_COLUMNS)
-            .where(
-                messages.c.user_uid == payload["user_uid"],
-                messages.c.conversation_uid == payload["conversation_uid"],
-                messages.c.msg_cursor >= after_cursor,
+        history = union_all(
+            *(
+                select(*(table.c[column.name] for column in MESSAGE_RECORD_COLUMNS)).where(
+                    table.c.user_uid == payload["user_uid"],
+                    table.c.conversation_uid == payload["conversation_uid"],
+                    table.c.msg_cursor >= after_cursor,
+                    active_conversation(table.c.conversation_uid),
+                )
+                for table in (messages, compressed_context)
             )
-            .order_by(messages.c.msg_cursor)
+        ).subquery()
+        rows = await self.connection.fetch_all(
+            select(history)
+            .order_by(history.c.msg_cursor)
             .limit(int(payload.get("limit", 65535))),
             json_fields=("content",),
             row_decoder=decode_message_row,
@@ -793,6 +792,7 @@ class ContextService:
             .where(
                 conversations.c.user_uid == payload["user_uid"],
                 conversations.c.is_deleted == 0,
+                active_account(conversations.c.user_uid),
                 messages.c.is_deleted == 0,
                 messages.c.role.in_(["user", "assistant"]),
                 predicate,
@@ -840,19 +840,19 @@ class ContextService:
         }
 
     async def _read_compressed_contexts(self, payload: dict) -> dict:
-        """Read undeleted compressed messages, optionally for selected nodes.
+        """Read live compressed messages, optionally selecting their own node IDs.
 
         Args:
             payload: Required ``user_uid`` and ``conversation_uid``.
-                Optional ``node_ids`` limits ``last_node_id`` to those nodes;
+                Optional ``node_ids`` limits the compressed records' node_id;
                 an empty list returns no rows without querying SQLite.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": rows}``.
                 Rows have the same decoded message fields as ``list_messages``,
-                plus ``last_node_id``. Internal IDs are omitted. Rows are ordered
-                by anchor node ID, then ascending creation cursor within each
-                anchor. This order does not determine placement in a main branch.
+                without internal IDs. Rows follow ascending creation cursor.
+                Ordinary parents are not queried; branch construction uses the
+                complete combined history through _read_messages.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table.
         """
@@ -863,14 +863,12 @@ class ContextService:
             compressed_context.c.user_uid == payload["user_uid"],
             compressed_context.c.conversation_uid == payload["conversation_uid"],
             compressed_context.c.is_deleted == 0,
+            active_conversation(compressed_context.c.conversation_uid),
         )
         if node_ids is not None:
-            statement = statement.where(compressed_context.c.last_node_id.in_(node_ids))
+            statement = statement.where(compressed_context.c.node_id.in_(node_ids))
         rows = await self.connection.fetch_all(
-            statement.order_by(
-                compressed_context.c.last_node_id,
-                compressed_context.c.msg_cursor,
-            ),
+            statement.order_by(compressed_context.c.msg_cursor),
             json_fields=("content",),
             row_decoder=decode_message_row,
         )

@@ -1,4 +1,4 @@
-"""Conversation validation and message cache invalidation after committed writes."""
+"""Conversation ownership, metadata updates and committed deletion cleanup."""
 
 from copy import deepcopy
 from unittest.mock import AsyncMock
@@ -25,7 +25,7 @@ async def test_deletion_invalidates_messages_only_after_persistence(
     bundle, monkeypatch, fails
 ):
     await create_user_and_conversation(bundle, monkeypatch)
-    payload = {"user_uid": "user-1", "conversation_uid": "conv-1", "is_deleted": True}
+    payload = {"user_uid": "user-1", "conversation_uid": "conv-1"}
     original = deepcopy(payload)
     memo_key = build_conversation_key(payload)
     chain_key = build_conversation_key(payload, prefix="chain")
@@ -41,10 +41,10 @@ async def test_deletion_invalidates_messages_only_after_persistence(
         return await execute(statement)
 
     monkeypatch.setattr(bundle.connection, "execute", persist)
-    result = await bundle.account.update_conversation(payload)
+    result = await bundle.account.delete_conversation(payload)
     assert result["code"] == (5000 if fails else 0)
     assert (bundle.cache.get(memo_key) is None) == (not fails)
-    assert bundle.cache.get(chain_key) == ["cached-node"]
+    assert (bundle.cache.get(chain_key) is None) == (not fails)
     assert payload == original
     rows = (await bundle.account.list_conversations(payload))["messages"]
     assert bool(rows) == fails
@@ -60,6 +60,24 @@ async def test_nondeletion_updates_preserve_cache(bundle, monkeypatch):
     assert (await bundle.account.get_conversation(payload))["messages"][0][
         "title"
     ] == "Updated"
+
+
+async def test_updates_do_not_delete_or_restore_conversations(bundle, monkeypatch):
+    await create_user_and_conversation(bundle, monkeypatch)
+    payload = {"user_uid": "user-1", "conversation_uid": "conv-1"}
+    key = build_conversation_key(payload)
+    cached = ["message"]
+    bundle.cache.set(key, cached)
+    assert (await bundle.account.update_conversation({**payload, "is_deleted": True}))[
+        "code"
+    ] == 0
+    assert (await bundle.account.get_conversation(payload))["messages"]
+    assert bundle.cache.get(key) is cached
+    assert (await bundle.account.delete_conversation(payload))["code"] == 0
+    assert (await bundle.account.update_conversation({**payload, "is_deleted": False}))[
+        "code"
+    ] == 0
+    assert (await bundle.account.get_conversation(payload))["messages"] == []
 
 
 @pytest.mark.parametrize("method", ["list_conversations", "get_conversation"])

@@ -1,6 +1,7 @@
 """LLM providers and MCP server configuration with read-through caching."""
 
 from copy import deepcopy
+from operator import itemgetter
 from uuid import uuid4
 
 from sqlalchemy import func, insert, select, update
@@ -11,6 +12,7 @@ from alira.modules.database.src.helper.cache_keys import (
     build_resource_key,
     build_resource_prefix,
 )
+from alira.modules.database.src.helper.deletion import deletion_statement
 from alira.modules.database.src.schema.tables import (
     llm_provider,
     mcp_server,
@@ -23,13 +25,25 @@ from alira.modules.database.src.utils.serialization import (
     encode_optional_json,
 )
 
+PROVIDER_COLUMNS = tuple(
+    column for column in llm_provider.c if column.name not in {"id", "is_deleted"}
+)
+MCP_COLUMNS = tuple(
+    column for column in mcp_server.c if column.name not in {"id", "is_deleted"}
+)
+ENABLED_MCP_COLUMNS = tuple(
+    mcp_server.c[name]
+    for name in ("mcp_id", "mcp_name", "transport", "endpoint", "config")
+)
+
 
 @service(name="integration")
 class IntegrationService:
-    """Own provider and MCP metadata, resource snapshots and invalidation.
+    """Own provider and MCP metadata and independently mutable read snapshots.
 
     Returned values are independently mutable. Empty resource lists are cached;
-    successful writes invalidate affected items after their transaction commits.
+    committed updates refresh existing cache entries. Creation and deletion
+    invalidate affected snapshots after their transaction commits.
     """
 
     def __init__(self, connection: DatabaseConnection, cache: CacheService) -> None:
@@ -49,9 +63,29 @@ class IntegrationService:
         cached = self.cache.get(key)
         if cached is not None:
             return deepcopy(cached)
-        rows = await self.connection.fetch_all(statement, json_fields=json_fields)
-        self.cache.set(key, deepcopy(rows), STATIC_CACHE_DEFAULT_EXPIRE_SECONDS)
+        with self.cache.optimistic(key) as unchanged:
+            rows = await self.connection.fetch_all(statement, json_fields=json_fields)
+            if unchanged():
+                self.cache.set(key, deepcopy(rows), STATIC_CACHE_DEFAULT_EXPIRE_SECONDS)
         return rows
+
+    def _update_resource(
+        self, cache_group: str, cache_key: str, identity: str, row: dict
+    ) -> None:
+        """Update a warm snapshot and invalidate older in-flight cache fills."""
+        key = build_resource_key({"cache_group": cache_group, "cache_key": cache_key})
+        cached = self.cache.get(key)
+        self.cache.touch(key)
+        if cached is None:
+            return
+        for index, item in enumerate(cached):
+            if item[identity] == row[identity]:
+                cached[index] = row
+                break
+        else:
+            cached.append(row)
+            cached.sort(key=itemgetter("created_at"), reverse=True)
+        self.cache.set(key, cached, STATIC_CACHE_DEFAULT_EXPIRE_SECONDS)
 
     def _invalidate_resource(
         self, cache_group: str, cache_key: str | None = None
@@ -62,6 +96,37 @@ class IntegrationService:
             self.cache.delete_prefix(build_resource_prefix(target))
         else:
             self.cache.delete(build_resource_key({**target, "cache_key": cache_key}))
+
+    async def _update_enabled_mcp(self, row: dict) -> None:
+        """Patch enabled membership, preserving the list's creation-time order."""
+        key = build_resource_key({"cache_group": "mcp", "cache_key": "enabled"})
+        cached = self.cache.get(key)
+        self.cache.touch(key)
+        if cached is None:
+            return
+        for index, item in enumerate(cached):
+            if item["mcp_id"] == row["mcp_id"]:
+                if row["enabled"]:
+                    cached[index] = {
+                        column.name: row[column.name] for column in ENABLED_MCP_COLUMNS
+                    }
+                else:
+                    del cached[index]
+                self.cache.set(key, cached, STATIC_CACHE_DEFAULT_EXPIRE_SECONDS)
+                return
+        if not row["enabled"]:
+            return
+        # The enabled projection omits creation times. Fetch its canonical
+        # order only when a server joins this cached list.
+        with self.cache.optimistic(key) as unchanged:
+            enabled = await self.connection.fetch_all(
+                select(*ENABLED_MCP_COLUMNS)
+                .where(mcp_server.c.is_deleted == 0, mcp_server.c.enabled == 1)
+                .order_by(mcp_server.c.created_at.asc()),
+                json_fields=("config",),
+            )
+            if unchanged():
+                self.cache.set(key, enabled, STATIC_CACHE_DEFAULT_EXPIRE_SECONDS)
 
     @query
     async def create_llm_provider(self, payload: dict) -> dict:
@@ -112,15 +177,7 @@ class IntegrationService:
             return success=True with a nonzero code and a standard message.
         """
         rows = await self._read_resource(
-            select(
-                llm_provider.c.provider_id,
-                llm_provider.c.provider_name,
-                llm_provider.c.type,
-                llm_provider.c.endpoint,
-                llm_provider.c.model_list,
-                llm_provider.c.description,
-                llm_provider.c.created_at,
-            )
+            select(*PROVIDER_COLUMNS)
             .where(llm_provider.c.is_deleted == 0)
             .order_by(llm_provider.c.created_at.desc()),
             cache_group="providers:list",
@@ -144,15 +201,7 @@ class IntegrationService:
             return success=True with a nonzero code and a standard message.
         """
         rows = await self._read_resource(
-            select(
-                llm_provider.c.provider_id,
-                llm_provider.c.provider_name,
-                llm_provider.c.type,
-                llm_provider.c.endpoint,
-                llm_provider.c.model_list,
-                llm_provider.c.description,
-                llm_provider.c.created_at,
-            )
+            select(*PROVIDER_COLUMNS)
             .where(
                 llm_provider.c.provider_id == payload["provider_id"],
                 llm_provider.c.is_deleted == 0,
@@ -166,14 +215,15 @@ class IntegrationService:
 
     @query
     async def update_llm_provider(self, payload: dict) -> dict:
-        """Update a provider and invalidate its list and item caches.
+        """Update a live provider and refresh its existing list and item caches.
 
         Args:
             payload: Required ``provider_id``. Optional
                 ``provider_name``, ``type``, ``endpoint``, ``model_list``,
-                ``description`` and ``is_deleted``; absent or ``None`` values
+                ``description``; absent or ``None`` values
                 leave fields unchanged. String ``type`` is lowercased. A list
-                ``model_list`` is encoded as a native JSON value.
+                ``model_list`` is encoded as a native JSON value. Deletion is
+                available only through delete_llm_provider; is_deleted is ignored.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {}}``, even if no
@@ -186,7 +236,7 @@ class IntegrationService:
         if isinstance(provider_type, str):
             provider_type = provider_type.lower()
         model_list = encode_optional_json(payload.get("model_list"))
-        await self.connection.execute(
+        rows = await self.connection.fetch_all(
             update(llm_provider)
             .where(
                 llm_provider.c.provider_id == payload["provider_id"],
@@ -204,13 +254,16 @@ class IntegrationService:
                 description=func.coalesce(
                     payload.get("description"), llm_provider.c.description
                 ),
-                is_deleted=func.coalesce(
-                    payload.get("is_deleted"), llm_provider.c.is_deleted
-                ),
             )
+            .returning(*PROVIDER_COLUMNS),
+            json_fields=("model_list",),
         )
-        self._invalidate_resource("providers:list", "all")
-        self._invalidate_resource("providers:item", payload["provider_id"])
+        if rows:
+            row = rows[0]
+            self._update_resource("providers:list", "all", "provider_id", row)
+            self._update_resource(
+                "providers:item", payload["provider_id"], "provider_id", row
+            )
         return {"success": True, "messages": {}}
 
     @query
@@ -262,17 +315,7 @@ class IntegrationService:
             return success=True with a nonzero code and a standard message.
         """
         rows = await self._read_resource(
-            select(
-                mcp_server.c.mcp_id,
-                mcp_server.c.mcp_name,
-                mcp_server.c.transport,
-                mcp_server.c.endpoint,
-                mcp_server.c.config,
-                mcp_server.c.description,
-                mcp_server.c.enabled,
-                mcp_server.c.tool_count,
-                mcp_server.c.created_at,
-            )
+            select(*MCP_COLUMNS)
             .where(mcp_server.c.is_deleted == 0)
             .order_by(mcp_server.c.created_at.desc()),
             cache_group="mcp",
@@ -297,13 +340,7 @@ class IntegrationService:
             return success=True with a nonzero code and a standard message.
         """
         rows = await self._read_resource(
-            select(
-                mcp_server.c.mcp_id,
-                mcp_server.c.mcp_name,
-                mcp_server.c.transport,
-                mcp_server.c.endpoint,
-                mcp_server.c.config,
-            )
+            select(*ENABLED_MCP_COLUMNS)
             .where(
                 mcp_server.c.enabled == 1,
                 mcp_server.c.is_deleted == 0,
@@ -317,14 +354,15 @@ class IntegrationService:
 
     @query
     async def update_mcp_server(self, payload: dict) -> dict:
-        """Update an MCP server and invalidate the shared server lists.
+        """Update a live MCP server and refresh its existing cached lists.
 
         Args:
             payload: Required ``mcp_id``. Optional ``mcp_name``,
                 ``transport``, ``endpoint``, ``config``, ``description``, ``enabled``,
-                ``tool_count`` and ``is_deleted``; absent or ``None`` values leave
+                ``tool_count``; absent or ``None`` values leave
                 fields unchanged. Config is encoded as a native JSON value.
-                Transport retains its schema constraints.
+                Transport retains its schema constraints. Deletion is available
+                only through delete_mcp_server; is_deleted is ignored.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {}}``, even if no
@@ -334,7 +372,7 @@ class IntegrationService:
             return success=True with a nonzero code and a standard message.
         """
         config = encode_optional_json(payload.get("config"))
-        await self.connection.execute(
+        rows = await self.connection.fetch_all(
             update(mcp_server)
             .where(
                 mcp_server.c.mcp_id == payload["mcp_id"],
@@ -354,9 +392,42 @@ class IntegrationService:
                 tool_count=func.coalesce(
                     payload.get("tool_count"), mcp_server.c.tool_count
                 ),
-                is_deleted=func.coalesce(
-                    payload.get("is_deleted"), mcp_server.c.is_deleted
-                ),
+            )
+            .returning(*MCP_COLUMNS),
+            json_fields=("config",),
+        )
+        if rows:
+            row = rows[0]
+            self._update_resource("mcp", "all", "mcp_id", row)
+            await self._update_enabled_mcp(row)
+        return {"success": True, "messages": {}}
+
+    @query
+    async def delete_llm_provider(self, payload: dict) -> dict:
+        """Delete a provider softly, or physically for boolean forever=True.
+
+        Requires provider_id. Success has empty messages even for no match.
+        Invalidate provider item/list caches only after commit.
+        """
+        await self.connection.execute(
+            deletion_statement(llm_provider, payload).where(
+                llm_provider.c.provider_id == payload["provider_id"]
+            )
+        )
+        self._invalidate_resource("providers:list", "all")
+        self._invalidate_resource("providers:item", payload["provider_id"])
+        return {"success": True, "messages": {}}
+
+    @query
+    async def delete_mcp_server(self, payload: dict) -> dict:
+        """Delete an MCP server softly, or physically for boolean forever=True.
+
+        Requires mcp_id. Success has empty messages even for no match.
+        Invalidate MCP list/item caches only after commit.
+        """
+        await self.connection.execute(
+            deletion_statement(mcp_server, payload).where(
+                mcp_server.c.mcp_id == payload["mcp_id"]
             )
         )
         self._invalidate_resource("mcp")

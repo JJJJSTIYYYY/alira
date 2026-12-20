@@ -1,14 +1,16 @@
 import asyncio
 import hashlib
+import os
 import zipfile
 from pathlib import Path
-from threading import Event
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from alira.modules.database.src.services.files import FileService
 from alira.modules.database.src.services.files import service as file_module
+from tests.modules.database.computation_support import blocked_inspection, wait_for_file
 
 
 @pytest.fixture
@@ -202,6 +204,7 @@ async def test_same_package_name_is_isolated_by_user(
         "---\nname: demo\n",
         "---\n- item\n---\n",
         "---\nname: demo\n---\n",
+        "---\nname: [\n---\n",
     ],
 )
 async def test_invalid_skill_package_is_deleted(
@@ -274,8 +277,32 @@ async def test_import_skill_packages_deletes_corrupt_zip(
     assert list((tmp_path / "data" / "user-1" / "alira_skills").iterdir()) == []
 
 
+async def test_compute_failure_does_not_delete_a_valid_skill_package(
+    file_service, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path / "data"))
+    source = make_skill_zip(
+        tmp_path / "skill.zip", "---\nname: demo\ndescription: Demo skill\n---\nbody\n"
+    )
+    original = source.read_bytes()
+    monkeypatch.setattr(
+        file_module,
+        "computer",
+        SimpleNamespace(
+            compute=AsyncMock(side_effect=RuntimeError("Computer is not running")),
+        ),
+    )
+    result = await file_service.create_skills(
+        {"user_uid": "user-1", "file_path": [str(source)]}
+    )
+    assert result["code"] == 5000
+    stored = tmp_path / "data" / "user-1" / "alira_skills" / "skill.zip"
+    assert stored.is_file()
+    assert stored.read_bytes() == original
+
+
 @pytest.mark.asyncio
-async def test_skill_inspection_keeps_event_loop_available(
+async def test_skill_inspection_runs_in_a_child_and_keeps_event_loop_available(
     file_service, monkeypatch, tmp_path
 ):
     monkeypatch.setattr(file_module, "ALIRA_HOME", str(tmp_path / "data"))
@@ -284,31 +311,22 @@ async def test_skill_inspection_keeps_event_loop_available(
         "---\nname: demo\ndescription: Demo skill\n---\nbody\n",
     )
     service = file_service
-    inspect_package = file_module.inspect_skill_package
-    started = Event()
-    release = Event()
-
-    def blocked_inspection(package_path):
-        started.set()
-        if not release.wait(timeout=3):
-            raise TimeoutError("The event loop did not release skill inspection")
-        return inspect_package(package_path)
-
+    skills_dir = tmp_path / "data" / "user-1" / "alira_skills"
+    started, release = skills_dir / "skill.started", skills_dir / "skill.release"
     monkeypatch.setattr(file_module, "inspect_skill_package", blocked_inspection)
     operation = asyncio.create_task(
         service.create_skills({"user_uid": "user-1", "file_path": [str(source)]})
     )
     try:
-        assert await asyncio.wait_for(asyncio.to_thread(started.wait, 1), timeout=2), (
-            "Skill inspection did not start"
-        )
+        await wait_for_file(started)
+        assert int(started.read_text()) != os.getpid()
         assert not operation.done(), (
             "Inspection blocked the event loop until its timeout"
         )
-        release.set()
+        release.touch()
         result = await asyncio.wait_for(operation, timeout=2)
         assert result["success"] is True
     finally:
-        release.set()
+        release.touch()
         if not operation.done():
             await asyncio.wait_for(operation, timeout=2)

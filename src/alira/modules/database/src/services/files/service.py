@@ -11,6 +11,7 @@ from alira.modules.database.src.helper.skill_package import (
 from alira.modules.database.src.services.base import query, service
 from alira.modules.database.src.utils.path import next_available_path
 from alira.shared.application.config import ALIRA_HOME
+from alira.shared.computer import computer
 from alira.shared.logger import logger
 
 
@@ -45,6 +46,9 @@ class FileService:
                 user_uid selects the destination directory without checking for
                 a registered account. Archives are moved there and inspected for
                 SKILL.md. The caller owns authentication and access control.
+                Inspection requires the shared Computer to be running. Invalid
+                content is deleted; computation or filesystem failures preserve
+                an archive that has already been moved to its destination.
 
         Returns:
             ``{"success": True, "code": 0, "messages": result}``, where result is
@@ -104,10 +108,10 @@ class FileService:
             package_path = next_available_path(skills_dir / source.name)
             await asyncio.to_thread(shutil.move, str(source), str(package_path))
             try:
-                package_info = await asyncio.to_thread(
+                package_info = await computer.compute(
                     inspect_skill_package, package_path
                 )
-            except Exception as error:
+            except ValueError as error:
                 try:
                     package_path.unlink(missing_ok=True)
                 except OSError as cleanup_error:

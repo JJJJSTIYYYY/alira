@@ -145,3 +145,59 @@ def test_delete_prefix_and_clear_affect_only_the_targeted_entries():
     cache.clear()
     assert len(cache) == 0
     assert cache.get("other") is None
+
+
+def test_optimistic_reads_conflict_only_with_writes_to_their_row():
+    cache = CacheService()
+    with cache.optimistic("conversation:a") as first:
+        with cache.optimistic("conversation:a") as second:
+            with cache.optimistic("conversation:b") as unrelated:
+                cache.set("conversation:a", "updated")
+                assert not first() and not second()
+                assert unrelated()
+        with cache.optimistic("conversation:a") as later:
+            assert later()
+            cache.touch("conversation:a")
+            assert not later()
+
+
+@pytest.mark.parametrize("mutation", ["delete", "prefix", "clear", "replace_then_delete"])
+def test_pending_cache_misses_cannot_repopulate_after_deletion(mutation):
+    cache = CacheService()
+    with cache.optimistic("memo:user:conversation") as unchanged:
+        if mutation == "delete":
+            cache.delete("memo:user:conversation")
+        elif mutation == "prefix":
+            cache.delete_prefix("memo:user:")
+        elif mutation == "clear":
+            cache.clear()
+        else:
+            cache.set("memo:user:conversation", "temporary")
+            cache.delete("memo:user:conversation")
+        assert not unchanged()
+
+
+def test_optimistic_observations_end_after_exception():
+    cache = CacheService()
+    with pytest.raises(RuntimeError):
+        with cache.optimistic("conversation"):
+            raise RuntimeError("read failed")
+    # A later read starts a fresh observation, independent of the failed one.
+    cache.touch("conversation")
+    with cache.optimistic("conversation") as unchanged:
+        assert unchanged()
+
+
+def test_eviction_and_expiry_invalidate_pending_reads(monkeypatch):
+    cache = CacheService(max_size=1)
+    now = 0.0
+    monkeypatch.setattr(cache_module, "monotonic", lambda: now)
+    cache.set("conversation", "old", ttl_seconds=1)
+    with cache.optimistic("conversation") as unchanged:
+        now = 2.0
+        assert cache.get("conversation") is None
+        assert not unchanged()
+    cache.set("conversation", "new")
+    with cache.optimistic("conversation") as unchanged:
+        cache.set("other", "other")
+        assert not unchanged()

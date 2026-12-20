@@ -8,9 +8,11 @@ import subprocess
 import sys
 import time
 import weakref
+from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -141,6 +143,197 @@ async def _running_computer():
         yield instance
     finally:
         await instance.stop()
+
+
+@pytest.fixture
+async def thread_loop():
+    ready = Future()
+
+    def run():
+        with asyncio.Runner(debug=True) as runner:
+            loop = runner.get_loop()
+            loop.call_soon(ready.set_result, loop)
+            loop.run_forever()
+
+    thread = Thread(target=run, name="computer-caller")
+    thread.start()
+    loop = await asyncio.wrap_future(ready)
+    try:
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        await asyncio.to_thread(thread.join)
+
+
+async def _compute_from_loop(loop, instance, function, *args, **kwargs):
+    submitted = asyncio.run_coroutine_threadsafe(
+        instance.compute(function, *args, **kwargs),
+        loop,
+    )
+    return await asyncio.wait_for(asyncio.wrap_future(submitted), timeout=10)
+
+
+@pytest.mark.parametrize("function", [_identity, _async_identity])
+async def test_other_thread_returns_results_and_reuses_the_shared_worker(
+    thread_loop, function
+):
+    async with _running_computer() as instance:
+        remote_pid, result = await _compute_from_loop(
+            thread_loop, instance, function, 42, suffix="!"
+        )
+        assert remote_pid != os.getpid()
+        assert result == "42!"
+        assert await instance.compute(os.getpid) == remote_pid
+        assert (
+            await _compute_from_loop(
+                thread_loop, instance, _retry_argument, max_retries=7
+            )
+            == 7
+        )
+
+
+async def test_other_thread_receives_errors_and_can_submit_more_work(thread_loop):
+    async with _running_computer() as instance:
+        with pytest.raises(ValueError, match="child computation failed"):
+            await _compute_from_loop(thread_loop, instance, _fail)
+        with pytest.raises((AttributeError, TypeError)):
+            await _compute_from_loop(thread_loop, instance, lambda: 1)
+        with pytest.raises(ValueError, match="max_retries"):
+            await _compute_from_loop(
+                thread_loop, instance, _identity, "invalid", max_retries=-1
+            )
+        assert await _compute_from_loop(
+            thread_loop, instance, _keyword_arguments, value=3, max_retries=1
+        ) == {"value": 3}
+
+
+async def test_other_thread_retries_join_the_shared_queue(
+    tmp_path, monkeypatch, thread_loop
+):
+    monkeypatch.setattr(config, "COMPUTER_POOL_SIZE", 1)
+    started, release, attempts = (
+        tmp_path / name for name in ("started", "release", "attempts")
+    )
+    async with _running_computer() as instance:
+        retried = asyncio.create_task(
+            _compute_from_loop(
+                thread_loop,
+                instance,
+                _retry_once,
+                str(started),
+                str(release),
+                str(attempts),
+                max_retries=1,
+            )
+        )
+        try:
+            await _wait_until(started.exists)
+            other = asyncio.create_task(
+                instance.compute(_record, str(attempts), "other")
+            )
+            await asyncio.sleep(0)
+        finally:
+            release.touch()
+        assert await other == "other"
+        assert await retried == "retry"
+        assert attempts.read_text().splitlines() == ["attempt", "other", "retry"]
+
+
+async def test_other_thread_cancellation_removes_waiters_and_preserves_running_slot(
+    tmp_path,
+    monkeypatch,
+    thread_loop,
+):
+    monkeypatch.setattr(config, "COMPUTER_POOL_SIZE", 1)
+    started, release, attempts, skipped = (
+        tmp_path / name for name in ("started", "release", "attempts", "skipped")
+    )
+    async with _running_computer() as instance:
+        running = asyncio.create_task(
+            _compute_from_loop(
+                thread_loop,
+                instance,
+                _fail_after_release,
+                str(started),
+                str(release),
+                str(attempts),
+                max_retries=3,
+            )
+        )
+        try:
+            await _wait_until(started.exists)
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+            waiting = asyncio.create_task(
+                _compute_from_loop(
+                    thread_loop, instance, _record, str(skipped), "unexpected"
+                )
+            )
+            await _wait_until(lambda: len(instance._queue) == 1)
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            await _wait_until(lambda: not instance._queue)
+            later = asyncio.create_task(instance.compute(_identity, "later"))
+            await asyncio.sleep(0)
+            assert not later.done()
+        finally:
+            release.touch()
+        assert (await later)[0] == int(started.read_text())
+    assert not skipped.exists()
+    assert attempts.read_text().splitlines() == ["attempt"]
+
+
+async def test_stop_rejects_other_thread_waiters_and_drains_running_work(
+    tmp_path, monkeypatch, thread_loop
+):
+    monkeypatch.setattr(config, "COMPUTER_POOL_SIZE", 1)
+    started, release, skipped = (
+        tmp_path / name for name in ("started", "release", "skipped")
+    )
+    async with _running_computer() as instance:
+        running = asyncio.create_task(
+            _compute_from_loop(
+                thread_loop, instance, _wait_for_release, str(started), str(release)
+            )
+        )
+        try:
+            await _wait_until(started.exists)
+            waiting = asyncio.create_task(
+                _compute_from_loop(
+                    thread_loop, instance, _record, str(skipped), "unexpected"
+                )
+            )
+            await _wait_until(lambda: len(instance._queue) == 1)
+            stopping = asyncio.create_task(instance.stop())
+            with pytest.raises(RuntimeError, match="not running"):
+                await waiting
+            assert not stopping.done()
+            with pytest.raises(RuntimeError, match="not running"):
+                await _compute_from_loop(thread_loop, instance, _identity, "after-stop")
+        finally:
+            release.touch()
+        assert await running == int(started.read_text())
+        await stopping
+    assert not skipped.exists()
+
+
+async def test_computer_can_be_owned_by_another_thread(thread_loop):
+    instance = Computer._new_for_tests()
+    with pytest.raises(RuntimeError, match="not running"):
+        await _compute_from_loop(thread_loop, instance, os.getpid)
+    try:
+        await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(instance.start(), thread_loop)
+        )
+        assert await instance.compute(os.getpid) != os.getpid()
+    finally:
+        await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(instance.stop(), thread_loop)
+        )
+    with pytest.raises(RuntimeError, match="not running"):
+        await instance.compute(os.getpid)
 
 
 @pytest.mark.parametrize("function", [_identity, _async_identity])

@@ -106,17 +106,21 @@ async def history(identity, selection=None):
 async def test_agent_save_load_and_separate_compression_preserve_inputs(host, identity):
     assert await history(identity) == []
     rows = [
-        message(f"msg-{index}", f"msg-{index - 1}" if index > 1 else "-")
-        for index in range(1, 5)
+        message("msg-1"),
+        message("msg-2", "msg-1"),
+        message("msg-3", "summary"),
+        message("msg-4", "msg-3"),
     ]
     before = [row.to_record() for row in rows]
-    await save_messages(rows, identity)
+    await save_messages(rows[:2], identity)
+    assert [row.node_id for row in await history(identity)] == ["msg-1", "msg-2"]
     summary = AliraCompressedMessage(
         node_id="summary",
         parent_id="msg-2",
         content=[TextContent("summary")],
     )
     await save_messages([summary], identity)
+    await save_messages(rows[2:], identity)
     loaded = await history(identity, "msg-4")
     assert [row.node_id for row in loaded] == [
         "msg-1",
@@ -137,9 +141,11 @@ async def test_agent_save_load_and_separate_compression_preserve_inputs(host, id
     )["messages"]
     assert main["current_chain"] == ["msg-1", "msg-2", "summary", "msg-3", "msg-4"]
     summaries = (await query("context.list_compressed_contexts", scope))["messages"]
-    assert summaries[0]["last_node_id"] == "msg-2"
+    assert summaries[0]["node_id"] == "summary"
+    assert summaries[0]["parent_id"] == "msg-2"
+    assert "last_node_id" not in summaries[0]
     chain = await query("context.get_branch_chain", scope)
-    assert chain["messages"] == ["msg-1", "msg-2", "msg-3", "msg-4"]
+    assert chain["messages"] == ["msg-1", "msg-2", "summary", "msg-3", "msg-4"]
 
 
 async def test_request_plugins_can_edit_messages_and_replace_the_save_delta(
@@ -180,6 +186,10 @@ async def test_agent_branch_selection_does_not_load_other_branch_summaries(
     assert [row.node_id for row in await history(identity, "left")] == [
         "root",
         "left",
+    ]
+    assert [row.node_id for row in await history(identity, "summary-left")] == [
+        "root",
+        "left",
         "summary-left",
     ]
     assert [row.node_id for row in await history(identity, "right")] == [
@@ -193,10 +203,21 @@ async def test_save_acknowledges_empty_delta_and_reports_partially_committed_fai
 ):
     assert await save_messages([], identity) is None
     first = message("first")
-    invalid = AliraCompressedMessage(node_id="summary", parent_id="missing")
+    invalid = message("duplicate", "first")
+    invalid.message_uid = first.message_uid
     with pytest.raises(RuntimeError, match="constraint violation"):
         await save_messages([first, invalid], identity)
     assert [row.node_id for row in await history(identity)] == ["first"]
+
+
+async def test_compressed_nodes_do_not_require_an_existing_parent(host, identity):
+    summary = AliraCompressedMessage(node_id="summary", parent_id="missing")
+    await save_messages([summary], identity)
+
+    loaded = await history(identity, "summary")
+    assert len(loaded) == 1 and isinstance(loaded[0], AliraCompressedMessage)
+    assert loaded[0].node_id == "summary"
+    assert loaded[0].parent_id == "missing"
 
 
 async def test_context_load_exposes_store_failure_instead_of_empty_history(

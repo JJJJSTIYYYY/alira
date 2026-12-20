@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from alira.shared.application.config import ALIRA_HOME
+from alira.shared.application.config import ALIRA_HOME, deployment_state_directory
 from alira.utils.config import YamlConfig
 
 _config = YamlConfig(Path(__file__).with_suffix(".yaml"))
@@ -26,6 +26,7 @@ JWT_PREVIOUS_KEY_ID = _config.get("auth.previous_key.id", "")
 JWT_PREVIOUS_SECRET = os.environ.get(
     "ALIRA_JWT_PREVIOUS_SECRET", _config.get("auth.previous_key.secret", "")
 )
+JWT_KEY_FILE = deployment_state_directory() / "database" / "token_keys.json"
 JWT_TOKEN_TTL_SECONDS = _config.get("auth.token_ttl_seconds", 3600)
 JWT_ISSUER = _config.get("auth.issuer", "alira.database")
 JWT_AUDIENCE = _config.get("auth.audience", "alira")

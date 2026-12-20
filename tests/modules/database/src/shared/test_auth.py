@@ -1,6 +1,5 @@
-"""Public stateless token verification and optional function authentication."""
+"""Public token authentication uses live account state through real bus events."""
 
-import inspect
 import subprocess
 import sys
 from time import time
@@ -8,34 +7,64 @@ from time import time
 import jwt
 import pytest
 
+from alira.kernel.comlink import bus
+from alira.modules.database.src.database_host import DatabaseHost
 from alira.modules.database.src.helper.token import issue_token
-from alira.modules.database.src.services.base import query, service
+from alira.modules.database.src.manager import StoreManager
 from alira.modules.database.src.shared import (
+    StoreCode,
+    StoreError,
     TokenAuthenticationError,
     TokenConfigurationError,
-    require_token,
     verify_token,
 )
+from alira.shared.type import ModuleNotLoadedError
 
 
-def test_active_and_previous_keys_allow_rotation_without_reissuing_tokens(
-    token_settings, monkeypatch
+@pytest.fixture
+async def auth_store(tmp_path):
+    store = StoreManager(db_path=tmp_path / "auth.sqlite3", worker_count=4)
+    host = DatabaseHost(store)
+    await host.start()
+    bus.handle(host)
+    try:
+        yield store
+    finally:
+        await bus.aunhandle(host)
+        await host.stop()
+
+
+@pytest.fixture
+async def authenticated_account(auth_store, token_settings):
+    created = await auth_store.query(
+        "account.create_user", {"user_name": "alice", "password": "old password"}
+    )
+    identity = created["messages"]
+    login = await auth_store.query(
+        "account.verify_user", {**identity, "password": "old password"}
+    )
+    return identity, login["messages"]["token"]
+
+
+async def test_active_and_previous_keys_allow_rotation_without_reissuing_tokens(
+    token_settings, monkeypatch, authenticated_account
 ):
-    token_a = issue_token("user-1", "alice")
+    identity, _ = authenticated_account
+    token_a = issue_token(identity["user_uid"], "alice", 0)
     old_key = token_settings.JWT_ACTIVE_SECRET
     monkeypatch.setattr(token_settings, "JWT_ACTIVE_KEY_ID", "key-b")
     monkeypatch.setattr(token_settings, "JWT_ACTIVE_SECRET", "test-current-key-b-" * 3)
     monkeypatch.setattr(token_settings, "JWT_PREVIOUS_KEY_ID", "key-a")
     monkeypatch.setattr(token_settings, "JWT_PREVIOUS_SECRET", old_key)
-    token_b = issue_token("user-1", "alice")
-    assert verify_token(token_a).user_uid == "user-1"
-    assert verify_token(token_b).user_name == "alice"
+    token_b = issue_token(identity["user_uid"], "alice", 0)
+    assert (await verify_token(token_a)).user_uid == identity["user_uid"]
+    assert (await verify_token(token_b)).user_name == "alice"
     assert jwt.get_unverified_header(token_b)["kid"] == "key-b"
     monkeypatch.setattr(token_settings, "JWT_PREVIOUS_KEY_ID", "")
     monkeypatch.setattr(token_settings, "JWT_PREVIOUS_SECRET", "")
     with pytest.raises(TokenAuthenticationError):
-        verify_token(token_a)
-    assert verify_token(token_b).user_uid == "user-1"
+        await verify_token(token_a)
+    assert (await verify_token(token_b)).user_uid == identity["user_uid"]
 
 
 @pytest.mark.parametrize(
@@ -48,12 +77,20 @@ def test_active_and_previous_keys_allow_rotation_without_reissuing_tokens(
         {"sub": ""},
         {"user_name": None},
         {"exp": None},
+        {"token_version": 1},
+        {"token_version": -1},
+        {"token_version": True},
+        {"token_version": "0"},
     ],
 )
-def test_invalid_claims_are_rejected(token_settings, change):
+async def test_invalid_claims_are_rejected(
+    token_settings, change, authenticated_account
+):
+    identity, _ = authenticated_account
     claims = {
-        "sub": "user-1",
+        "sub": identity["user_uid"],
         "user_name": "alice",
+        "token_version": 0,
         "iat": int(time()) - 5,
         "exp": int(time()) + 3600,
         "iss": "alira.database",
@@ -67,17 +104,20 @@ def test_invalid_claims_are_rejected(token_settings, change):
         headers={"kid": "key-a"},
     )
     with pytest.raises(TokenAuthenticationError):
-        verify_token(token)
+        await verify_token(token)
 
 
-def test_missing_claim_unknown_key_and_wrong_signature_are_rejected(token_settings):
+async def test_missing_claim_unknown_key_and_wrong_signature_are_rejected(
+    token_settings, authenticated_account
+):
+    identity, _ = authenticated_account
     claims = jwt.decode(
-        issue_token("user-1", "alice"),
+        issue_token(identity["user_uid"], "alice", 0),
         token_settings.JWT_ACTIVE_SECRET,
         algorithms=["HS256"],
         audience="alira",
     )
-    for field in ("sub", "user_name", "iat", "exp", "iss", "aud"):
+    for field in ("sub", "user_name", "iat", "exp", "iss", "aud", "token_version"):
         incomplete = {name: value for name, value in claims.items() if name != field}
         token = jwt.encode(
             incomplete,
@@ -86,7 +126,7 @@ def test_missing_claim_unknown_key_and_wrong_signature_are_rejected(token_settin
             headers={"kid": "key-a"},
         )
         with pytest.raises(TokenAuthenticationError):
-            verify_token(token)
+            await verify_token(token)
     for key, headers in (
         (token_settings.JWT_ACTIVE_SECRET, {"kid": "unknown"}),
         ("different-test-signing-secret-" * 3, {"kid": "key-a"}),
@@ -94,20 +134,27 @@ def test_missing_claim_unknown_key_and_wrong_signature_are_rejected(token_settin
     ):
         token = jwt.encode(claims, key, algorithm="HS256", headers=headers)
         with pytest.raises(TokenAuthenticationError):
-            verify_token(token)
+            await verify_token(token)
 
 
 @pytest.mark.parametrize("token", [None, "", "Bearer abc", "not-a-token", 123])
-def test_missing_and_malformed_tokens_are_rejected(token_settings, token):
+async def test_missing_and_malformed_tokens_are_rejected(
+    token_settings, token, auth_store
+):
     with pytest.raises(TokenAuthenticationError):
-        verify_token(token)
+        await verify_token(token)
 
 
 @pytest.mark.parametrize(
     "settings",
     [
-        {"JWT_ACTIVE_SECRET": ""},
+        {"JWT_ACTIVE_SECRET": None},
         {"JWT_ACTIVE_SECRET": "too short"},
+        {
+            "JWT_ACTIVE_SECRET": "",
+            "JWT_PREVIOUS_KEY_ID": "key-b",
+            "JWT_PREVIOUS_SECRET": "other-test-secret-" * 3,
+        },
         {
             "JWT_PREVIOUS_KEY_ID": "key-a",
             "JWT_PREVIOUS_SECRET": "other-test-secret-" * 3,
@@ -121,68 +168,18 @@ def test_invalid_key_configuration_has_no_fallback(
     for name, value in settings.items():
         monkeypatch.setattr(token_settings, name, value)
     with pytest.raises(TokenConfigurationError):
-        issue_token("user-1", "alice")
-
-
-def test_synchronous_decorator_preserves_arguments_defaults_and_return_value(
-    token_settings,
-):
-    token = issue_token("user-1", "alice")
-    calls = []
-
-    @require_token
-    def operation(token=token, value=1):
-        calls.append(value)
-        return value
-
-    assert operation(value=2) == 2
-    assert operation(token, 3) == 3
-    assert inspect.signature(operation) == inspect.signature(operation.__wrapped__)
-    with pytest.raises(TokenAuthenticationError):
-        operation("invalid", 4)
-    assert calls == [2, 3]
-
-
-async def test_payload_decorator_supports_async_methods_and_service_discovery(
-    token_settings, monkeypatch
-):
-    from alira.modules.database.src.services import base
-
-    monkeypatch.setattr(base, "_registry", {})
-
-    @service(name="external")
-    class ExternalService:
-        @require_token(token_arg="payload", token_field="token")
-        @query(name="run")
-        async def operation(self, payload):
-            return {"success": True, "messages": payload["value"]}
-
-    assert base.get_service_definitions()[0].handlers == {"run": "operation"}
-    assert inspect.iscoroutinefunction(ExternalService.operation)
-    instance = ExternalService()
-    payload = {"token": issue_token("user-1", "alice"), "value": {"result": 1}}
-    assert (await instance.operation(payload))["messages"] is payload["value"]
-    with pytest.raises(TokenAuthenticationError):
-        await instance.operation({"value": {}})
-
-
-async def test_query_maps_token_rejections_to_authentication_errors(token_settings):
-    @query
-    @require_token(token_arg="payload", token_field="token")
-    async def operation(payload):
-        raise AssertionError("Invalid tokens must not enter the handler")
-
-    assert await operation({"token": "invalid"}) == {
-        "success": False,
-        "code": 2006,
-        "messages": "Invalid user credentials.",
-    }
+        issue_token("user-1", "alice", 0)
+    assert not token_settings.JWT_KEY_FILE.exists()
 
 
 def test_shared_auth_import_does_not_load_configuration_services_or_dependencies():
     script = """
 import sys
-from alira.modules.database.src.shared import verify_token, require_token
+import inspect
+from alira.modules.database.src import shared
+from alira.modules.database.src.shared import verify_token
+assert inspect.iscoroutinefunction(verify_token)
+assert not hasattr(shared, "require_token")
 assert not any(name in sys.modules for name in ("jwt", "sqlalchemy", "my_llm", "pydantic"))
 assert "alira.modules.database.config" not in sys.modules
 assert not any(name.startswith("alira.modules.database.src.services") for name in sys.modules)
@@ -190,3 +187,127 @@ assert not any(name.startswith("alira.modules.database.src.services") for name i
     subprocess.run(
         [sys.executable, "-c", script], check=True, capture_output=True, text=True
     )
+
+
+async def test_password_updates_revoke_only_the_account_tokens_without_waiting_for_expiry(
+    auth_store, authenticated_account, token_settings, monkeypatch
+):
+    from alira.modules.database.src.helper import token as token_module
+
+    timestamp = int(time())
+    monkeypatch.setattr(token_module, "time", lambda: timestamp)
+    identity, old_token = authenticated_account
+    await auth_store.query(
+        "account.create_user", {"user_name": "bob", "password": "bob password"}
+    )
+    bob_login = await auth_store.query(
+        "account.verify_user", {"user_name": "bob", "password": "bob password"}
+    )
+    bob_token = bob_login["messages"]["token"]
+    payload = {"user_uid": identity["user_uid"], "new_password": "new password"}
+    assert (await auth_store.query("account.update_password", payload))["code"] == 0
+    assert payload["new_password"] == "new password"
+    with pytest.raises(TokenAuthenticationError):
+        await verify_token(old_token)
+    assert (await verify_token(bob_token)).user_name == "bob"
+    assert (
+        await auth_store.query(
+            "account.verify_user", {**identity, "password": "old password"}
+        )
+    )["code"] == 2006
+    login = await auth_store.query(
+        "account.verify_user", {**identity, "password": "new password"}
+    )
+    new_token = login["messages"]["token"]
+    claims = await verify_token(new_token)
+    assert (claims.user_uid, claims.token_version) == (identity["user_uid"], 1)
+    assert claims.issued_at == timestamp
+    # Reusing the same password still revokes the preceding account version.
+    assert (await auth_store.query("account.update_password", payload))["code"] == 0
+    with pytest.raises(TokenAuthenticationError):
+        await verify_token(new_token)
+
+
+async def test_revocation_is_visible_to_other_connections_and_survives_restart(
+    auth_store, authenticated_account, token_settings, tmp_path
+):
+    identity, old_token = authenticated_account
+    second_store = StoreManager(db_path=tmp_path / "auth.sqlite3")
+    try:
+        assert (
+            await second_store.query(
+                "account.update_password",
+                {"user_uid": identity["user_uid"], "new_password": "new password"},
+            )
+        )["code"] == 0
+        with pytest.raises(TokenAuthenticationError):
+            await verify_token(old_token)
+        await auth_store.stop()
+        await auth_store.start()
+        with pytest.raises(TokenAuthenticationError):
+            await verify_token(old_token)
+        login = await auth_store.query(
+            "account.verify_user", {**identity, "password": "new password"}
+        )
+        assert (await verify_token(login["messages"]["token"])).token_version == 1
+    finally:
+        await second_store.stop()
+
+
+async def test_public_token_verification_still_accepts_tokens_after_account_rename(
+    auth_store, authenticated_account
+):
+    identity, token = authenticated_account
+    assert (
+        await auth_store.query(
+            "account.update_account",
+            {"user_uid": identity["user_uid"], "user_name": "renamed"},
+        )
+    )["code"] == 0
+    claims = await verify_token(token)
+    assert claims.user_uid == identity["user_uid"]
+    assert claims.user_name == "alice"
+    assert claims.token_version == 0
+
+
+async def test_deleting_an_account_revokes_its_tokens_and_reusing_the_name_does_not_restore_them(
+    auth_store, authenticated_account, token_settings
+):
+    identity, old_token = authenticated_account
+    assert (
+        await auth_store.query(
+            "account.delete_account",
+            {"user_uid": identity["user_uid"], "forever": True},
+        )
+    )["code"] == 0
+    with pytest.raises(TokenAuthenticationError):
+        await verify_token(old_token)
+    recreated = await auth_store.query(
+        "account.create_user", {"user_name": "alice", "password": "fresh password"}
+    )
+    assert recreated["messages"]["user_uid"] != identity["user_uid"]
+    with pytest.raises(TokenAuthenticationError):
+        await verify_token(old_token)
+    login = await auth_store.query(
+        "account.verify_user", {"user_name": "alice", "password": "fresh password"}
+    )
+    assert (await verify_token(login["messages"]["token"])).user_uid == recreated[
+        "messages"
+    ]["user_uid"]
+
+
+async def test_verification_requires_a_running_database(token_settings):
+    token = issue_token("user-1", "alice", 0)
+    with pytest.raises(ModuleNotLoadedError):
+        await verify_token(token)
+
+
+async def test_database_configuration_fault_is_not_an_authentication_rejection(
+    authenticated_account, token_settings, monkeypatch
+):
+    _, token = authenticated_account
+    monkeypatch.setattr(token_settings, "JWT_ACTIVE_SECRET", "short")
+    with pytest.raises(StoreError) as error:
+        await verify_token(token)
+    assert not isinstance(error.value, TokenAuthenticationError)
+    assert error.value.code == StoreCode.INTERNAL_ERROR

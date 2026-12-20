@@ -66,7 +66,7 @@ agent、database、web 各自在导入 `config.py` 时读取同目录 `config.ya
 | `cache.max_size` | `1024` | LRU 缓存最多保存的键数 |
 | `cache.hot_cache_default_expire_seconds` | `600` | 热缓存默认过期秒数 |
 | `cache.static_cache_default_expire_seconds` | `604800` | 静态缓存默认过期秒数 |
-| `auth.active_key.id` | `"primary"` | 当前签名密钥的标识，写入 JWT 的 `kid` |
+| `auth.active_key.id` | `"primary"` | 手动配置的当前签名密钥标识，写入 JWT 的 `kid` |
 | `auth.active_key.secret` | `""` | 当前 HS256 密钥，至少 32 字节；环境变量 `ALIRA_JWT_ACTIVE_SECRET` 优先 |
 | `auth.previous_key.id` | `""` | 上一把密钥的标识，与当前标识不同 |
 | `auth.previous_key.secret` | `""` | 上一把验证密钥；环境变量 `ALIRA_JWT_PREVIOUS_SECRET` 优先 |
@@ -75,9 +75,16 @@ agent、database、web 各自在导入 `config.py` 时读取同目录 `config.ya
 | `auth.audience` | `"alira"` | JWT 接收方，签发和验证时使用同一值 |
 
 `ALIRA_HOME` 固定为 `~/.alira`。`worker_count` 是存储线程内的请求处理任务数。
-默认没有可用的签名密钥。需要密码登录时，配置随机生成且至少包含 32 字节的当前密钥；
-未配置时其他数据库功能仍可使用，但登录不能签发 token。上一把密钥的标识和密钥必须同时设置或同时留空。
-密钥不会由模块自动生成或自动轮换；配置和环境变量均在模块配置导入时读取，变更后重启。
+未配置当前密钥且上一把密钥的标识、密钥均为空时，首次签发或验证 token 会自动生成两把独立随机密钥，
+每把使用 32 字节随机数，分别标记为 `primary` 和 `secondary`；后者作为备用验证密钥。
+生成结果保存在 `<state>/database/token_keys.json`，`<state>` 为当前部署的状态目录，
+路径定义见[系统文件](system-files.md#文件在哪里)。密钥文件权限为 `0600`，重启复用，不自动轮换。
+配置导入和普通数据库操作不会创建密钥文件。
+
+显式配置当前密钥时，完全使用配置中的当前密钥和可选上一把密钥，不读取或修改生成文件。
+上一把密钥的标识和密钥必须同时设置或同时留空；不完整、过短等无效配置仍会报错。
+已有密钥文件损坏或无法读写时也会报错，不会重新生成覆盖。多个部署需要互认 token 时，应显式配置相同的密钥，并共享账户及其 token_version 数据。
+配置和环境变量在模块配置导入时读取，生成文件在首次使用时加载并缓存；变更后均需重启。
 轮换步骤及外部模块接入方式见 [Database 认证接口](../modules/database/README.md#用户认证与-token)。
 
 ### web

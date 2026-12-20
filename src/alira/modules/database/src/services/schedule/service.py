@@ -4,6 +4,8 @@ from uuid import uuid4
 
 from sqlalchemy import func, insert, select, update
 
+from alira.modules.database.src.helper.deletion import deletion_statement
+from alira.modules.database.src.helper.visibility import active_conversation
 from alira.modules.database.src.schema.tables import cron_task
 from alira.modules.database.src.services.base import query, service
 from alira.modules.database.src.services.database import DatabaseConnection
@@ -27,7 +29,8 @@ class ScheduleService:
         Args:
             payload: Required ``user_uid`` keys. The schema also
                 requires non-None ``conversation_uid``, ``task_name`` and
-                ``exec_time``; the service generates task IDs and foreign keys must exist.
+                ``exec_time``; the service generates task IDs. The conversation
+                must belong to user_uid, enforced by its composite foreign key.
                 Falsey ``platform`` defaults to ``"default"``; falsey ``repeat``
                 defaults to ``"once"``. Repeat permits ``once``, ``day``, ``week``,
                 ``month``, ``year`` and ``cron``. ``prompt`` and ``execute`` default
@@ -94,7 +97,11 @@ class ScheduleService:
                 cron_task.c.created_at,
                 cron_task.c.updated_at,
             )
-            .where(cron_task.c.enabled == 1, cron_task.c.is_deleted == 0)
+            .where(
+                cron_task.c.enabled == 1,
+                cron_task.c.is_deleted == 0,
+                active_conversation(cron_task.c.conversation_uid),
+            )
             .order_by(cron_task.c.exec_time.asc()),
             json_fields=("extra_config",),
         )
@@ -134,7 +141,9 @@ class ScheduleService:
                 cron_task.c.updated_at,
             )
             .where(
-                cron_task.c.user_uid == payload["user_uid"], cron_task.c.is_deleted == 0
+                cron_task.c.user_uid == payload["user_uid"],
+                cron_task.c.is_deleted == 0,
+                active_conversation(cron_task.c.conversation_uid),
             )
             .order_by(cron_task.c.exec_time.asc()),
             json_fields=("extra_config",),
@@ -173,7 +182,9 @@ class ScheduleService:
                 cron_task.c.updated_at,
             )
             .where(
-                cron_task.c.task_id == payload["task_id"], cron_task.c.is_deleted == 0
+                cron_task.c.task_id == payload["task_id"],
+                cron_task.c.is_deleted == 0,
+                active_conversation(cron_task.c.conversation_uid),
             )
             .limit(1),
             json_fields=("extra_config",),
@@ -182,16 +193,18 @@ class ScheduleService:
 
     @query
     async def update_cron_task(self, payload: dict) -> dict:
-        """Update a scheduled task, including its enabled and deleted status.
+        """Update a live scheduled task and its enabled status.
 
         Args:
             payload: Required ``task_id``. Optional ``conversation_uid``,
                 ``platform``, ``task_name``, ``prompt``, ``execute``, ``exec_time``,
-                ``repeat``, ``extra_config``, ``description``, ``enabled`` and
-                ``is_deleted``; absent or ``None`` values leave fields unchanged.
+                ``repeat``, ``extra_config``, ``description`` and ``enabled``;
+                absent or ``None`` values leave fields unchanged.
                 Config is encoded as a native JSON value.
-                The repeat/foreign-key constraints still apply. No user filter
-                or date-time validation is applied.
+                A replacement conversation must belong to the task's existing
+                account. The repeat/foreign-key constraints still apply. No
+                user filter or date-time validation is applied. Deletion is
+                available only through delete_cron_task; is_deleted is ignored.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {}}``, even if no
@@ -205,7 +218,9 @@ class ScheduleService:
         await self.connection.execute(
             update(cron_task)
             .where(
-                cron_task.c.task_id == payload["task_id"], cron_task.c.is_deleted == 0
+                cron_task.c.task_id == payload["task_id"],
+                cron_task.c.is_deleted == 0,
+                active_conversation(cron_task.c.conversation_uid),
             )
             .values(
                 conversation_uid=func.coalesce(
@@ -224,10 +239,22 @@ class ScheduleService:
                     payload.get("description"), cron_task.c.description
                 ),
                 enabled=func.coalesce(payload.get("enabled"), cron_task.c.enabled),
-                is_deleted=func.coalesce(
-                    payload.get("is_deleted"), cron_task.c.is_deleted
-                ),
                 updated_at=func.current_timestamp(),
+            )
+        )
+        return {"success": True, "messages": {}}
+
+    @query
+    async def delete_cron_task(self, payload: dict) -> dict:
+        """Delete a task softly, or physically for boolean forever=True.
+
+        Requires task_id; success has empty messages even if no row matches.
+        Physical deletion includes previously soft-deleted tasks. No access
+        checks are performed; callers own authorization.
+        """
+        await self.connection.execute(
+            deletion_statement(cron_task, payload).where(
+                cron_task.c.task_id == payload["task_id"]
             )
         )
         return {"success": True, "messages": {}}

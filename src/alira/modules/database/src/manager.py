@@ -44,6 +44,8 @@ class StoreManager:
     Construction is inert. ``start()`` or the first ``query()`` creates the
     thread; ``stop()`` closes services and joins it. Instances may be used from
     multiple caller event loops. New queries are rejected during shutdown.
+    Password, message-tree and skill-package computations use the shared Computer,
+    which the application must start first and keep running until this store stops.
 
     Args:
         db_path: SQLite path, or ``":memory:"`` for a thread-local in-memory

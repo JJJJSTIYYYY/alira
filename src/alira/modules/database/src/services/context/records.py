@@ -2,13 +2,12 @@
 
 from my_llm.middleware.validation import validate_messages
 from sqlalchemy import Table, func, insert, update
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from alira.modules.agent.src.shared.model.message import message_wire_from_record
 from alira.modules.database.src.helper.sqlite import database_io
+from alira.modules.database.src.helper.visibility import active_account
 from alira.modules.database.src.schema.tables import (
     conversations,
-    message_nodes,
     messages,
 )
 from alira.modules.database.src.services.context.embedding import (
@@ -28,6 +27,8 @@ class MessageRecordWriter:
 
     The writer does not mutate its payload or record. Both message tables share
     conversation cursor allocation; only ordinary messages trigger indexing.
+    Message nodes and parent links are logical identifiers, without node foreign
+    keys or a requirement that a parent already exist in either message table.
     """
 
     def __init__(
@@ -70,8 +71,6 @@ class MessageRecordWriter:
         }
         if table is messages:
             activity["has_new_message"] = 0 if message["role"] == "user" else 1
-        else:
-            values["last_node_id"] = payload["last_node_id"]
         async with self.connection.transaction() as connection:
             # Allocate the cursor with the first write. SQLite serializes this
             # UPDATE across engines, avoiding a read-then-write race.
@@ -82,6 +81,7 @@ class MessageRecordWriter:
                         conversations.c.user_uid == user_uid,
                         conversations.c.conversation_uid == conversation_uid,
                         conversations.c.is_deleted == 0,
+                        active_account(conversations.c.user_uid),
                     )
                     .values(**activity)
                     .returning(conversations.c.id, conversations.c.latest_cursor)
@@ -91,19 +91,6 @@ class MessageRecordWriter:
             if conversation is None:
                 return business_error_result(StoreCode.CONVERSATION_NOT_FOUND)
             cursor = conversation["latest_cursor"]
-            if table is messages:
-                await database_io(
-                    connection.execute(
-                        sqlite_insert(message_nodes)
-                        .values(
-                            conversation_id=conversation["id"],
-                            node_id=values["node_id"],
-                        )
-                        .on_conflict_do_nothing(
-                            index_elements=["conversation_id", "node_id"],
-                        )
-                    )
-                )
             result = await database_io(
                 connection.execute(
                     insert(table)

@@ -27,6 +27,8 @@
       .lock                              并发修改文件锁
       lock.info                          当前修改操作的诊断信息
       journal.json                       未完成事务的恢复快照
+      database/token_keys.json           database 自动生成的 JWT 当前及备用验证密钥
+      database/token_keys.lock           密钥首次生成时的并发文件锁
       sources/<name>/                    ZIP / GitHub 发布的模块源码
     .alira-staging/
       receipt-<hash>.json                 模块源码发布的重试收据

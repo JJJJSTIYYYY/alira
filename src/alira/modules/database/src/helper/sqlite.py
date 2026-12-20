@@ -83,25 +83,11 @@ def create_engine(db_path: str) -> AsyncEngine:
 
 
 async def initialize_schema(engine: AsyncEngine) -> None:
-    """Create tables and add the password column for pre-authentication accounts.
-
-    Existing identities are preserved with an unset password. This targeted
-    upgrade runs in the same serialized write transaction as table creation.
-    Other historical schema changes are not migrated here.
-    """
+    """Create missing tables without altering existing table structures."""
     for attempt in range(4):
         try:
             async with engine_transaction(engine, immediate=True) as connection:
                 await database_io(connection.run_sync(metadata.create_all))
-                columns = await database_io(
-                    connection.exec_driver_sql("PRAGMA table_info(users)")
-                )
-                if "password" not in {row[1] for row in columns}:
-                    await database_io(
-                        connection.exec_driver_sql(
-                            "ALTER TABLE users ADD COLUMN password TEXT"
-                        )
-                    )
             break
         except OperationalError as exc:
             # Concurrent first connections can race while enabling WAL.

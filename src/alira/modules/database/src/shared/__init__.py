@@ -3,15 +3,19 @@
 from alira.modules.database.src.shared.auth import (
     TokenAuthenticationError,
     TokenClaims,
-    require_token,
     verify_token,
 )
-from alira.modules.database.src.utils.errors import TokenConfigurationError
+from alira.modules.database.src.utils.errors import (
+    StoreCode,
+    StoreError,
+    TokenConfigurationError,
+)
 
 __all__ = [
+    "StoreCode",
+    "StoreError",
     "TokenAuthenticationError",
     "TokenClaims",
     "TokenConfigurationError",
-    "require_token",
     "verify_token",
 ]

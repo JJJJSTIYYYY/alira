@@ -8,16 +8,25 @@ from types import SimpleNamespace
 import pytest
 from my_llm import ImageContent, ImageSource, ReasoningContent, TextContent
 from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy.exc import IntegrityError
 
 from alira.modules.agent.src.shared.model.message import (
     AliraAssistantMessage,
+    AliraCompressedMessage,
     AliraToolMessage,
     AliraUserMessage,
 )
 from alira.modules.database.src.helper.message_embedding import (
     MessageEmbedding,
 )
-from alira.modules.database.src.schema.tables import messages
+from alira.modules.database.src.schema.embedding import create_embedding_table
+from alira.modules.database.src.schema.tables import (
+    compressed_context,
+    conversations,
+    cron_task,
+    messages,
+    users,
+)
 from alira.modules.database.src.services.context import (
     service as service_module,
 )
@@ -299,7 +308,7 @@ async def test_sync_failure_is_queryable_and_allows_a_new_submission(
     assert completed["messages"]["error"] is None
 
 
-async def test_sync_removes_stale_rows_inserts_missing_and_skips_existing(
+async def test_sync_retains_soft_deleted_vectors_inserts_missing_and_skips_existing(
     embedding_db, embedding_settings
 ):
     db = embedding_db
@@ -316,23 +325,29 @@ async def test_sync_removes_stale_rows_inserts_missing_and_skips_existing(
     await db.connection.execute(
         delete(table).where(table.c.message_id == ids["missing"])
     )
-    # Simulate an interrupted cleanup and an orphan left by external SQL.
+    # Soft deletion retains vectors. Physical orphans are rejected by the
+    # vector table's message foreign key.
     await db.connection.execute(
         update(messages).where(messages.c.id == ids["deleted"]).values(is_deleted=1)
     )
-    await db.connection.execute(
-        insert(table).values(message_id=999999, embedding=vector())
-    )
+    with pytest.raises(IntegrityError):
+        await db.connection.execute(
+            insert(table).values(message_id=999999, embedding=vector())
+        )
     await db.connection.execute(
         update(table)
         .where(table.c.message_id == ids["kept"])
         .values(embedding=vector(related=False))
     )
     embedding_settings.clear()
-    assert await sync_completed(db) == {"inserted": 1, "deleted": 2}
+    assert await sync_completed(db) == {"inserted": 1, "deleted": 0}
     assert embedding_settings == [(("needle",), False)]
     rows = {row["message_id"]: row["embedding"] for row in await index_rows(db)}
-    assert rows == {ids["kept"]: vector(related=False), ids["missing"]: vector()}
+    assert rows == {
+        ids["kept"]: vector(related=False),
+        ids["missing"]: vector(),
+        ids["deleted"]: vector(),
+    }
     embedding_settings.clear()
     assert await sync_completed(db) == {
         "inserted": 0,
@@ -407,7 +422,7 @@ async def test_sync_backfills_all_history_in_bounded_batches_after_enabling(
     assert embedding_settings == []
 
 
-async def test_models_and_dimensions_are_isolated_and_delete_cleans_inactive_tables(
+async def test_models_and_dimensions_are_isolated_and_soft_delete_retains_vectors(
     embedding_db, tmp_path, monkeypatch
 ):
     db = embedding_db
@@ -434,16 +449,21 @@ async def test_models_and_dimensions_are_isolated_and_delete_cleans_inactive_tab
     assert table_dimension.name not in {table_a.name, table_b.name}
     assert await index_rows(db) == []
     await db.stop()
-    # Cleanup remains necessary when embeddings are subsequently disabled.
+    # Soft deletion retains vectors even when embeddings are disabled.
     monkeypatch.setattr(service_module, "SQLITE_EMBEDDING_ENABLE", False)
     await db.start()
     deleted = await db.context.delete_messages(
         {**PAYLOAD, "messages": ["remove-a", "remove-b"]}
     )
     assert deleted["success"], deleted
+    assert len(await index_rows(db, table_a)) == 1
+    assert len(await index_rows(db, table_b)) == 2
+    assert await index_rows(db, table_dimension) == []
+    assert (await db.account.delete_conversation({**PAYLOAD, "forever": True}))[
+        "code"
+    ] == 0
     assert await index_rows(db, table_a) == []
     assert await index_rows(db, table_b) == []
-    assert await index_rows(db, table_dimension) == []
 
 
 async def test_vector_search_filters_invalid_messages_before_page_limit(
@@ -460,11 +480,6 @@ async def test_vector_search_filters_invalid_messages_before_page_limit(
         .where(messages.c.message_uid == "soft-deleted")
         .values(is_deleted=1)
     )
-    await db.connection.execute(
-        insert(db.context.embeddings.model.table).values(
-            message_id=999999, embedding=vector()
-        )
-    )
     await create_user_and_conversation(
         db, monkeypatch, user_uid="other", conversation_uid="other-conversation"
     )
@@ -479,7 +494,7 @@ async def test_vector_search_filters_invalid_messages_before_page_limit(
     assert (await db.account.create_conversation({"user_uid": "user-1"}))["success"]
     hidden_payload = {"user_uid": "user-1", "conversation_uid": "deleted-conversation"}
     await append(db, "hidden-conversation", payload=hidden_payload)
-    assert (await db.account.update_conversation({**hidden_payload, "is_deleted": 1}))[
+    assert (await db.account.delete_conversation(hidden_payload))[
         "success"
     ]
     await drain(db)
@@ -862,3 +877,182 @@ async def test_vectors_load_without_replacing_the_open_in_memory_connection(
     finally:
         await context.stop()
         await connection.stop()
+
+
+async def test_account_deletion_cascades_owned_rows_vectors_and_cached_messages(
+    embedding_db, monkeypatch, token_settings
+):
+    db = embedding_db
+    await append(db, "alice-message")
+    summary = AliraCompressedMessage(
+        message_uid="summary",
+        parent_id="alice-message",
+        content=[TextContent("summary")],
+    )
+    assert (
+        await db.context.create_compressed_context(
+            {**PAYLOAD, "message": summary.to_record()}
+        )
+    )["code"] == 0
+    assert (
+        await db.schedule.create_cron_task(
+            {**PAYLOAD, "task_name": "task", "exec_time": "2026-12-20T12:00:00"}
+        )
+    )["code"] == 0
+    await db.context.list_messages(PAYLOAD)
+    assert db.cache.get("memo:user-1:conv-1") is not None
+    login = await db.account.verify_user(
+        {"user_uid": "user-1", "password": "test-password"}
+    )
+    token = login["messages"]["token"]
+    await create_user_and_conversation(
+        db, monkeypatch, user_uid="other", conversation_uid="other-conversation"
+    )
+    await append(
+        db,
+        "bob-message",
+        payload={"user_uid": "other", "conversation_uid": "other-conversation"},
+    )
+    await drain(db)
+    # Account deletion must also cascade through inactive model tables.
+    inactive = create_embedding_table("a" * 64, 2)
+    async with db.connection.transaction() as connection:
+        await connection.run_sync(inactive.create)
+    ids = await db.connection.fetch_all(select(messages.c.id))
+    await db.connection.execute(
+        insert(inactive),
+        [{"message_id": row["id"], "embedding": vector()} for row in ids],
+    )
+    other_cache = {"unchanged": True}
+    db.cache.set("memo:other:other-conversation", other_cache)
+    assert (await db.account.delete_account({"user_uid": "user-1", "forever": True}))["code"] == 0
+    assert (await db.account.verify_token({"token": token}))["code"] == 2006
+    for table in (users, conversations, messages, compressed_context, cron_task):
+        assert (
+            await db.connection.fetch_all(
+                select(table).where(table.c.user_uid == "user-1")
+            )
+            == []
+        )
+    assert db.cache.get("memo:user-1:conv-1") is None
+    assert db.cache.get("chain:user-1:conv-1") is None
+    assert db.cache.get("memo:other:other-conversation") is other_cache
+    remaining = await db.connection.fetch_all(select(messages.c.id))
+    assert [row["message_id"] for row in await index_rows(db)] == [remaining[0]["id"]]
+    assert [row["message_id"] for row in await index_rows(db, inactive)] == [
+        remaining[0]["id"]
+    ]
+
+
+async def test_pending_encoding_cannot_reinsert_deleted_account_vectors_or_reused_ids(
+    embedding_db, monkeypatch
+):
+    db = embedding_db
+    alice_started, bob_started, alice_release, bob_release = (
+        asyncio.Event() for _ in range(4)
+    )
+
+    async def blocked_encode(self, texts, *, query=False):
+        if texts == ["alice pending"]:
+            alice_started.set()
+            await alice_release.wait()
+            return [vector(related=True)]
+        bob_started.set()
+        await bob_release.wait()
+        return [vector(related=False)]
+
+    monkeypatch.setattr(MessageEmbedding, "encode", blocked_encode)
+    try:
+        await append(db, "alice-pending", body="alice pending")
+        await asyncio.wait_for(alice_started.wait(), timeout=5)
+        alice_task = next(iter(db.context.embeddings._tasks))
+        original = await db.connection.fetch_all(select(messages.c.id))
+        assert (await db.account.delete_account({"user_uid": "user-1", "forever": True}))["code"] == 0
+        await create_user_and_conversation(
+            db, monkeypatch, user_uid="other", conversation_uid="other-conversation"
+        )
+        await append(
+            db,
+            "bob-new",
+            body="bob new",
+            payload={"user_uid": "other", "conversation_uid": "other-conversation"},
+        )
+        await asyncio.wait_for(bob_started.wait(), timeout=5)
+        assert await db.connection.fetch_all(select(messages.c.id)) == original
+        alice_release.set()
+        await asyncio.wait_for(alice_task, timeout=5)
+        assert await index_rows(db) == []
+        bob_release.set()
+        await drain(db)
+        assert await index_rows(db) == [
+            {"message_id": original[0]["id"], "embedding": vector(related=False)}
+        ]
+    finally:
+        alice_release.set()
+        bob_release.set()
+        await drain(db)
+
+
+@pytest.fixture
+async def binary_embedding_db(tmp_path, monkeypatch):
+    """Exercise ordinary vector rows and filtering without the sqlite-vec extra."""
+    monkeypatch.setattr(service_module, "SQLITE_EMBEDDING_ENABLE", False)
+    db = ServiceBundle(tmp_path / "binary-vectors.sqlite3")
+    await db.start()
+    try:
+        await create_user_and_conversation(db, monkeypatch)
+        table = create_embedding_table("b" * 64, 2)
+        async with db.connection.transaction() as connection:
+            await connection.run_sync(table.create)
+            await connection.run_sync(
+                lambda sync: sync.connection.dbapi_connection.create_function(
+                    "vec_distance_cosine", 2, lambda _left, _right: 0.0
+                )
+            )
+
+        async def encode(texts, *, query=False):
+            return [vector() for _ in texts]
+
+        async def close():
+            pass
+
+        db.context.embeddings.initialize(
+            SimpleNamespace(table=table, encode=encode, close=close)
+        )
+        yield db
+    finally:
+        await db.stop()
+
+
+@pytest.mark.parametrize("target", ["message", "conversation", "account"])
+async def test_soft_deletion_and_sync_retain_vectors_while_search_hides_them(
+    binary_embedding_db, target
+):
+    db = binary_embedding_db
+    await append(db, "retained-message")
+    await drain(db)
+    before = await index_rows(db)
+    assert len(before) == 1
+    found = await db.context.search_messages_vec({**PAYLOAD, "keyword": "needle"})
+    assert [message.message_uid for message in found["messages"]["messages"]] == [
+        "retained-message"
+    ]
+
+    if target == "message":
+        result = await db.context.delete_messages(
+            {**PAYLOAD, "messages": ["retained-message"]}
+        )
+    else:
+        result = await getattr(db.account, f"delete_{target}")(PAYLOAD)
+    assert result["code"] == 0
+    assert await index_rows(db) == before
+    assert await sync_completed(db) == {"inserted": 0, "deleted": 0}
+    assert await index_rows(db) == before
+    hidden = await db.context.search_messages_vec({**PAYLOAD, "keyword": "needle"})
+    assert hidden["messages"]["messages"] == []
+
+    deletion = (
+        db.account.delete_account if target == "account" else db.account.delete_conversation
+    )
+    assert (await deletion({**PAYLOAD, "forever": True}))["code"] == 0
+    assert await index_rows(db) == []

@@ -6,8 +6,15 @@ import threading
 from contextlib import closing
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy.exc import IntegrityError
 
+from alira.modules.database.src.schema.tables import (
+    compressed_context,
+    conversations,
+    messages,
+    users,
+)
 from alira.modules.database.src.services.database import DatabaseConnection
 from tests.modules.database.service_support import (
     ServiceBundle,
@@ -31,6 +38,8 @@ async def test_lifecycle_helpers_and_transaction_rollback(tmp_path):
             "user_uid",
             "user_name",
             "password",
+            "token_version",
+            "is_deleted",
             "created_at",
         }
         tables = await service.fetch_all(
@@ -79,8 +88,8 @@ async def test_lifecycle_helpers_and_transaction_rollback(tmp_path):
             async with service.transaction() as connection:
                 await connection.execute(
                     text(
-                        "INSERT INTO users (user_uid, user_name) "
-                        "VALUES (:user_uid, :user_name)"
+                        "INSERT INTO users (user_uid, user_name, password) "
+                        "VALUES (:user_uid, :user_name, 'test-only-hash')"
                     ),
                     {
                         "user_uid": "rolled-back",
@@ -104,42 +113,101 @@ async def test_lifecycle_helpers_and_transaction_rollback(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_legacy_users_gain_an_unset_password_without_losing_identity(tmp_path):
-    path = tmp_path / "legacy.sqlite3"
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute(
-            "CREATE TABLE users (id INTEGER PRIMARY KEY, user_uid TEXT NOT NULL UNIQUE, "
-            "user_name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-        )
-        connection.execute(
-            "INSERT INTO users (user_uid, user_name) VALUES ('legacy-id', 'legacy')"
-        )
-        connection.commit()
-    bundles = [ServiceBundle(path), ServiceBundle(path)]
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO users (user_uid, user_name) VALUES ('user-1', 'alice')",
+        "INSERT INTO users (user_uid, user_name, password) VALUES ('user-1', 'alice', NULL)",
+    ],
+)
+async def test_users_require_a_stored_password(tmp_path, statement):
+    service = DatabaseConnection(tmp_path / "accounts.sqlite3")
     try:
-        await asyncio.gather(*(bundle.start() for bundle in bundles))
-        for bundle in bundles:
-            assert (await bundle.account.get_user({"user_name": "legacy"}))[
-                "messages"
-            ] == {
-                "user_uid": "legacy-id",
-                "user_name": "legacy",
-            }
-            assert (
-                await bundle.account.verify_user(
-                    {"user_name": "legacy", "password": "anything"}
-                )
-            )["code"] == 2006
-        rows = await bundles[0].connection.fetch_all(text("SELECT password FROM users"))
-        assert rows == [{"password": None}]
-        await bundles[0].connection.stop()
-        await bundles[0].connection.start()
-        assert (
-            await bundles[0].connection.fetch_all(text("SELECT password FROM users"))
-            == rows
-        )
+        await service.start()
+        with pytest.raises(IntegrityError, match="users.password"):
+            await service.execute(text(statement))
+        assert await service.fetch_all(text("SELECT * FROM users")) == []
     finally:
-        await asyncio.gather(*(bundle.stop() for bundle in bundles))
+        await service.stop()
+
+
+@pytest.mark.parametrize("parent", [users, conversations], ids=["account", "conversation"])
+async def test_message_tables_have_independent_logical_nodes_and_parent_cascades(
+    tmp_path, parent
+):
+    service = DatabaseConnection(tmp_path / "message-topology.sqlite3")
+    await service.start()
+    try:
+        await service.execute(
+            insert(users).values(user_uid="user", user_name="user", password="stored")
+        )
+        await service.execute(
+            insert(conversations).values(user_uid="user", conversation_uid="conversation")
+        )
+        conversation_id = (
+            await service.fetch_all(select(conversations.c.id))
+        )[0]["id"]
+        common = {
+            "user_uid": "user",
+            "conversation_uid": "conversation",
+            "conversation_id": conversation_id,
+            "role": "user",
+            "content": "[]",
+        }
+        await service.execute(
+            insert(messages),
+            [
+                {
+                    **common,
+                    "message_uid": "ordinary",
+                    "node_id": "ordinary",
+                    "parent_id": "-",
+                    "msg_cursor": 1,
+                },
+                {
+                    **common,
+                    "message_uid": "later",
+                    "node_id": "later",
+                    "parent_id": "summary",
+                    "msg_cursor": 3,
+                },
+            ],
+        )
+        await service.execute(
+            insert(compressed_context).values(
+                **common,
+                message_uid="summary",
+                node_id="summary",
+                parent_id="ordinary",
+                msg_cursor=2,
+                name="__COMPRESSOR__",
+            )
+        )
+        tables = await service.fetch_all(
+            text("SELECT name FROM sqlite_master WHERE type = 'table'")
+        )
+        assert "message_nodes" not in {row["name"] for row in tables}
+        for table in (messages, compressed_context):
+            foreign_keys = await service.fetch_all(
+                text(f"PRAGMA foreign_key_list({table.name})")
+            )
+            assert all(key["from"] not in {"node_id", "parent_id"} for key in foreign_keys)
+            columns = await service.fetch_all(text(f"PRAGMA table_info({table.name})"))
+            assert "last_node_id" not in {column["name"] for column in columns}
+
+        # Logical parents can cross tables; deleting either message never
+        # cascades through its node ID into independent messages.
+        await service.execute(
+            delete(messages).where(messages.c.message_uid == "ordinary")
+        )
+        assert len(await service.fetch_all(select(compressed_context))) == 1
+        await service.execute(update(compressed_context).values(is_deleted=1))
+        assert len(await service.fetch_all(select(messages))) == 1
+        await service.execute(delete(parent))
+        assert await service.fetch_all(select(messages)) == []
+        assert await service.fetch_all(select(compressed_context)) == []
+    finally:
+        await service.stop()
 
 
 @pytest.mark.asyncio
@@ -234,8 +302,8 @@ async def test_cancelled_transaction_rolls_back_and_allows_stop_and_restart(
         async with service.connection.transaction() as connection:
             await connection.execute(
                 text(
-                    "INSERT INTO users (user_uid, user_name) "
-                    "VALUES (:user_uid, :user_name)"
+                    "INSERT INTO users (user_uid, user_name, password) "
+                    "VALUES (:user_uid, :user_name, 'test-only-hash')"
                 ),
                 {
                     "user_uid": "cancelled",
@@ -315,8 +383,8 @@ async def test_cancelling_active_sql_keeps_the_in_memory_database(
         task = asyncio.create_task(
             service.connection.execute(
                 text(
-                    "INSERT INTO users (user_uid, user_name) "
-                    "VALUES ('cancelled', slow_sql())"
+                    "INSERT INTO users (user_uid, user_name, password) "
+                    "VALUES ('cancelled', slow_sql(), 'test-only-hash')"
                 )
             )
         )

@@ -11,13 +11,11 @@ from alira.modules.agent.src.shared.model.message import AliraUserMessage
 from alira.modules.database.src.helper.cache_keys import build_conversation_key
 from alira.modules.database.src.services.cache import CacheService
 from alira.modules.database.src.services.context import ContextService
+from alira.modules.database.src.services.context import service as context_module
 
 
 def context_service(cache):
-    context = ContextService(SimpleNamespace(), cache)
-    context._read_compressed_contexts = AsyncMock(
-        return_value={"success": True, "messages": []}
-    )
+    context = ContextService(SimpleNamespace(fetch_all=AsyncMock(return_value=[{"id": 1}])), cache)
     return context
 
 
@@ -171,24 +169,15 @@ async def test_delete_invalidates_messages_only_after_success(payload, code):
     assert cache.get(chain_key) == ["node-1"]
 
 
-async def test_cached_branch_copies_only_selected_records_and_isolates_nested_values(
+async def test_cached_branch_returns_selected_records_and_isolates_nested_values(
     payload, message_row
 ):
-    copied = []
-
-    class TrackedRecord(dict):
-        def __deepcopy__(self, memo):
-            copied.append(self["message_uid"])
-            return deepcopy(dict(self), memo)
-
     rows = [
-        TrackedRecord(
-            message_row(
-                f"n{index}",
-                f"n{index - 1}" if index else "-",
-                index + 1,
-                metadata={"nested": {"value": index}},
-            )
+        message_row(
+            f"n{index}",
+            f"n{index - 1}" if index else "-",
+            index + 1,
+            metadata={"nested": {"value": index}},
         )
         for index in range(200)
     ]
@@ -200,13 +189,40 @@ async def test_cached_branch_copies_only_selected_records_and_isolates_nested_va
     )
 
     assert result["code"] == 0
-    assert copied == ["n0:1", "n1:2", "n2:3"]
     assert len(result["messages"]["messages"]) == 3
     first = result["messages"]["messages"][0]
     first.metadata["nested"]["value"] = "changed"
     first.content[0].origin.value["text"] = "changed origin"
     assert rows[0]["metadata"]["nested"]["value"] == 0
     assert rows[0]["content"][0]["text"] == "n0:1"
+
+
+async def test_projection_keeps_its_input_stable_while_waiting_for_computation(
+    payload, message_row, database_computer, monkeypatch
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def queued_compute(function, *args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await database_computer.compute(function, *args, **kwargs)
+
+    monkeypatch.setattr(
+        context_module, "computer", SimpleNamespace(compute=queued_compute)
+    )
+    rows = [message_row("first", "-", 1)]
+    cache = CacheService()
+    cache.set(build_conversation_key(payload), rows)
+    operation = asyncio.create_task(context_service(cache).list_messages(payload))
+    try:
+        await entered.wait()
+        # A concurrent append extends the shared cache list while this read waits.
+        rows.append(message_row("later", "first", 2))
+    finally:
+        release.set()
+    result = await operation
+    assert [message.node_id for message in result["messages"]["messages"]] == ["first"]
+    assert len(cache.get(build_conversation_key(payload))) == 2
 
 
 async def test_projection_preserves_native_fields_and_cached_values(

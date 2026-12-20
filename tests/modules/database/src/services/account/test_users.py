@@ -70,3 +70,34 @@ async def test_identity_read_failures_use_the_standard_result(
         "success": False,
         "messages": "Internal database service error.",
     }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"user_uid": "user-1"},
+        {"user_uid": "user-1", "user_name": " "},
+        {"user_uid": 1, "user_name": "name"},
+    ],
+)
+async def test_account_rename_rejects_invalid_identifiers(bundle, payload):
+    assert (await bundle.account.update_account(payload))["code"] == 1001
+
+
+async def test_account_rename_reports_missing_accounts_and_name_conflicts(bundle):
+    first = (
+        await bundle.account.create_user({"user_name": "alice", "password": "secret"})
+    )["messages"]
+    await bundle.account.create_user({"user_name": "bob", "password": "secret"})
+    assert (
+        await bundle.account.update_account(
+            {"user_uid": first["user_uid"], "user_name": "bob"}
+        )
+    )["code"] == 2002
+    assert (await bundle.account.get_user(first))["messages"] == first
+    assert (
+        await bundle.account.update_account(
+            {"user_uid": "missing", "user_name": "free"}
+        )
+    )["code"] == 2001

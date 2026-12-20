@@ -24,6 +24,30 @@ from alira.shared.application import config
 from alira.shared.logger import logger
 
 
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def computer_pool():
+    """Share real child processes across tests that explicitly need computation."""
+    from alira.shared.computer import Computer
+
+    instance = Computer._new_for_tests()
+    try:
+        await instance.start()
+        yield instance
+    finally:
+        await instance.stop()
+
+
+@pytest.fixture
+def database_computer(computer_pool, monkeypatch):
+    """Use the isolated calculation pool for database services and integrations."""
+    for name in ("account", "context", "files"):
+        module = importlib.import_module(
+            f"alira.modules.database.src.services.{name}.service"
+        )
+        monkeypatch.setattr(module, "computer", computer_pool)
+    return computer_pool
+
+
 @pytest.fixture(scope="session", autouse=True)
 def runtime_log_directory(tmp_path_factory):
     """Keep process-global diagnostic output out of the user's data directory."""

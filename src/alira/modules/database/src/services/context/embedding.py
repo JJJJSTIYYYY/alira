@@ -4,7 +4,7 @@ import asyncio
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import LargeBinary, bindparam, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.sql import Select
 
@@ -12,6 +12,7 @@ from alira.modules.database.src.helper.message_embedding import (
     MessageEmbedding,
 )
 from alira.modules.database.src.helper.sqlite import database_io
+from alira.modules.database.src.helper.visibility import active_conversation
 from alira.modules.database.src.schema.tables import messages
 from alira.modules.database.src.services.database import DatabaseConnection
 from alira.modules.database.src.utils.errors import (
@@ -40,7 +41,7 @@ class _MessageEmbeddings:
         self._sync_status = None
 
     async def drain(self) -> None:
-        """Finish committed indexing and reconciliation before engine disposal."""
+        """Finish committed indexing and backfill work before engine disposal."""
         try:
             if self._sync_task is not None:
                 await database_io(self._sync_task)
@@ -72,8 +73,9 @@ class _MessageEmbeddings:
 
     def _unindexed_messages(self) -> Select:
         table = self.model.table
-        return select(messages.c.id, messages.c.content).where(
+        return select(messages.c.id, messages.c.message_uid, messages.c.content).where(
             messages.c.is_deleted == 0,
+            active_conversation(messages.c.conversation_uid),
             messages.c.role.in_(["user", "assistant"]),
             ~select(table.c.message_id)
             .where(table.c.message_id == messages.c.id)
@@ -87,17 +89,29 @@ class _MessageEmbeddings:
                 block["text"] for block in row["content"] if block["type"] == "text"
             )
             if body.strip():
-                bodies.append((row["id"], body))
+                bodies.append((row["id"], row["message_uid"], body))
         if not bodies:
             return 0
-        vectors = await self.model.encode([body for _, body in bodies])
+        vectors = await self.model.encode([body for _, _, body in bodies])
+        # Encoding yields to account/message deletion. Insert only if the same
+        # visible message still exists; SQLite may reuse a deleted numeric ID.
         return await self.connection.execute(
-            sqlite_insert(self.model.table).on_conflict_do_nothing(
-                index_elements=["message_id"]
-            ),
+            sqlite_insert(self.model.table)
+            .from_select(
+                ["message_id", "embedding"],
+                select(messages.c.id, bindparam("vector", type_=LargeBinary)).where(
+                    messages.c.id == bindparam("source_id"),
+                    messages.c.message_uid == bindparam("source_uid"),
+                    messages.c.is_deleted == 0,
+                    active_conversation(messages.c.conversation_uid),
+                ),
+            )
+            .on_conflict_do_nothing(index_elements=["message_id"]),
             [
-                {"message_id": message_id, "embedding": vector}
-                for (message_id, _), vector in zip(bodies, vectors, strict=True)
+                {"source_id": message_id, "source_uid": message_uid, "vector": vector}
+                for (message_id, message_uid, _), vector in zip(
+                    bodies, vectors, strict=True
+                )
             ],
         )
 
@@ -109,7 +123,7 @@ class _MessageEmbeddings:
         await self._embed_message_rows(rows)
 
     async def sync_messages_embedding(self, payload: dict | None = None) -> dict:
-        """Submit a background reconciliation of the current model's index.
+        """Backfill missing visible messages in the current model's index.
 
         Args:
             payload: Optional unused dictionary; pass ``{}`` through the store
@@ -122,6 +136,8 @@ class _MessageEmbeddings:
                 Caller cancellation does not cancel the submitted task. Use
                 ``get_messages_embedding_sync_status`` to query its progress.
                 After completion or failure, another call starts a new task.
+                Soft-deleted records retain existing vectors; physical deletion
+                removes vectors only through the message foreign key.
             Disabled embedding: ``{"success": True, "code": 2004,
             "messages": "Message embedding is disabled."}``, returned directly.
             Unexpected exceptions use success=False and a standard error code
@@ -160,7 +176,8 @@ class _MessageEmbeddings:
         Returns:
             Success: ``{"success": True, "code": 0, "messages": status}``. Status contains
                 ``task_id``, ``status`` (running/completed/failed), ``inserted``
-                and ``deleted`` committed record counts, and nullable ``error``.
+                committed record count, ``deleted`` (always zero because sync
+                retains existing vectors), and nullable ``error``.
                 Only the most recent task is retained; restarting the service
                 clears this in-memory status.
             Missing or mismatched task: ``{"success": True, "code": 2005,
@@ -178,19 +195,9 @@ class _MessageEmbeddings:
         return {"success": True, "messages": dict(status)}
 
     async def _sync_messages_embedding(self, status: dict[str, Any]) -> None:
-        """Reconcile missing and stale vectors, recording committed progress."""
+        """Backfill visible missing vectors, recording committed progress."""
         try:
             await self._wait_for_embedding_tasks()
-            table = self.model.table
-            status["deleted"] = await self.connection.execute(
-                delete(table).where(
-                    ~select(messages.c.id)
-                    .where(
-                        messages.c.id == table.c.message_id, messages.c.is_deleted == 0
-                    )
-                    .exists()
-                )
-            )
             last_id = 0
             while rows := await self.connection.fetch_all(
                 self._unindexed_messages()

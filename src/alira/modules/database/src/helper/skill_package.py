@@ -8,24 +8,35 @@ import yaml
 
 
 def inspect_skill_package(package_path: Path) -> dict:
-    """Validate SKILL.md and collect archive metadata."""
-    with zipfile.ZipFile(package_path, "r") as zip_file:
-        skill_md_path = next(
-            (name for name in zip_file.namelist() if Path(name).name == "SKILL.md"),
-            None,
-        )
-        if not skill_md_path:
-            raise ValueError("SKILL.md is missing")
-        skill_md = zip_file.read(skill_md_path).decode("utf-8")
+    """Validate SKILL.md and collect metadata for an already stored ZIP archive.
+
+    Invalid archive content, UTF-8, frontmatter or metadata raises ValueError.
+    Filesystem errors propagate as OSError; callers must not treat computation
+    service failures as invalid package content.
+    """
+    try:
+        with zipfile.ZipFile(package_path, "r") as zip_file:
+            skill_md_path = next(
+                (name for name in zip_file.namelist() if Path(name).name == "SKILL.md"),
+                None,
+            )
+            if not skill_md_path:
+                raise ValueError("SKILL.md is missing")
+            skill_md = zip_file.read(skill_md_path).decode("utf-8")
+    except (zipfile.BadZipFile, RuntimeError) as error:
+        raise ValueError(f"Cannot read skill archive: {error}") from error
 
     if not skill_md.startswith("---"):
         raise ValueError("SKILL.md is missing YAML frontmatter")
     parts = skill_md.split("---", 2)
     if len(parts) < 3:
         raise ValueError("Invalid SKILL.md YAML frontmatter format")
-    metadata = yaml.safe_load(parts[1]) or {}
+    try:
+        metadata = yaml.safe_load(parts[1]) or {}
+    except yaml.YAMLError as error:
+        raise ValueError("Invalid SKILL.md YAML frontmatter") from error
     if not isinstance(metadata, dict):
-        raise TypeError("SKILL.md YAML frontmatter must be an object")
+        raise ValueError("SKILL.md YAML frontmatter must be an object")
 
     missing_fields = [
         name for name in ("name", "description") if not metadata.get(name)

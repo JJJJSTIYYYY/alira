@@ -23,8 +23,9 @@ users = Table(
     Column("id", Integer, primary_key=True),
     Column("user_uid", Text, nullable=False, unique=True),
     Column("user_name", Text, nullable=False, unique=True),
-    # NULL preserves pre-password accounts without granting passwordless login.
-    Column("password", Text, nullable=True),
+    Column("password", Text, nullable=False),
+    Column("token_version", Integer, nullable=False, server_default=text("0")),
+    Column("is_deleted", Integer, nullable=False, server_default=text("0")),
     Column(
         "created_at", Text, nullable=False, server_default=text("CURRENT_TIMESTAMP")
     ),
@@ -56,19 +57,6 @@ conversations = Table(
     ),
     Column("work_space", Text),
     UniqueConstraint("user_uid", "conversation_uid"),
-)
-
-message_nodes = Table(
-    "message_nodes",
-    metadata,
-    Column(
-        "conversation_id",
-        Integer,
-        ForeignKey("conversations.id", ondelete="CASCADE"),
-        primary_key=True,
-    ),
-    Column("node_id", String(38), primary_key=True),
-    sqlite_with_rowid=False,
 )
 
 
@@ -143,11 +131,6 @@ messages = Table(
     "messages",
     metadata,
     *_message_columns(),
-    ForeignKeyConstraint(
-        ["conversation_id", "node_id"],
-        ["message_nodes.conversation_id", "message_nodes.node_id"],
-        ondelete="CASCADE",
-    ),
     CheckConstraint("name IS NULL OR name != '__COMPRESSOR__'"),
 )
 
@@ -155,12 +138,6 @@ compressed_context = Table(
     "compressed_context",
     metadata,
     *_message_columns(),
-    Column("last_node_id", String(38), nullable=False),
-    ForeignKeyConstraint(
-        ["conversation_id", "last_node_id"],
-        ["message_nodes.conversation_id", "message_nodes.node_id"],
-        ondelete="CASCADE",
-    ),
     CheckConstraint("role = 'user' AND name = '__COMPRESSOR__' AND name IS NOT NULL"),
 )
 
@@ -218,18 +195,8 @@ cron_task = Table(
     metadata,
     Column("id", Integer, primary_key=True),
     Column("task_id", Text, nullable=False, unique=True),
-    Column(
-        "user_uid",
-        Text,
-        ForeignKey("users.user_uid", ondelete="CASCADE"),
-        nullable=False,
-    ),
-    Column(
-        "conversation_uid",
-        Text,
-        ForeignKey("conversations.conversation_uid", ondelete="CASCADE"),
-        nullable=False,
-    ),
+    Column("user_uid", Text, nullable=False),
+    Column("conversation_uid", Text, nullable=False),
     Column("platform", Text, nullable=False, server_default=text("'default'")),
     Column("name", Text, nullable=False),
     Column("prompt", Text),
@@ -256,6 +223,11 @@ cron_task = Table(
         "updated_at", Text, nullable=False, server_default=text("CURRENT_TIMESTAMP")
     ),
     Column("is_deleted", Integer, nullable=False, server_default=text("0")),
+    ForeignKeyConstraint(
+        ["user_uid", "conversation_uid"],
+        ["conversations.user_uid", "conversations.conversation_uid"],
+        ondelete="CASCADE",
+    ),
 )
 
 Index(
@@ -276,17 +248,16 @@ Index(
     conversations.c.is_deleted,
 )
 Index(
-    "idx_compressed_context_chain",
+    "idx_compressed_context_user_conversation_cursor",
     compressed_context.c.user_uid,
     compressed_context.c.conversation_uid,
-    compressed_context.c.last_node_id,
     compressed_context.c.msg_cursor,
-    sqlite_where=compressed_context.c.is_deleted == 0,
 )
 Index(
-    "idx_compressed_context_anchor",
-    compressed_context.c.conversation_id,
-    compressed_context.c.last_node_id,
+    "idx_compressed_context_user_conversation_node",
+    compressed_context.c.user_uid,
+    compressed_context.c.conversation_uid,
+    compressed_context.c.node_id,
 )
 Index(
     "idx_messages_user_conversation_cursor",
@@ -298,11 +269,6 @@ Index(
     "idx_messages_user_conversation_node",
     messages.c.user_uid,
     messages.c.conversation_uid,
-    messages.c.node_id,
-)
-Index(
-    "idx_messages_conversation_node",
-    messages.c.conversation_id,
     messages.c.node_id,
 )
 Index(
@@ -330,7 +296,6 @@ __all__ = [
     "cron_task",
     "llm_provider",
     "mcp_server",
-    "message_nodes",
     "messages",
     "metadata",
     "users",

@@ -60,7 +60,8 @@ class DatabaseHost:
         The request supplies user_uid, conversation_uid and previous_response_id.
         None selects the latest branch; "-" reuses the cached branch when present.
         platform is an agent identity field, not a storage partition. Messages
-        include summaries at their anchors; an empty history is valid.
+        include ordinary and compressed nodes in the same selected branch;
+        an empty history is valid.
 
         A nonzero store code raises StoreError. Errors and cancellation propagate
         through Apixis without assigning a successful response. Waiting callers'
@@ -83,9 +84,10 @@ class DatabaseHost:
 
         User and conversation IDs come from the request. Messages must already
         carry node/parent IDs; they are borrowed without modification. Messages
-        named __COMPRESSOR__ are stored separately, using parent_id as the last
-        ordinary node of their compressed prefix. platform does not partition
-        storage. An empty delta returns a saved count of zero.
+        are passed to the common append entrypoint, which routes their storage
+        table by name. Compressed messages are independent branch nodes using
+        the same node/parent fields. platform does not partition storage. An
+        empty delta returns a saved count of zero.
 
         Each message commits independently. A nonzero store code raises StoreError;
         earlier writes remain committed. Cancellation propagates, and an executing
@@ -95,16 +97,14 @@ class DatabaseHost:
         user_uid, conversation_uid = request.user_uid, request.conversation_uid
         messages = request.messages
         for message in messages:
-            action = "context.append_message"
-            payload = {
-                "user_uid": user_uid,
-                "conversation_uid": conversation_uid,
-                "message": message,
-            }
-            if message.name == "__COMPRESSOR__":
-                action = "context.create_compressed_context"
-                payload["last_node_id"] = message.parent_id
-            await self._execute(action, payload)
+            await self._execute(
+                "context.append_message",
+                {
+                    "user_uid": user_uid,
+                    "conversation_uid": conversation_uid,
+                    "message": message,
+                },
+            )
         set_result(event, ContextSaveMessagesResponse(len(messages)))
 
     @bus.handles(DATABASE_QUERY, module="*", background=False)

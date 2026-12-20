@@ -3,6 +3,11 @@
 from urllib.parse import quote
 
 
+def build_user_cache_prefix(user_uid: str, prefix: str = "memo") -> str:
+    """Select one account's conversation entries within a cache namespace."""
+    return f"{prefix}:{user_uid}:"
+
+
 def build_conversation_key(payload: dict, prefix: str = "memo") -> str:
     """Build ``prefix:user_uid:conversation_uid``; both identifiers are required."""
     user_uid = payload.get("user_uid")
