@@ -1,5 +1,6 @@
 """LLM providers and MCP server configuration with read-through caching."""
 
+from collections.abc import Callable
 from copy import deepcopy
 from operator import itemgetter
 from uuid import uuid4
@@ -21,6 +22,7 @@ from alira.modules.database.src.services.base import query, service
 from alira.modules.database.src.services.cache import CacheService
 from alira.modules.database.src.services.database import DatabaseConnection
 from alira.modules.database.src.utils.serialization import (
+    decode_provider_row,
     encode_json,
     encode_optional_json,
 )
@@ -57,6 +59,7 @@ class IntegrationService:
         cache_group: str,
         cache_key: str,
         json_fields: tuple[str, ...] = (),
+        row_decoder: Callable[[dict], dict] | None = None,
     ) -> list[dict]:
         """Read a disposable snapshot, populating only successful database reads."""
         key = build_resource_key({"cache_group": cache_group, "cache_key": cache_key})
@@ -64,7 +67,9 @@ class IntegrationService:
         if cached is not None:
             return deepcopy(cached)
         with self.cache.optimistic(key) as unchanged:
-            rows = await self.connection.fetch_all(statement, json_fields=json_fields)
+            rows = await self.connection.fetch_all(
+                statement, json_fields=json_fields, row_decoder=row_decoder
+            )
             if unchanged():
                 self.cache.set(key, deepcopy(rows), STATIC_CACHE_DEFAULT_EXPIRE_SECONDS)
         return rows
@@ -133,11 +138,12 @@ class IntegrationService:
         """Create a provider and invalidate its list and item caches.
 
         Args:
-            payload: Required ``provider_name``,
-                ``endpoint`` and JSON-serializable ``model_list`` (normally a list).
-                ``type`` defaults to ``"openai"`` when absent or falsey and is
-                lowercased; the schema permits ``openai`` and ``anthropic``.
-                ``description`` defaults to ``None``. Generates a fresh provider_id.
+            payload: Required ``provider_name`` and a my-llm ``ProviderProfile``
+                instance as ``profile``. Optional ``description`` defaults to None.
+                Calls profile.to_dict() and stores the complete JSON object,
+                including nested models and parameter declarations. Profile
+                values must be JSON-serializable after export.
+                Generates a fresh provider_id without mutating the payload.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {"provider_id": provider_id}}``.
@@ -150,9 +156,7 @@ class IntegrationService:
             insert(llm_provider).values(
                 provider_id=provider_id,
                 provider_name=payload["provider_name"],
-                type=(payload.get("type", "openai") or "openai").lower(),
-                endpoint=payload["endpoint"],
-                model_list=encode_json(payload["model_list"]),
+                profile=encode_json(payload["profile"].to_dict()),
                 description=payload.get("description"),
             )
         )
@@ -169,9 +173,11 @@ class IntegrationService:
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": rows}``, possibly empty.
-                Rows have ``provider_id``, ``provider_name``, ``type``, ``endpoint``,
-                decoded ``model_list``, nullable ``description`` and string
-                ``created_at``.
+                Rows have ``provider_id``, ``provider_name``, a ``ProviderProfile``
+                instance as ``profile``, nullable ``description`` and string
+                ``created_at``. Profiles are reconstructed using from_dict()
+                before caching; returned profiles and nested models are
+                independently mutable, including on cache hits.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
@@ -182,7 +188,7 @@ class IntegrationService:
             .order_by(llm_provider.c.created_at.desc()),
             cache_group="providers:list",
             cache_key="all",
-            json_fields=("model_list",),
+            row_decoder=decode_provider_row,
         )
         return {"success": True, "messages": rows}
 
@@ -195,7 +201,7 @@ class IntegrationService:
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": rows}``, with zero or one row
-                shaped as in ``list_llm_providers``; ``model_list`` is decoded.
+                shaped as in ``list_llm_providers``, including a ProviderProfile.
             Failure: ``{"success": False, "code": int, "messages": str}``
                 using the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
@@ -209,7 +215,7 @@ class IntegrationService:
             .limit(1),
             cache_group="providers:item",
             cache_key=payload["provider_id"],
-            json_fields=("model_list",),
+            row_decoder=decode_provider_row,
         )
         return {"success": True, "messages": rows}
 
@@ -219,11 +225,14 @@ class IntegrationService:
 
         Args:
             payload: Required ``provider_id``. Optional
-                ``provider_name``, ``type``, ``endpoint``, ``model_list``,
-                ``description``; absent or ``None`` values
-                leave fields unchanged. String ``type`` is lowercased. A list
-                ``model_list`` is encoded as a native JSON value. Deletion is
-                available only through delete_llm_provider; is_deleted is ignored.
+                ``provider_name``, ``description`` and a ``ProviderProfile`` as
+                ``profile``. Missing or None values leave their fields unchanged.
+                Calls to_dict() on a supplied profile and replaces the complete
+                saved configuration. Use ProviderProfile() to clear declarations.
+                The committed row is reconstructed using from_dict() before
+                refreshing existing cache entries.
+                Deletion is available only through delete_llm_provider;
+                is_deleted is ignored.
 
         Returns:
             Success: ``{"success": True, "code": 0, "messages": {}}``, even if no
@@ -232,10 +241,7 @@ class IntegrationService:
                 using the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
         """
-        provider_type = payload.get("type")
-        if isinstance(provider_type, str):
-            provider_type = provider_type.lower()
-        model_list = encode_optional_json(payload.get("model_list"))
+        profile = payload.get("profile")
         rows = await self.connection.fetch_all(
             update(llm_provider)
             .where(
@@ -246,17 +252,16 @@ class IntegrationService:
                 provider_name=func.coalesce(
                     payload.get("provider_name"), llm_provider.c.provider_name
                 ),
-                type=func.coalesce(provider_type, llm_provider.c.type),
-                endpoint=func.coalesce(
-                    payload.get("endpoint"), llm_provider.c.endpoint
+                profile=func.coalesce(
+                    encode_json(profile.to_dict()) if profile is not None else None,
+                    llm_provider.c.profile,
                 ),
-                model_list=func.coalesce(model_list, llm_provider.c.model_list),
                 description=func.coalesce(
                     payload.get("description"), llm_provider.c.description
                 ),
             )
             .returning(*PROVIDER_COLUMNS),
-            json_fields=("model_list",),
+            row_decoder=decode_provider_row,
         )
         if rows:
             row = rows[0]

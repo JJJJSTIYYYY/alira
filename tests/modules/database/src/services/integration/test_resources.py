@@ -7,10 +7,12 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
-from sqlalchemy import update
+from my_llm import Attribute, Config, ModelProfile, ProviderProfile
+from sqlalchemy import insert, text, update
+from sqlalchemy.exc import IntegrityError
 
 from alira.modules.database.src.helper.cache_keys import build_resource_key
-from alira.modules.database.src.schema.tables import mcp_server
+from alira.modules.database.src.schema.tables import llm_provider, mcp_server
 from alira.modules.database.src.services.cache import CacheService
 from alira.modules.database.src.services.integration import IntegrationService
 from tests.modules.database.service_support import ServiceBundle
@@ -18,13 +20,25 @@ from tests.modules.database.service_support import ServiceBundle
 
 @pytest.fixture(
     params=[
-        ("list_llm_providers", {}, "providers:list", "all", [{"model_list": ["m1"]}]),
+        (
+            "list_llm_providers",
+            {},
+            "providers:list",
+            "all",
+            [
+                {
+                    "profile": ProviderProfile(
+                        extra_body=Config(default_value={"items": ["m1"]})
+                    )
+                }
+            ],
+        ),
         (
             "get_llm_provider",
             {"provider_id": "p1"},
             "providers:item",
             "p1",
-            [{"model_list": []}],
+            [{"profile": ProviderProfile()}],
         ),
         ("list_mcp_servers", {}, "mcp", "all", [{"config": {"args": ["one"]}}]),
         ("list_enabled_mcp_servers", {}, "mcp", "enabled", [{"config": ["native"]}]),
@@ -82,8 +96,9 @@ async def test_read_failures_are_never_cached(resource_reader):
             "providers:list",
             {
                 "provider_name": "demo",
-                "endpoint": "https://example.test",
-                "model_list": ["m1"],
+                "profile": ProviderProfile(
+                    protocol=Config(default_value="openai_chat")
+                ),
             },
         ),
         (
@@ -181,12 +196,90 @@ async def resources(tmp_path):
         await db.stop()
 
 
+async def test_provider_reads_return_independent_profiles_after_restart(resources):
+    db = resources
+    profile = ProviderProfile(
+        provider=Attribute(default_value="custom-provider"),
+        base_url=Config(default_value="https://example.test"),
+        models=Attribute(
+            default_value=[ModelProfile(model=Attribute(default_value="custom-model"))]
+        ),
+    )
+    original = deepcopy(profile)
+    created = await db.integration.create_llm_provider(
+        {"provider_name": "Custom", "profile": profile}
+    )
+    assert created["code"] == 0
+    assert profile == original
+    target = created["messages"]
+    row = (await db.integration.get_llm_provider(target))["messages"][0]
+    assert isinstance(row["profile"], ProviderProfile)
+    assert row["profile"] == original
+    profile.models.default_value.clear()
+    row["profile"].models.default_value[0].model.default_value = "result mutation"
+    assert (await db.integration.get_llm_provider(target))["messages"][0][
+        "profile"
+    ] == original
+    listing = (await db.integration.list_llm_providers({}))["messages"]
+    assert listing[0]["profile"] == original
+    listing[0]["profile"].models.default_value.clear()
+    assert (await db.integration.list_llm_providers({}))["messages"][0][
+        "profile"
+    ] == original
+    await db.stop()
+    await db.start()
+    assert (await db.integration.get_llm_provider(target))["messages"][0][
+        "profile"
+    ] == original
+    assert (
+        await db.integration.update_llm_provider(
+            {**target, "profile": ProviderProfile()}
+        )
+    )["code"] == 0
+    assert (await db.integration.get_llm_provider(target))["messages"][0][
+        "profile"
+    ] == ProviderProfile()
+
+
+async def test_provider_requires_a_json_object_and_accepts_an_empty_profile(resources):
+    db = resources
+    created = await db.integration.create_llm_provider(
+        {"provider_name": "Unconfigured", "profile": ProviderProfile()}
+    )
+    assert created["code"] == 0
+    row = (await db.integration.get_llm_provider(created["messages"]))["messages"][0]
+    assert row["profile"] == ProviderProfile()
+    columns = await db.connection.fetch_all(text("PRAGMA table_info(llm_provider)"))
+    assert {column["name"] for column in columns} == {
+        "id",
+        "provider_id",
+        "provider_name",
+        "profile",
+        "description",
+        "created_at",
+        "is_deleted",
+    }
+    for invalid in ("{", "[]", '"text"', "null"):
+        with pytest.raises(IntegrityError):
+            await db.connection.execute(
+                insert(llm_provider).values(
+                    provider_id="invalid-json", provider_name="Invalid", profile=invalid
+                )
+            )
+    assert (await db.integration.list_llm_providers({}))["messages"] == [row]
+
+
 async def test_provider_updates_keep_warm_snapshots_and_cannot_delete_or_restore(
     resources, monkeypatch
 ):
     db = resources
     created = await db.integration.create_llm_provider(
-        {"provider_name": "before", "endpoint": "https://example.test", "model_list": ["old"]}
+        {
+            "provider_name": "before",
+            "profile": ProviderProfile(
+                extra_body=Config(default_value={"items": ["old"]})
+            ),
+        }
     )
     target = created["messages"]
     await db.integration.list_llm_providers({})
@@ -196,21 +289,24 @@ async def test_provider_updates_keep_warm_snapshots_and_cannot_delete_or_restore
     request = {
         **target,
         "provider_name": "after",
-        "model_list": {"models": ["new"]},
+        "profile": ProviderProfile(extra_body=Config(default_value={"items": ["new"]})),
         "is_deleted": True,
     }
     assert (await db.integration.update_llm_provider(request))["code"] == 0
-    request["model_list"]["models"].append("caller mutation")
+    request["profile"].extra_body.default_value["items"].append("caller mutation")
     listing = (await db.integration.list_llm_providers({}))["messages"]
     item = (await db.integration.get_llm_provider(target))["messages"]
     assert reader.await_count == 1
     assert item == listing
     assert item[0]["provider_name"] == "after"
-    assert item[0]["model_list"] == {"models": ["new"]}
-    item[0]["model_list"]["models"].append("result mutation")
+    assert isinstance(item[0]["profile"], ProviderProfile)
+    assert item[0]["profile"].extra_body.default_value == {"items": ["new"]}
+    item[0]["profile"].extra_body.default_value["items"].append("result mutation")
     assert (await db.integration.list_llm_providers({}))["messages"] == listing
     assert (await db.integration.delete_llm_provider(target))["code"] == 0
-    assert (await db.integration.update_llm_provider({**target, "is_deleted": False}))["code"] == 0
+    assert (await db.integration.update_llm_provider({**target, "is_deleted": False}))[
+        "code"
+    ] == 0
     assert (await db.integration.get_llm_provider(target))["messages"] == []
 
 
@@ -255,7 +351,9 @@ async def test_mcp_updates_preserve_cached_order_and_enabled_membership(
     assert [row["mcp_id"] for row in listing] == list(reversed(ids))
     assert [row["mcp_id"] for row in enabled] == [ids[0], ids[2]]
     assert listing[1]["config"] == {"args": ["updated"]}
-    assert (await db.integration.update_mcp_server({**target, "enabled": True}))["code"] == 0
+    assert (await db.integration.update_mcp_server({**target, "enabled": True}))[
+        "code"
+    ] == 0
     enabled = (await db.integration.list_enabled_mcp_servers({}))["messages"]
     assert [row["mcp_id"] for row in enabled] == ids
     assert enabled[1]["config"] == {"args": ["updated"]}
@@ -264,14 +362,16 @@ async def test_mcp_updates_preserve_cached_order_and_enabled_membership(
         "args": ["updated"]
     }
     assert (await db.integration.delete_mcp_server(target))["code"] == 0
-    assert (await db.integration.update_mcp_server({**target, "is_deleted": False}))["code"] == 0
+    assert (await db.integration.update_mcp_server({**target, "is_deleted": False}))[
+        "code"
+    ] == 0
     assert len((await db.integration.list_mcp_servers({}))["messages"]) == 2
 
 
 async def test_updates_do_not_populate_cold_resource_caches(resources):
     db = resources
     provider = await db.integration.create_llm_provider(
-        {"provider_name": "provider", "endpoint": "x", "model_list": []}
+        {"provider_name": "provider", "profile": ProviderProfile()}
     )
     mcp = await db.integration.create_mcp_server(
         {"mcp_name": "server", "transport": "stdio", "endpoint": None}
@@ -289,10 +389,12 @@ async def test_updates_do_not_populate_cold_resource_caches(resources):
     assert len(db.cache) == 0
 
 
-async def test_old_resource_read_cannot_overwrite_a_committed_update(resources, monkeypatch):
+async def test_old_resource_read_cannot_overwrite_a_committed_update(
+    resources, monkeypatch
+):
     db = resources
     created = await db.integration.create_llm_provider(
-        {"provider_name": "old", "endpoint": "x", "model_list": []}
+        {"provider_name": "old", "profile": ProviderProfile()}
     )
     entered, release = asyncio.Event(), asyncio.Event()
     fetch_all = db.connection.fetch_all

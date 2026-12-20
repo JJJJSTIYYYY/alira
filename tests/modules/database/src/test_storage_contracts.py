@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from my_llm import Attribute, Config, ModelProfile, ProviderProfile
 from sqlalchemy import text
 
 from alira.modules.agent.src.shared.model.message import (
@@ -337,10 +338,16 @@ async def test_compressed_context(db, monkeypatch):
             {
                 "provider_id": "provider-1",
                 "provider_name": "Primary",
-                "endpoint": "https://example.test/v1",
-                "model_list": ["null", "[]"],
+                "profile": ProviderProfile(
+                    models=Attribute(
+                        default_value=[
+                            ModelProfile(model=Attribute(default_value="null")),
+                            ModelProfile(model=Attribute(default_value="[]")),
+                        ]
+                    )
+                ),
             },
-            "model_list",
+            "profile",
         ),
         (
             "integration",
@@ -386,7 +393,10 @@ async def test_json_reads_survive_restart_and_do_not_share_state(
     assert result["success"]
     value = result["messages"][0][json_field]
     assert value == payload[json_field]
-    value.clear()
+    if isinstance(value, ProviderProfile):
+        value.models.default_value.clear()
+    else:
+        value.clear()
 
     await db.stop()
     await db.start()
@@ -434,39 +444,45 @@ async def test_provider_mcp_and_cron_crud(db, monkeypatch):
         {
             "provider_id": "provider-1",
             "provider_name": "Primary",
-            "type": "OPENAI",
-            "endpoint": "https://example.test/v1",
-            "model_list": ["model-a"],
+            "profile": ProviderProfile(
+                protocol=Config(default_value="openai_chat"),
+                base_url=Config(default_value="https://example.test/v1"),
+                models=Attribute(
+                    default_value=[
+                        ModelProfile(model=Attribute(default_value="model-a"))
+                    ]
+                ),
+            ),
             "description": "initial",
         }
     ) == {"code": 0, "success": True, "messages": {"provider_id": "provider-1"}}
     provider = (await db.integration.get_llm_provider({"provider_id": "provider-1"}))[
         "messages"
     ][0]
-    assert provider["type"] == "openai"
-    assert provider["model_list"] == ["model-a"]
+    assert isinstance(provider["profile"], ProviderProfile)
+    assert provider["profile"].protocol.default_value == "openai_chat"
+    assert provider["profile"].list_models()[0].model.default_value == "model-a"
     assert (await db.integration.list_llm_providers({}))["messages"] == [provider]
     assert await db.integration.update_llm_provider(
         {
             "provider_id": "provider-1",
             "provider_name": "Updated",
-            "type": "ANTHROPIC",
-            "model_list": ["claude"],
+            "profile": ProviderProfile(protocol=Config(default_value="anthropic")),
         }
     ) == {"code": 0, "success": True, "messages": {}}
     provider = (await db.integration.get_llm_provider({"provider_id": "provider-1"}))[
         "messages"
     ][0]
     assert provider["provider_name"] == "Updated"
-    assert provider["type"] == "anthropic"
-    assert provider["model_list"] == ["claude"]
+    assert provider["profile"] == ProviderProfile(
+        protocol=Config(default_value="anthropic")
+    )
     assert (
         await db.integration.create_llm_provider(
             {
                 "provider_id": "provider-1",
                 "provider_name": "duplicate",
-                "endpoint": "x",
-                "model_list": [],
+                "profile": ProviderProfile(),
             }
         )
     )["success"] is False
@@ -571,11 +587,10 @@ async def test_json_values_keep_their_type_across_create_and_update(
             db.integration.create_llm_provider,
             db.integration.update_llm_provider,
             db.integration.get_llm_provider,
-            "model_list",
+            "profile",
             {
                 "provider_id": "json-provider",
                 "provider_name": "JSON",
-                "endpoint": "https://example.test",
             },
         ),
         "mcp": (
@@ -605,6 +620,8 @@ async def test_json_values_keep_their_type_across_create_and_update(
         ),
     }
     create, update, read, field, payload = operations[resource]
+    if resource == "provider":
+        value = ProviderProfile(extra_body=Config(default_value={"nested": value}))
     created = await create({**payload, field: value})
     assert created["code"] == 0
     payload = {**payload, **created["messages"]}

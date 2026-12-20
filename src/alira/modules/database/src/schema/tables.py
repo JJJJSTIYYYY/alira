@@ -148,15 +148,10 @@ llm_provider = Table(
     Column("provider_id", Text, nullable=False, unique=True),
     Column("provider_name", Text, nullable=False),
     Column(
-        "type",
+        "profile",
         Text,
-        CheckConstraint("type IN ('openai', 'anthropic')"),
+        CheckConstraint("json_valid(profile) AND json_type(profile) = 'object'"),
         nullable=False,
-        server_default=text("'openai'"),
-    ),
-    Column("endpoint", Text, nullable=False),
-    Column(
-        "model_list", Text, CheckConstraint("json_valid(model_list)"), nullable=False
     ),
     Column("description", Text),
     Column(

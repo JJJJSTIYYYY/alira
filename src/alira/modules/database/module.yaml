@@ -5,7 +5,7 @@ required_modules: []
 required_kernel: '>=3.0.0'
 requirements:
 - aiosqlite>=0.21.0
-- my-llm-py>=2.3.5
+- my-llm-py>=2.4.0
 - pydantic>=2.12
 - sqlalchemy[asyncio]>=2.0.44,<3
 - PyJWT>=2.10.1,<3

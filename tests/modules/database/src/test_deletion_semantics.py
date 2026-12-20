@@ -1,6 +1,7 @@
 """Soft deletion, explicit physical cascades and non-revoking account renames."""
 
 import pytest
+from my_llm import ProviderProfile
 from sqlalchemy import select
 
 from alira.modules.agent.src.shared.model.message import (
@@ -76,8 +77,7 @@ async def records(tmp_path, monkeypatch):
         provider = await db.integration.create_llm_provider(
             {
                 "provider_name": "provider",
-                "endpoint": "https://unused.invalid",
-                "model_list": ["model"],
+                "profile": ProviderProfile(),
             }
         )
         mcp = await db.integration.create_mcp_server(

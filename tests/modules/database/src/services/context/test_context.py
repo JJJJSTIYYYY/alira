@@ -246,8 +246,8 @@ async def test_projection_preserves_native_fields_and_cached_values(
     cache = CacheService()
     cache.set(build_conversation_key(payload), rows)
 
-    result = await context_service(cache).list_user_face_messages(
-        {**payload, "current_node_id": "node-a"}
+    result = await context_service(cache).list_messages(
+        {**payload, "current_node_id": "node-c"}
     )
 
     messages = result["messages"]["messages"]
@@ -256,23 +256,14 @@ async def test_projection_preserves_native_fields_and_cached_values(
     assert messages[0].extensions == {"source": "json"}
     assert messages[1].content[0].text == "null"
     assert messages[1].item.id == "item-1"
-    assert result["messages"]["branches"]["-"] == [
-        {"node_id": "node-a", "cursor": 1},
-        {"node_id": "node-b", "cursor": 2},
-    ]
+    assert result["messages"]["branches"] == {}
     assert rows == original
 
 
-@pytest.mark.parametrize(
-    ("method", "expected_nodes"),
-    [
-        ("list_messages", ["parent", "child"]),
-        ("list_user_face_messages", ["parent", "child", "leaf"]),
-    ],
-)
-async def test_cached_chain_reselects_branch_and_readers_respect_their_endpoint(
-    payload, message_row, method, expected_nodes
+async def test_cached_chain_reselects_branch_and_stops_at_selected_node(
+    payload, message_row
 ):
+    expected_nodes = ["parent", "child"]
     cache = CacheService()
     cache.set(
         build_conversation_key(payload),
@@ -286,7 +277,7 @@ async def test_cached_chain_reselects_branch_and_readers_respect_their_endpoint(
     cache.set(build_conversation_key(payload, prefix="chain"), ["parent", "child"])
     leaf_executor = context_service(cache)
 
-    result = await getattr(leaf_executor, method)({**payload, "current_node_id": "-"})
+    result = await leaf_executor.list_messages({**payload, "current_node_id": "-"})
 
     assert [
         message.node_id for message in result["messages"]["messages"]
@@ -299,9 +290,8 @@ async def test_cached_chain_reselects_branch_and_readers_respect_their_endpoint(
     assert (await leaf_executor.get_branch_chain(payload))["messages"] == expected_nodes
 
 
-@pytest.mark.parametrize("method", ["list_messages", "list_user_face_messages"])
 async def test_reads_fill_cache_from_database_with_forward_cursor(
-    payload, message_row, method
+    payload, message_row
 ):
     rows = [message_row("node-1", "-", 1)]
     reader = AsyncMock(
@@ -311,10 +301,10 @@ async def test_reads_fill_cache_from_database_with_forward_cursor(
     leaf_executor = context_service(cache)
     leaf_executor._read_messages = reader
 
-    first = await getattr(leaf_executor, method)(payload)
+    first = await leaf_executor.list_messages(payload)
     assert first["code"] == 0
     assert first["messages"]["next_cursor"] == 2
-    second = await getattr(leaf_executor, method)(payload)
+    second = await leaf_executor.list_messages(payload)
 
     assert second["messages"]["cache_hit"] is True
     assert [message.node_id for message in second["messages"]["messages"]] == ["node-1"]
@@ -322,10 +312,7 @@ async def test_reads_fill_cache_from_database_with_forward_cursor(
     assert cache.get(build_conversation_key(payload)) is rows
 
 
-@pytest.mark.parametrize("method", ["list_messages", "list_user_face_messages"])
-async def test_empty_message_lists_are_misses_and_errors_are_propagated(
-    payload, method
-):
+async def test_empty_message_lists_are_misses_and_errors_are_propagated(payload):
     cache = CacheService()
     cache.set(build_conversation_key(payload), [])
     reader = AsyncMock(
@@ -335,7 +322,7 @@ async def test_empty_message_lists_are_misses_and_errors_are_propagated(
     leaf_executor._read_messages = reader
 
     for _ in range(2):
-        result = await getattr(leaf_executor, method)(payload)
+        result = await leaf_executor.list_messages(payload)
         assert result["messages"] == {
             "messages": [],
             "branches": {},
@@ -343,7 +330,7 @@ async def test_empty_message_lists_are_misses_and_errors_are_propagated(
         }
     assert reader.await_count == 2
     reader.side_effect = RuntimeError("database failed")
-    assert (await getattr(leaf_executor, method)(payload))["code"] == 5000
+    assert (await leaf_executor.list_messages(payload))["code"] == 5000
 
 
 @pytest.mark.parametrize("method", ["search_messages", "search_messages_vec"])

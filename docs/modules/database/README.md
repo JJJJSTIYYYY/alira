@@ -159,6 +159,41 @@ token 使用 PyJWT 的 HS256 实现，固定验证算法、签名、签发者、
 模块只支持当前 schema 的数据库，启动时只创建缺失的表，不修改已有表结构。
 注册必须提供密码；模块不生成默认密码，也不提供未认证的密码重置动作。
 
+## 模型提供方配置
+
+`integration.create_llm_provider` 必须提供 `provider_name` 和 `profile`，可选 `description`。
+`profile` 的输入和查询结果均为 my-llm 的 `ProviderProfile` 对象。
+database 写入时调用 `to_dict()`，将完整配置保存到单个 JSON 列；读取时调用 `from_dict()`
+重建提供方及嵌套模型。提供方配置导出后的值必须可 JSON 序列化。
+
+使用方可以构造请求 payload：
+
+```python
+from my_llm import Attribute, Config, ModelProfile, ProviderProfile
+
+payload = {
+    "provider_name": "Primary",
+    "profile": ProviderProfile(
+        provider=Attribute(default_value="custom"),
+        protocol=Config(default_value="openai_chat"),
+        base_url=Config(default_value="https://example.test/v1"),
+        models=Attribute(default_value=[
+            ModelProfile(model=Attribute(default_value="demo")),
+        ]),
+    ),
+}
+```
+
+创建成功后返回生成的 `provider_id`，它是数据库资源 ID。
+`integration.list_llm_providers` 和 `get_llm_provider` 返回行包含
+`provider_id`、`provider_name`、重建的 `profile` 对象、`description` 和 `created_at`。
+提供方配置对象和嵌套模型均为调用方可独立修改的结果；命中缓存时也保持隔离。
+
+`integration.update_llm_provider` 必须提供 `provider_id`；可选 `provider_name`、
+`description` 和 `profile`，省略或传 `None` 均保留原值。
+传入 `ProviderProfile` 时整份替换已存配置，不合并内部字段；
+传 `ProviderProfile()` 清空已有配置声明。提交后使用重建的提供方配置对象更新已有缓存。
+
 ## 删除约定
 
 业务 `delete_*` 动作默认软删除，设置 `is_deleted=1`。账户、会话、提供方、MCP 和定时任务

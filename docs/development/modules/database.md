@@ -143,7 +143,7 @@ database 只提交计算，不创建或启停独立的 Computer；跨线程请�
 
 ## 消息树构建与读取
 
-`ContextService.list_messages` 和 `list_user_face_messages` 按以下顺序执行：
+`ContextService.list_messages` 按以下顺序执行：
 
 1. 检查账户、会话的数据库可见性，再从会话缓存或两个消息表读取普通消息和压缩消息。
 2. 保留两张表中 `is_deleted=1` 的消息，按 `node_id` 和 `parent_id` 交给同一个 `MessageNodeTree` 构建节点树并选择分支。
@@ -152,9 +152,9 @@ database 只提交计算，不创建或启停独立的 Computer；跨线程请�
 例如，消息链为 `msg_1 → compressed_msg → msg_2`，其中 `msg_2.parent_id` 引用压缩消息的 `node_id`。
 软删除 `compressed_msg` 后，构树仍读取该记录，返回的可见消息为 `msg_1 → msg_2`，后代不会因父消息软删除而断链。
 
-`list_messages` 在选中的消息节点处结束；`list_user_face_messages` 继续沿消息树选择叶节点。
+`list_messages` 在选中的消息节点处结束。
 普通消息和压缩消息使用同一套分支选择规则，其他分支的消息不会混入结果。
-这两种读取均保留压缩前的普通消息，由上层决定何时从压缩标记开始截取模型上下文。
+消息读取保留压缩前的普通消息，由上层决定何时从压缩标记开始截取模型上下文。
 
 返回值的 `current_chain`、`branches` 和分支选择缓存都可以包含压缩消息节点。
 `next_cursor` 和 `cache_hit` 描述会话消息记录的读取，不表示消息树已经按节点预先缓存。

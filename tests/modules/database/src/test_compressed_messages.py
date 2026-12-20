@@ -62,8 +62,7 @@ async def compress(store, node, parent, **fields):
     return message, result["messages"]
 
 
-@pytest.mark.parametrize("reader", ["list_messages", "list_user_face_messages"])
-async def test_summary_is_an_independent_node_in_warm_and_cold_reads(store, reader):
+async def test_summary_is_an_independent_node_in_warm_and_cold_reads(store):
     await append(store, "msg_1")
     await append(store, "msg_2", "msg_1")
     summary, created = await compress(
@@ -80,7 +79,7 @@ async def test_summary_is_an_independent_node_in_warm_and_cold_reads(store, read
             await store.stop()
             await store.start()
             store.context.cache.clear()
-        result = await getattr(store.context, reader)(
+        result = await store.context.list_messages(
             {**SCOPE, "current_node_id": "msg_4"}
         )
         assert result["code"] == 0
@@ -92,7 +91,7 @@ async def test_summary_is_an_independent_node_in_warm_and_cold_reads(store, read
         assert isinstance(output["messages"][2], AliraCompressedMessage)
         assert (await store.context.get_branch_chain(SCOPE))["messages"] == expected
         output["messages"][2].content[0].text = "changed"
-        again = await getattr(store.context, reader)({**SCOPE, "current_node_id": "-"})
+        again = await store.context.list_messages({**SCOPE, "current_node_id": "-"})
         assert [m.node_id for m in again["messages"]["messages"]] == expected
         assert again["messages"]["messages"][2].content[0].text == "summary"
 
@@ -119,11 +118,7 @@ async def test_branch_cutoff_and_siblings_include_compressed_nodes(store):
         assert output["code"] == 0
         assert output["messages"]["current_chain"] == expected
         assert [m.node_id for m in output["messages"]["messages"]] == expected
-    user_face = await store.context.list_user_face_messages({**SCOPE, "current_node_id": "b"})
-    assert user_face["messages"]["current_chain"] == prefix + ["right", "summary-right"]
-    assert user_face["messages"]["branches"] == {
-        "summary-b-2": [{"node_id": "left", "cursor": 6}, {"node_id": "right", "cursor": 7}],
-    }
+
 
 async def test_interleaved_ordinary_rows_do_not_pull_in_compressed_siblings(store):
     await append(store, "parent")

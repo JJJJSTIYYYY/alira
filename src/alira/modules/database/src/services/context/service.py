@@ -256,14 +256,29 @@ class ContextService:
             "messages": {},
         }
 
-    async def _list_messages(
-        self,
-        payload: dict,
-        *,
-        allow_roles: tuple[str, ...],
-        guess_children: bool,
-    ) -> dict:
-        """Build one branch from both message tables before filtering deleted rows."""
+    @query
+    async def list_messages(self, payload: dict) -> dict:
+        """Return model-visible Alira messages through the selected node.
+
+        Args:
+            payload: Required ``user_uid`` and ``conversation_uid``. Optional
+                ``current_node_id`` selects the final node; ``"-"`` reuses the cached
+                branch when available, otherwise selects the default branch.
+                Omitting it also selects the default branch.
+
+        Returns:
+            ``{"success": True, "code": 0, "messages": result}``, where result is
+            ``{"messages": list[AliraMessage], "branches": dict, "current_chain":
+            list[str]}``. Messages contain only the selected branch through the
+            requested node. Ordinary and compressed records, including deleted
+            rows, form one message tree; deleted content is filtered after branch
+            selection. ``current_chain``, cached selection and ``branches`` use
+            node IDs from both message types. Optional next_cursor and cache_hit
+            describe the combined history read.
+            Failure: ``{"success": False, "code": int, "messages": str}``, using
+            the standard database.utils.errors table. Business rejections instead
+            return success=True with a nonzero code and a standard message.
+        """
         key = build_conversation_key(payload)
         cached = self.cache.get(key)
         with self.cache.optimistic(key) as unchanged:
@@ -301,8 +316,8 @@ class ContextService:
                 # records are immutable here; only list membership needs a snapshot.
                 result["messages"].copy(),
                 current_node_id,
-                allow_roles=allow_roles,
-                guess_children=guess_children,
+                allow_roles=("user", "assistant", "tool"),
+                guess_children=False,
             )
             messages = [AliraMessageExtension.from_record(record) for record in records]
             logger.info("Current node_id_chain: %s", chain)
@@ -320,63 +335,6 @@ class ContextService:
                 )
             result.update(messages=messages, branches=branches, current_chain=chain)
             return {"success": True, "messages": result}
-
-    @query
-    async def list_messages(self, payload: dict) -> dict:
-        """Return model-visible Alira messages through the selected node.
-
-        Args:
-            payload: Required ``user_uid`` and ``conversation_uid``. Optional
-                ``current_node_id`` selects the final node; ``"-"`` reuses the cached
-                branch when available, otherwise selects the default branch.
-                Omitting it also selects the default branch.
-
-        Returns:
-            ``{"success": True, "code": 0, "messages": result}``, where result is
-            ``{"messages": list[AliraMessage], "branches": dict, "current_chain":
-            list[str]}``. Messages contain only the selected branch through the
-            requested node. Ordinary and compressed records, including deleted
-            rows, form one message tree; deleted content is filtered after branch
-            selection. ``current_chain``, cached selection and ``branches`` use
-            node IDs from both message types. Optional next_cursor and cache_hit
-            describe the combined history read.
-            Failure: ``{"success": False, "code": int, "messages": str}``, using
-            the standard database.utils.errors table. Business rejections instead
-            return success=True with a nonzero code and a standard message.
-        """
-        return await self._list_messages(
-            payload,
-            allow_roles=("user", "assistant", "tool"),
-            guess_children=False,
-        )
-
-    @query
-    async def list_user_face_messages(self, payload: dict) -> dict:
-        """Return user-visible Alira messages through the selected branch's leaf.
-
-        Args:
-            payload: Required ``user_uid`` and ``conversation_uid``. Optional
-                ``current_node_id`` selects a branch; ``"-"`` reuses the cached branch.
-                Descendants are followed to its leaf.
-
-        Returns:
-            ``{"success": True, "code": 0, "messages": result}``, where result is
-            ``{"messages": list[AliraMessage], "branches": dict, "current_chain":
-            list[str]}``. Messages include the selected branch through its leaf.
-            Both ordinary and compressed records participate in the same tree,
-            including deleted rows used to connect live descendants. Returned
-            content excludes deleted rows. Chains and branch metadata can contain
-            compressed node IDs. Optional next_cursor and cache_hit describe the
-            combined history read.
-            Failure: ``{"success": False, "code": int, "messages": str}``, using
-            the standard database.utils.errors table. Business rejections instead
-            return success=True with a nonzero code and a standard message.
-        """
-        return await self._list_messages(
-            payload,
-            allow_roles=("user", "assistant", "tool"),
-            guess_children=True,
-        )
 
     async def _search_messages(
         self, payload: dict, reader: Callable[[dict], Awaitable[dict]]

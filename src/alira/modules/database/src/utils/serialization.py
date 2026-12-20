@@ -9,6 +9,8 @@ import json
 import re
 from typing import Any
 
+from my_llm import ProviderProfile
+
 from alira.utils.serialization import json_default
 
 JSON_MESSAGE_FIELDS = ("item", "usage")
@@ -31,6 +33,13 @@ def decode_json_fields(row: dict, fields: tuple[str, ...]) -> dict:
     for key in fields:
         if isinstance(row.get(key), str):
             row[key] = json.loads(row[key])
+    return row
+
+
+def decode_provider_row(row: dict) -> dict:
+    """Reconstruct a ProviderProfile in a disposable SQLite resource row."""
+    decode_json_fields(row, ("profile",))
+    row["profile"] = ProviderProfile.from_dict(row["profile"])
     return row
 
 

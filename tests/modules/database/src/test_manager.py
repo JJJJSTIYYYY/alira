@@ -817,13 +817,6 @@ async def test_tool_role_survives_branch_filter_cache_and_restart(manager):
     await manager.stop()
     restarted = await manager.query("context.list_messages", request)
     assert restarted["messages"]["messages"] == cold["messages"]["messages"]
-    visible = await manager.query("context.list_user_face_messages", request)
-    assert [row["role"] for row in visible["messages"]["messages"]] == [
-        "user",
-        "assistant",
-        "tool",
-        "assistant",
-    ]
 
 
 async def test_full_generation_ids_keep_message_nodes_distinct_after_restart(manager):
@@ -882,13 +875,6 @@ async def test_full_generation_ids_keep_message_nodes_distinct_after_restart(man
             assert result["messages"]["current_chain"] == [
                 message.node_id for message in expected
             ]
-        visible = await manager.query(
-            "context.list_user_face_messages",
-            {**payload, "current_node_id": original[-1].node_id},
-        )
-        assert [message.message_uid for message in visible["messages"]["messages"]] == [
-            message.message_uid for message in original
-        ]
 
 
 @pytest.mark.parametrize("as_record", [False, True])
