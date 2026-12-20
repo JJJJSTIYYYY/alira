@@ -4,7 +4,10 @@ from copy import deepcopy
 
 import pytest
 
-from alira.modules.database.src.helper.message_tree import MessageNodeTree
+from alira.modules.database.src.helper.message_tree import (
+    MessageNodeTree,
+    build_visible_message_indices,
+)
 
 
 def _row(
@@ -270,9 +273,11 @@ def test_relink_sorts_siblings_by_first_cursor():
 
 
 def test_build_visible_messages_handles_empty_input():
-    assert MessageNodeTree([]).build_visible_messages(
-        None, allow_roles=("user",)
-    ) == ([], {}, [])
+    assert MessageNodeTree([]).build_visible_messages(None, allow_roles=("user",)) == (
+        [],
+        {},
+        [],
+    )
 
 
 def test_build_visible_messages_filters_rows_and_reports_sibling_branches():
@@ -408,3 +413,30 @@ def test_interleaved_node_rows_preserve_global_order_and_repeated_chain_entries(
     assert [row["msg_cursor"] for row in filtered] == [1, 2, 4]
     assert filtered_chain == ["parent", "child"]
     assert rows == original
+
+
+@pytest.mark.parametrize("selected", [None, "-", "missing", "a", "deleted", "b", "c"])
+@pytest.mark.parametrize("guess_children", [False, True])
+def test_topology_projection_matches_full_records(selected, guess_children):
+    rows = [
+        _row("a", "-", 1, role="user", content="body"),
+        _row("b", "a", 2, role="assistant"),
+        _row("deleted", "a", 3, deleted=True, role="user"),
+        _row("c", "deleted", 4, role="tool"),
+        _row("a", "-", 5, role="user"),
+        _row("b", "a", 6, deleted=True, role="assistant"),
+        _row("c", "deleted", 7, role="user"),
+    ]
+    expected, branches, chain = MessageNodeTree(rows).build_visible_messages(
+        selected, allow_roles=("user", "tool"), guess_children=guess_children
+    )
+    topology = [
+        (r["node_id"], r["parent_id"], r["msg_cursor"], r["role"], r["is_deleted"])
+        for r in rows
+    ]
+    indices, actual_branches, actual_chain = build_visible_message_indices(
+        topology, selected, allow_roles=("user", "tool"), guess_children=guess_children
+    )
+    assert [rows[index] for index in indices] == expected
+    assert actual_branches == branches
+    assert actual_chain == chain

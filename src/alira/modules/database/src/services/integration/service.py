@@ -80,8 +80,8 @@ class IntegrationService:
         """Update a warm snapshot and invalidate older in-flight cache fills."""
         key = build_resource_key({"cache_group": cache_group, "cache_key": cache_key})
         cached = self.cache.get(key)
-        self.cache.touch(key)
         if cached is None:
+            self.cache.touch(key)
             return
         for index, item in enumerate(cached):
             if item[identity] == row[identity]:
@@ -106,8 +106,8 @@ class IntegrationService:
         """Patch enabled membership, preserving the list's creation-time order."""
         key = build_resource_key({"cache_group": "mcp", "cache_key": "enabled"})
         cached = self.cache.get(key)
-        self.cache.touch(key)
         if cached is None:
+            self.cache.touch(key)
             return
         for index, item in enumerate(cached):
             if item["mcp_id"] == row["mcp_id"]:
@@ -120,7 +120,9 @@ class IntegrationService:
                 self.cache.set(key, cached, STATIC_CACHE_DEFAULT_EXPIRE_SECONDS)
                 return
         if not row["enabled"]:
+            self.cache.touch(key)
             return
+        self.cache.touch(key)
         # The enabled projection omits creation times. Fetch its canonical
         # order only when a server joins this cached list.
         with self.cache.optimistic(key) as unchanged:

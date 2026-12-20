@@ -1,8 +1,8 @@
 """Message persistence, branch assembly, compression and vector maintenance."""
 
-import copy
 import re
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 
 from sqlalchemy import (
     Table,
@@ -28,7 +28,7 @@ from alira.modules.database.src.helper.cache_keys import build_conversation_key
 from alira.modules.database.src.helper.deletion import deletion_statement
 from alira.modules.database.src.helper.message_embedding import MessageEmbedding
 from alira.modules.database.src.helper.message_tree import (
-    build_visible_messages,
+    build_visible_message_indices,
 )
 from alira.modules.database.src.helper.sqlite import (
     configure_vector_engine,
@@ -54,7 +54,10 @@ from alira.modules.database.src.services.context.records import (
 )
 from alira.modules.database.src.services.database import DatabaseConnection
 from alira.modules.database.src.utils.errors import StoreCode, business_error_result
-from alira.modules.database.src.utils.serialization import decode_message_row
+from alira.modules.database.src.utils.serialization import (
+    decode_json_fields,
+    decode_message_row,
+)
 from alira.shared.computer import computer
 from alira.shared.logger import logger
 
@@ -191,41 +194,39 @@ class ContextService:
         message = payload["message"]
         if isinstance(message, AliraMessageExtension):
             message = message.to_record()
-        message = copy.deepcopy(message)
         write_payload = {**payload, "message": message}
         result = await self.writer.append(write_payload, table)
         if result.get("code", StoreCode.SUCCESS) != StoreCode.SUCCESS:
             return result
 
-        message.update(result["messages"])
-        message["user_uid"] = write_payload["user_uid"]
-        message["conversation_uid"] = write_payload["conversation_uid"]
-        message["is_deleted"] = False
-        decode_message_row(message)
-        key = build_conversation_key(payload)
+        message = result["messages"]
+        key = build_conversation_key(write_payload)
         cached = self.cache.get(key)
         if cached is not None:
+            decode_message_row(decode_json_fields(message, ("content",)))
             cached.append(message)
             self.cache.set(key, cached, HOT_CACHE_DEFAULT_EXPIRE_SECONDS)
         else:
             self.cache.touch(key)
-        chain_key = build_conversation_key(payload, prefix="chain")
+        chain_key = build_conversation_key(write_payload, prefix="chain")
         chain = self.cache.get(chain_key)
-        parent_id = message.get("parent_id", "")
         if chain is not None:
             try:
-                parent_index = chain.index(parent_id)
+                parent_index = chain.index(message["parent_id"])
             except ValueError:
                 pass
             else:
-                node_id = message.get("node_id", "")
+                node_id = message["node_id"]
                 if parent_index != len(chain) - 2 or chain[-1] != node_id:
                     self.cache.set(
                         chain_key,
                         chain[: parent_index + 1] + [node_id],
                         STATIC_CACHE_DEFAULT_EXPIRE_SECONDS,
                     )
-        return result
+        return {
+            "success": True,
+            "messages": {name: message[name] for name in ("msg_cursor", "timestamp")},
+        }
 
     @query
     async def delete_messages(self, payload: dict) -> dict:
@@ -310,16 +311,32 @@ class ContextService:
                     if name not in {"success", "code"}
                 }
 
-            records, branches, chain = await computer.compute(
-                build_visible_messages,
-                # Appends may extend the cached list while the job is queued. Stored
-                # records are immutable here; only list membership needs a snapshot.
-                result["messages"].copy(),
-                current_node_id,
-                allow_roles=("user", "assistant", "tool"),
-                guess_children=False,
-            )
-            messages = [AliraMessageExtension.from_record(record) for record in records]
+            rows = result["messages"]
+            if rows:
+                indices, branches, chain = await computer.compute(
+                    build_visible_message_indices,
+                    # Snapshot topology before yielding. Existing records remain
+                    # read-only; concurrent appends only extend the cached list.
+                    [
+                        (
+                            row["node_id"],
+                            row["parent_id"],
+                            row["msg_cursor"],
+                            row["role"],
+                            row["is_deleted"],
+                        )
+                        for row in rows
+                    ],
+                    current_node_id,
+                    allow_roles=("user", "assistant", "tool"),
+                    guess_children=False,
+                )
+                messages = [
+                    AliraMessageExtension.from_record(deepcopy(rows[index]))
+                    for index in indices
+                ]
+            else:
+                messages, branches, chain = [], {}, []
             logger.info("Current node_id_chain: %s", chain)
             if unchanged():
                 if not cached and result["messages"]:
@@ -465,6 +482,9 @@ class ContextService:
             the standard database.utils.errors table. Business rejections instead
             return success=True with a nonzero code and a standard message.
         """
+        key = build_conversation_key(payload, prefix="chain")
+        if not self.cache.get(key):
+            return {"success": True, "messages": []}
         visible = await self.connection.fetch_all(
             select(conversations.c.id).where(
                 conversations.c.user_uid == payload["user_uid"],
@@ -475,7 +495,7 @@ class ContextService:
         )
         if not visible:
             return {"success": True, "messages": []}
-        chain = self.cache.get(build_conversation_key(payload, prefix="chain"), [])
+        chain = self.cache.get(key, [])
         return {"success": True, "messages": chain.copy()}
 
     @query
@@ -559,9 +579,8 @@ class ContextService:
                 supported; forever=True returns invalid payload code 1001.
 
         Returns:
-            Success: ``{"success": True, "code": 0, "messages": [{"message_uid": str}, ...]}``.
-                Only truthy stored message IDs are returned. Unmatched node IDs
-                contribute no rows; empty input is a failure.
+            Success: ``{"success": True, "code": 0, "messages": {}}``.
+                Unmatched node IDs are ignored; empty input is a failure.
                 The name field selects the table, as in append_message.
                 Deleted rows and parent links remain available for chain
                 construction. Other messages and vectors are not changed.
@@ -578,17 +597,14 @@ class ContextService:
         table = (
             compressed_context if payload.get("name") == "__COMPRESSOR__" else messages
         )
-        deleted_rows = await self.connection.fetch_all(
-            deletion_statement(table, payload, allow_forever=False)
-            .where(
+        await self.connection.execute(
+            deletion_statement(table, payload, allow_forever=False).where(
                 table.c.user_uid == user_uid,
                 table.c.conversation_uid == conversation_uid,
                 table.c.node_id.in_(node_ids),
             )
-            .returning(table.c.message_uid)
         )
-        deleted = [row for row in deleted_rows if row["message_uid"]]
-        return {"success": True, "messages": deleted}
+        return {"success": True, "messages": {}}
 
     async def _read_messages(self, payload: dict) -> dict:
         """Fetch both message subtypes after a cursor, including deleted topology.
@@ -617,7 +633,9 @@ class ContextService:
         after_cursor = max(int(payload.get("cursor", 0)), 0)
         history = union_all(
             *(
-                select(*(table.c[column.name] for column in MESSAGE_RECORD_COLUMNS)).where(
+                select(
+                    *(table.c[column.name] for column in MESSAGE_RECORD_COLUMNS)
+                ).where(
                     table.c.user_uid == payload["user_uid"],
                     table.c.conversation_uid == payload["conversation_uid"],
                     table.c.msg_cursor >= after_cursor,

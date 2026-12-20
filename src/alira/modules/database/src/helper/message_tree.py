@@ -6,22 +6,34 @@ from operator import itemgetter
 from typing import Any
 
 
-def build_visible_messages(
-    rows: list[dict[str, Any]],
+def build_visible_message_indices(
+    topology: list[tuple[str, str, int, str, bool]],
     current_node_id: str | None,
     *,
     allow_roles: Collection[str],
     guess_children: bool = True,
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, str | int]]], list[str]]:
-    """Build a message tree and project its selected branch in one computation.
+) -> tuple[list[int], dict[str, list[dict[str, str | int]]], list[str]]:
+    """Select record positions without transferring message bodies to Computer.
 
-    This importable entry point allows Computer to perform both tree construction
-    and selection in the same child process. Pass a stable record list; rows are
-    borrowed within the computation and returned records reference those rows.
+    Each topology tuple contains node ID, parent ID, cursor, role and deletion
+    flag. Positions refer to the submitted snapshot, including when multiple
+    records share a node or cursor ranges overlap. No message values are returned.
     """
-    return MessageNodeTree(rows).build_visible_messages(
+    rows = [
+        dict(
+            node_id=node,
+            parent_id=parent,
+            msg_cursor=cursor,
+            role=role,
+            is_deleted=deleted,
+            index=index,
+        )
+        for index, (node, parent, cursor, role, deleted) in enumerate(topology)
+    ]
+    selected, branches, chain = MessageNodeTree(rows).build_visible_messages(
         current_node_id, allow_roles=allow_roles, guess_children=guess_children
     )
+    return [row["index"] for row in selected], branches, chain
 
 
 class MessageNodeTree:

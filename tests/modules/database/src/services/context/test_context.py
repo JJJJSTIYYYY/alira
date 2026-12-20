@@ -1,6 +1,7 @@
 """Context entry-point snapshots, branch projections and cache ownership."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,10 +13,16 @@ from alira.modules.database.src.helper.cache_keys import build_conversation_key
 from alira.modules.database.src.services.cache import CacheService
 from alira.modules.database.src.services.context import ContextService
 from alira.modules.database.src.services.context import service as context_module
+from tests.modules.database.service_support import (
+    ServiceBundle,
+    create_user_and_conversation,
+)
 
 
 def context_service(cache):
-    context = ContextService(SimpleNamespace(fetch_all=AsyncMock(return_value=[{"id": 1}])), cache)
+    context = ContextService(
+        SimpleNamespace(fetch_all=AsyncMock(return_value=[{"id": 1}])), cache
+    )
     return context
 
 
@@ -25,89 +32,75 @@ def payload():
 
 
 @pytest.mark.parametrize("as_object", [False, True])
-async def test_append_persists_and_caches_a_private_snapshot(
-    payload, message_row, as_object
+@pytest.mark.parametrize("cache_state", ["cold", "warm", "filled_during_write"])
+async def test_encoded_write_snapshot_survives_caller_mutation(
+    tmp_path, monkeypatch, message_row, as_object, cache_state
 ):
-    source = message_row("node-1", "-", 1, metadata={"nested": {"score": 1}})
-    payload["message"] = AliraUserMessage.from_record(source) if as_object else source
-    original = deepcopy(payload)
-    persisted = []
+    db = ServiceBundle(tmp_path / "snapshot.sqlite3")
+    await db.start()
+    try:
+        await create_user_and_conversation(db, monkeypatch)
+        scope = {"user_uid": "user-1", "conversation_uid": "conv-1"}
+        source = message_row(
+            "node-1",
+            "-",
+            1,
+            metadata={"nested": {"score": 1}},
+            extensions={"nested": [1]},
+            item={"id": "item-1"},
+        )
+        message = AliraUserMessage.from_record(source) if as_object else source
+        original = deepcopy(message)
+        key = build_conversation_key(scope)
+        chain_key = build_conversation_key(scope, prefix="chain")
+        if cache_state == "warm":
+            db.cache.set(key, [])
+        db.cache.set(chain_key, ["-", "old-child"])
+        entered, release = asyncio.Event(), asyncio.Event()
+        transaction = db.connection.transaction
 
-    async def persist(request, table):
-        persisted.append(deepcopy(request))
-        return {
-            "code": 0,
-            "success": True,
-            "messages": {"msg_cursor": 3, "timestamp": "2026-01-01T00:00:00"},
-        }
+        @asynccontextmanager
+        async def gated_transaction():
+            entered.set()
+            await release.wait()
+            async with transaction() as connection:
+                yield connection
 
-    cache = CacheService()
-    memo_key = build_conversation_key(payload)
-    chain_key = build_conversation_key(payload, prefix="chain")
-    cache.set(memo_key, [])
-    cache.set(chain_key, ["-", "old-child"])
-    writer = AsyncMock(side_effect=persist)
-    context = context_service(cache)
-    context.writer.append = writer
-    result = await context.append_message(payload)
-
-    assert result == {"code": 0, "success": True, "messages": {}}
-    assert payload == original
-    written = writer.await_args.args[0]
-    assert written is not payload
-    assert written["message"] is not payload["message"]
-    expected_source = (
-        original["message"].to_record() if as_object else original["message"]
-    )
-    assert persisted == [{**original, "message": expected_source}]
-    cached = cache.get(memo_key)[0]
-    assert cached == {
-        **expected_source,
-        "user_uid": payload["user_uid"],
-        "conversation_uid": payload["conversation_uid"],
-        "msg_cursor": 3,
-        "timestamp": "2026-01-01T00:00:00",
-        "is_deleted": False,
-    }
-    assert cache.get(chain_key) == ["-", "node-1"]
-    cached["metadata"]["nested"]["score"] = 99
-    assert payload == original
-
-
-@pytest.mark.parametrize("as_object", [False, True])
-async def test_append_snapshot_survives_mutation_while_persistence_is_awaited(
-    payload, message_row, as_object
-):
-    source = message_row("node-1", "-", 1, metadata={"nested": {"score": 1}})
-    payload["message"] = AliraUserMessage.from_record(source) if as_object else source
-    entered = asyncio.Event()
-    release = asyncio.Event()
-
-    async def persist(request, table):
-        snapshot = deepcopy(request["message"])
-        entered.set()
-        await release.wait()
-        assert request["message"] == snapshot
-        return {"code": 0, "success": True, "messages": {"msg_cursor": 1}}
-
-    cache = CacheService()
-    key = build_conversation_key(payload)
-    cache.set(key, [])
-    context = context_service(cache)
-    context.writer.append = AsyncMock(side_effect=persist)
-    task = asyncio.create_task(context.append_message(payload))
-    await entered.wait()
-    if as_object:
-        payload["message"].content[0].text = "changed"
-        payload["message"].metadata["nested"]["score"] = 2
-    else:
-        payload["message"]["content"][0]["text"] = "changed"
-        payload["message"]["metadata"]["nested"]["score"] = 2
-    release.set()
-
-    assert (await task)["code"] == 0
-    assert cache.get(key)[0]["content"] == [{"type": "text", "text": "node-1:1"}]
-    assert cache.get(key)[0]["metadata"]["nested"]["score"] == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(db.connection, "transaction", gated_transaction)
+            operation = asyncio.create_task(
+                db.context.append_message({**scope, "message": message})
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                assert message == original
+                if as_object:
+                    message.content[0].text = "changed"
+                    message.metadata["nested"]["score"] = 2
+                    message.extensions["nested"].append(2)
+                    message.item.id = "changed-item"
+                else:
+                    message["content"][0]["text"] = "changed"
+                    message["metadata"]["nested"]["score"] = 2
+                    message["extensions"]["nested"].append(2)
+                    message["item"]["id"] = "changed-item"
+                if cache_state == "filled_during_write":
+                    db.cache.set(key, [])
+            finally:
+                release.set()
+                result = await operation
+        assert result == {"success": True, "code": 0, "messages": {}}
+        stored = (await db.context._read_messages(scope))["messages"][0]
+        expected = original.to_record() if as_object else original
+        for name in ("content", "metadata", "extensions", "item"):
+            assert stored[name] == expected[name]
+        if cache_state == "cold":
+            assert db.cache.get(key) is None
+        else:
+            assert db.cache.get(key) == [stored]
+        assert db.cache.get(chain_key) == ["-", "node-1"]
+    finally:
+        await db.stop()
 
 
 @pytest.mark.parametrize("code", [2001, 5000])
@@ -136,7 +129,10 @@ async def test_append_does_not_fill_a_missing_conversation_cache(payload, messag
     cache = CacheService()
     context = context_service(cache)
     context.writer.append = AsyncMock(
-        return_value={"success": True, "messages": {"msg_cursor": 1}}
+        return_value={
+            "success": True,
+            "messages": {"msg_cursor": 1, "timestamp": "2026-01-01T00:00:00"},
+        }
     )
     result = await context.append_message(payload)
 
@@ -290,9 +286,7 @@ async def test_cached_chain_reselects_branch_and_stops_at_selected_node(
     assert (await leaf_executor.get_branch_chain(payload))["messages"] == expected_nodes
 
 
-async def test_reads_fill_cache_from_database_with_forward_cursor(
-    payload, message_row
-):
+async def test_reads_fill_cache_from_database_with_forward_cursor(payload, message_row):
     rows = [message_row("node-1", "-", 1)]
     reader = AsyncMock(
         return_value={"code": 0, "success": True, "messages": rows, "next_cursor": 2}
@@ -312,7 +306,11 @@ async def test_reads_fill_cache_from_database_with_forward_cursor(
     assert cache.get(build_conversation_key(payload)) is rows
 
 
-async def test_empty_message_lists_are_misses_and_errors_are_propagated(payload):
+async def test_empty_message_lists_skip_computation_and_propagate_read_errors(
+    payload, monkeypatch
+):
+    compute = AsyncMock(side_effect=AssertionError("empty history needs no IPC"))
+    monkeypatch.setattr(context_module, "computer", SimpleNamespace(compute=compute))
     cache = CacheService()
     cache.set(build_conversation_key(payload), [])
     reader = AsyncMock(
@@ -329,6 +327,7 @@ async def test_empty_message_lists_are_misses_and_errors_are_propagated(payload)
             "current_chain": [],
         }
     assert reader.await_count == 2
+    compute.assert_not_awaited()
     reader.side_effect = RuntimeError("database failed")
     assert (await leaf_executor.list_messages(payload))["code"] == 5000
 
@@ -399,3 +398,13 @@ async def test_deleting_another_branch_preserves_selection_on_the_next_read(
         "selected"
     ]
     assert result["messages"]["current_chain"] == ["selected"]
+
+
+async def test_missing_branch_cache_needs_no_database_visibility_query(payload):
+    context = context_service(CacheService())
+    assert await context.get_branch_chain(payload) == {
+        "success": True,
+        "code": 0,
+        "messages": [],
+    }
+    context.connection.fetch_all.assert_not_awaited()

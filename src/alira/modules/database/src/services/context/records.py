@@ -25,7 +25,9 @@ from alira.modules.database.src.utils.serialization import (
 class MessageRecordWriter:
     """Borrow validated record inputs and atomically store their encoded values.
 
-    The writer does not mutate its payload or record. Both message tables share
+    The writer encodes its payload before the first await and never mutates it.
+    Its successful result contains the encoded persisted record, allowing the
+    context service to populate a warm cache from the same snapshot. Both tables share
     conversation cursor allocation; only ordinary messages trigger indexing.
     Message nodes and parent links are logical identifiers, without node foreign
     keys or a requirement that a parent already exist in either message table.
@@ -38,7 +40,7 @@ class MessageRecordWriter:
         self.embeddings = embeddings
 
     async def append(self, payload: dict, table: Table) -> dict:
-        """Allocate a cursor and store a message atomically in its owning table."""
+        """Store atomically and return the owned, JSON-encoded persisted record."""
         user_uid = payload["user_uid"]
         conversation_uid = payload["conversation_uid"]
         message = payload["message"]
@@ -107,15 +109,9 @@ class MessageRecordWriter:
         if (
             table is messages
             and self.embeddings.model is not None
-            and message["role"] in {"user", "assistant"}
+            and values["role"] in {"user", "assistant"}
         ):
             self.embeddings.schedule(inserted["id"])
-        return {
-            "success": True,
-            "messages": normalize_row(
-                {
-                    "msg_cursor": cursor,
-                    "timestamp": timestamp,
-                }
-            ),
-        }
+        values.update(normalize_row({"msg_cursor": cursor, "timestamp": timestamp}))
+        values["is_deleted"] = False
+        return {"success": True, "messages": values}

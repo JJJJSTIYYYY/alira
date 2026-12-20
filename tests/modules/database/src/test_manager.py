@@ -4,6 +4,7 @@ import asyncio
 import gc
 import os
 import threading
+from functools import partial
 from uuid import UUID
 
 import pytest
@@ -242,12 +243,15 @@ async def test_message_projection_runs_in_a_child_without_blocking_either_loop(
                 "parent_id": "-",
                 "role": "user",
                 "content": [{"type": "text", "text": "hello"}],
-                "metadata": {"compute_gate": str(tmp_path / "projection")},
             },
         },
     )
     started, release = tmp_path / "projection.started", tmp_path / "projection.release"
-    monkeypatch.setattr(context_module, "build_visible_messages", blocked_projection)
+    monkeypatch.setattr(
+        context_module,
+        "build_visible_message_indices",
+        partial(blocked_projection, tmp_path / "projection"),
+    )
     query = asyncio.create_task(
         manager.query("context.list_messages", {**payload, "current_node_id": "n1"})
     )

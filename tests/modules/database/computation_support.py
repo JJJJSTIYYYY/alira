@@ -21,13 +21,19 @@ def _wait_for_release(started: Path, release: Path) -> None:
         time.sleep(0.01)
 
 
-def blocked_projection(rows, current_node_id, *, allow_roles, guess_children=True):
-    from alira.modules.database.src.helper.message_tree import build_visible_messages
+def blocked_projection(
+    gate, topology, current_node_id, *, allow_roles, guess_children=True
+):
+    from alira.modules.database.src.helper.message_tree import (
+        build_visible_message_indices,
+    )
 
-    gate = Path(rows[0]["metadata"]["compute_gate"])
     _wait_for_release(gate.with_suffix(".started"), gate.with_suffix(".release"))
-    return build_visible_messages(
-        rows, current_node_id, allow_roles=allow_roles, guess_children=guess_children
+    return build_visible_message_indices(
+        topology,
+        current_node_id,
+        allow_roles=allow_roles,
+        guess_children=guess_children,
     )
 
 

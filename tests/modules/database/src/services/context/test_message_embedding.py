@@ -886,6 +886,7 @@ async def test_account_deletion_cascades_owned_rows_vectors_and_cached_messages(
     await append(db, "alice-message")
     summary = AliraCompressedMessage(
         message_uid="summary",
+        node_id="summary",
         parent_id="alice-message",
         content=[TextContent("summary")],
     )
