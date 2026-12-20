@@ -1,6 +1,8 @@
 """Concurrent module startup and reverse dependency cleanup."""
 
 import asyncio
+import inspect
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from graphlib import TopologicalSorter
 
@@ -96,17 +98,29 @@ class ModuleRuntime:
         """Whether module startup or running resources still need their shutdown hook."""
         return bool(self._shutdown_order)
 
-    async def load(self, graph: dict[str, set[str]]) -> None:
+    async def load(
+        self,
+        graph: dict[str, set[str]],
+        module_args: Mapping[str, Sequence[str]] | None = None,
+        module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
+    ) -> None:
         """Start one verified graph with dependency-aware concurrency.
 
         Args:
             graph: Acyclic mapping of registered names to known prerequisites.
+            module_args: Positional arguments for each module_entry; omitted modules
+                receive no arguments. The initialized instance is passed first.
+            module_kwargs: Keyword arguments for each module_entry; omitted modules
+                receive no keyword arguments.
 
         Raises:
             RuntimeError: This runtime has already attempted its one startup.
             asyncio.CancelledError: The operation was cancelled; cleanup is attempted.
 
         Notes:
+            After startup, an optional module_entry runs before dependents start.
+            Entry strings print in graph order after all dependency plans; None
+            produces no output. Entry errors use the startup failure policy.
             A failed startup skips its dependents without cancelling other branches.
             Startup exceptions are logged immediately and contained in this runtime;
             they do not terminate the application or stop successful prerequisites.
@@ -122,6 +136,9 @@ class ModuleRuntime:
         self._started = True
         plans = _load_plans(graph)
         failed: set[str] = set()
+        messages: dict[str, str] = {}
+        arguments = module_args or {}
+        keywords = module_kwargs or {}
 
         sorter = TopologicalSorter({name: graph[name] for name in sorted(graph)})
         sorter.prepare()
@@ -134,7 +151,14 @@ class ModuleRuntime:
                             sorter.done(name)
                             continue
                         task = group.create_task(
-                            self._start_one(name, failed), name=f"module:{name}"
+                            self._start_one(
+                                name,
+                                failed,
+                                arguments.get(name, ()),
+                                keywords.get(name, {}),
+                                messages,
+                            ),
+                            name=f"module:{name}",
                         )
                         tasks[task] = name
                     if not tasks:
@@ -148,8 +172,18 @@ class ModuleRuntime:
         finally:
             if plans:
                 print("\n".join(plan.render(self.loaded, failed) for plan in plans))
+            for name in graph:
+                if name in messages:
+                    print(messages[name])
 
-    async def _start_one(self, name: str, failed: set[str]) -> None:
+    async def _start_one(
+        self,
+        name: str,
+        failed: set[str],
+        args: Sequence[str],
+        kwargs: Mapping[str, str | bool],
+        messages: dict[str, str],
+    ) -> None:
         """Own one startup's state, error reporting and partial-resource cleanup.
 
         Import errors receive a repair hint. Ordinary errors are logged immediately
@@ -160,6 +194,15 @@ class ModuleRuntime:
         try:
             try:
                 await self.registry.modules[name].startup()
+                entry = self.registry.entries.get(name)
+                if entry is not None:
+                    message = entry(self.registry.modules[name], *args, **kwargs)
+                    if inspect.isawaitable(message):
+                        message = await message
+                    if message is not None:
+                        if not isinstance(message, str):
+                            raise TypeError("module_entry must return str or None")
+                        messages[name] = message
             except ImportError as exc:
                 raise ModuleLoadError(
                     f"missing or incompatible startup dependency {exc.name or '(unknown)'}: {exc}",

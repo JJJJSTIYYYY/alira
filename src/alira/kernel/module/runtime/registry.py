@@ -1,7 +1,7 @@
 """Module entry construction and dependency graphs."""
 
 import importlib
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import fields
 from pathlib import Path
 from types import ModuleType
@@ -21,6 +21,7 @@ class ModuleRegistry:
         directory: Root used for runtime manifest and entry lookup.
         package: Import prefix corresponding to the source root.
         modules: Registered names mapped to initialized BaseModule objects.
+        entries: Optional module_entry callbacks saved from discovered main.py files.
         unavailable: Entries without a lifecycle class on the last discovery.
     """
 
@@ -34,6 +35,7 @@ class ModuleRegistry:
         self.directory = directory
         self.package = package
         self.modules: dict[str, BaseModule] = {}
+        self.entries: dict[str, Callable[..., str | None | Awaitable[str | None]]] = {}
         self.unavailable: set[str] = set()
         self.discovered = False
 
@@ -59,9 +61,12 @@ class ModuleRegistry:
         None selects every source, an empty selection imports nothing. All
         manifests are read before the first import. Decorators resolve their
         ownership independently from module.yaml.
-        Entry modules define a single local BaseModule subclass. An empty entry
-        is unavailable. Import or construction failure rolls back pending
-        instances and releases the finder so discovery can be retried.
+        Entry modules define a single local BaseModule subclass and may define
+        module_entry(module, *args, **kwargs), returning text or None, synchronously or
+        asynchronously. Discovery stores this function without calling it.
+        An entry without a lifecycle class is unavailable. Import or construction
+        failure rolls back pending instances and releases the finder so discovery
+        can be retried.
         """
         if self.discovered:
             return self.modules
@@ -79,6 +84,7 @@ class ModuleRegistry:
             finder = ModuleFinder(self.package, locations)
             finder.install()
             instances = {}
+            entries = {}
             unavailable = set()
             try:
                 importlib.invalidate_caches()
@@ -88,6 +94,13 @@ class ModuleRegistry:
                     if module_type is None:
                         unavailable.add(name)
                         continue
+                    callback = getattr(entry, "module_entry", None)
+                    if callback is not None:
+                        if not callable(callback):
+                            raise ModuleLoadError(
+                                "module_entry must be callable", module=name
+                            )
+                        entries[name] = callback
                     instances[name] = module_type(**{
                         item.name: getattr(spec, item.name) for item in fields(ModuleMetadata)
                     })
@@ -95,6 +108,7 @@ class ModuleRegistry:
                 finder.uninstall()
                 raise
             self.modules.update(instances)
+            self.entries.update(entries)
             self.unavailable = unavailable
         self.discovered = True
         return self.modules

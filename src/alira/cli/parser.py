@@ -1,6 +1,9 @@
 """Build CLI syntax without discovering or importing modules."""
 
+import shlex
 from argparse import ArgumentParser, RawDescriptionHelpFormatter
+from collections.abc import Sequence
+from keyword import iskeyword
 
 from alira.cli.commands import (
     add,
@@ -39,7 +42,7 @@ def build_parser() -> ArgumentParser:
     runtime.add_argument(
         "modules",
         nargs="*",
-        help="Modules to start together with their prerequisites",
+        help="Module names or quoted groups, e.g. 'demo --port 8080'",
     )
     controls = runtime.add_mutually_exclusive_group()
     controls.add_argument(
@@ -83,3 +86,70 @@ def build_parser() -> ArgumentParser:
             commands.add_parser(name, help=description, allow_abbrev=False)
         )
     return parser
+
+
+def parse_module_arguments(
+    parser: ArgumentParser, modules: Sequence[str]
+) -> tuple[list[str], dict[str, list[str]], dict[str, dict[str, str | bool]]]:
+    """Split quoted groups into module names, positional and keyword arguments.
+
+    Each CLI positional contains one module name followed by optional arguments,
+    parsed with shell quoting rules. Repeating a name without arguments is allowed;
+    providing arguments for the same module more than once is a CLI usage error.
+    Malformed quoting and empty groups also exit through parser.error.
+    Long options accept --key value or --key=value; an option without a value
+    becomes True. Hyphens in option names become underscores. Values remain
+    strings, and -- ends keyword parsing. Duplicate or invalid keywords are
+    usage errors. Single-hyphen tokens, including negative numbers, are values.
+    """
+    names = []
+    arguments = {}
+    keywords = {}
+    for group in modules:
+        try:
+            parts = shlex.split(group)
+        except ValueError as exc:
+            parser.error(f"Invalid module argument group: {exc}")
+        if not parts:
+            parser.error("Module argument groups must include a module name")
+        name, *tokens = parts
+        names.append(name)
+        if tokens:
+            if name in arguments:
+                parser.error(f"Arguments supplied more than once for module: {name}")
+            args, kwargs = _parse_entry_arguments(parser, name, tokens)
+            arguments[name] = args
+            keywords[name] = kwargs
+    return names, arguments, keywords
+
+
+def _parse_entry_arguments(
+    parser: ArgumentParser, module: str, tokens: Sequence[str]
+) -> tuple[list[str], dict[str, str | bool]]:
+    """Parse one module's tokens without importing its entry or inferring types."""
+    args = []
+    kwargs: dict[str, str | bool] = {}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token == "--":
+            args.extend(tokens[index:])
+            break
+        if not token.startswith("--"):
+            args.append(token)
+            continue
+        option, equals, value = token[2:].partition("=")
+        key = option.replace("-", "_")
+        if not key.isidentifier() or iskeyword(key):
+            parser.error(f"Invalid keyword for module {module}: {option!r}")
+        if key in kwargs:
+            parser.error(f"Duplicate keyword for module {module}: {key}")
+        if equals:
+            kwargs[key] = value
+        elif index < len(tokens) and not tokens[index].startswith("--"):
+            kwargs[key] = tokens[index]
+            index += 1
+        else:
+            kwargs[key] = True
+    return args, kwargs

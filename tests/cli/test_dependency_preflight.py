@@ -100,8 +100,13 @@ async def test_commands_reject_invalid_graphs_before_state_or_package_mutation(
     monkeypatch.setattr(entrypoint, "module_manager", manager)
     application = importlib.import_module("alira.cli.application")
 
-    async def start_application(manager, modules):
-        await manager.load(*modules, verify_dependencies=False)
+    async def start_application(manager, modules, *, module_args, module_kwargs):
+        await manager.load(
+            *modules,
+            verify_dependencies=False,
+            module_args=module_args,
+            module_kwargs=module_kwargs,
+        )
 
     monkeypatch.setattr(application, "run_application", start_application)
     python_resolution = AsyncMock(
@@ -242,9 +247,11 @@ async def test_default_run_synchronizes_before_source_import_and_releases_writer
     monkeypatch.setattr(manager._dependencies, "install", install)
     application = importlib.import_module("alira.cli.application")
 
-    async def application_after_sync(manager, modules):
+    async def application_after_sync(manager, modules, *, module_args, module_kwargs):
         assert "demo" in manager.modules
         assert modules == ["demo"]
+        assert module_args == {}
+        assert module_kwargs == {}
         assert not ledger.journal.exists()
         with FileLock(ledger.directory / ".lock", timeout=0):
             pass

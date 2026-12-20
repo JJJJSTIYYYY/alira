@@ -4,7 +4,7 @@
 
 ## 模块声明与模块入口
 
-仓库根目录放置 `module.yaml` 和 `main.py`。前者描述模块，后者定义生命周期。
+仓库根目录放置 `module.yaml` 和 `main.py`。前者描述模块，后者定义生命周期及可选的启动主函数。
 依赖管理命令读取模块元数据清单，无需解析或导入 Python 模块入口。下面是一个依赖数据库的模块元数据清单。
 
 ```yaml
@@ -43,6 +43,68 @@ class ReportsModule(BaseModule):
         logger.info(f"Stopping {self.name}")
 ```
 
+## 模块启动主函数与参数
+
+在 `main.py` 中定义可选的 `module_entry`，支持同步函数和异步函数。第一个位置参数固定接收内核已经创建并
+完成 `startup()` 的本模块实例，普通 CLI 值作为后续位置参数，`--name value` 作为关键词参数 `name=value`。
+可在函数签名中明确声明参数，也可使用 `*args` / `**kwargs` 接收。框架不根据类型注解转换参数值。
+
+```python
+def module_entry(
+    module: ReportsModule, command: str = "describe", *, label: str = ""
+) -> str | None:
+    if command == "describe":
+        return f"{label or module.name} {module.version}: {module.description}"
+    raise ValueError(f"Unknown startup command: {command!r}")
+```
+
+每个带参数的模块整体放在一个 shell 引号组中；无参数模块可直接写名称：
+
+```bash
+alira run 'reports describe --label "hello world"' database
+alira run --no-sync 'reports describe' 'another_module serve --port=8080'
+```
+
+框架按 shell 引号规则拆分每组，第一个字段是模块名，再区分模块位置参数与模块关键词参数。
+第一个命令相当于 `module_entry(reports_module, "describe", label="hello world")`；
+第二个命令向 `another_module` 传入位置参数 `"serve"` 和关键词参数 `port="8080"`。
+示例模块名和参数需替换为实际模块契约。
+
+`--name value` 与 `--name=value` 等价；参数名中的连字符转为下划线，例如 `--output-dir /tmp/reports`
+对应 `output_dir="/tmp/reports"`。参数值保留为字符串，包括负数和显式的空字符串。
+单横线开头的值（例如 `-2`）仍属于模块位置参数或前一个模块关键词参数的值，不声明短选项。
+无值选项传入 `True`，例如末尾的 `--verbose` 或后接另一个 `--option` 的 `--verbose`。
+若无值选项后紧跟普通值，该普通值会作为其参数值；可用 `--` 明确结束模块关键词参数解析，之后全部作为位置参数。
+参数值以 `--` 开头时使用 `--name=--value`。同一模块的关键词参数名不能重复，且归一化后必须是合法的非保留字 Python 标识符。
+Alira 的 `--no-sync`、`--sync`、`--locked`、`--frozen` 放在模块引号组外，组内同名选项传给模块。
+同一模块只能在一个引号组中携带参数；重复的无参数模块名不会重复启动实例或调用启动主函数。
+指定参数但模块未定义 `module_entry` 时，加载在调用任何 `startup()` 前报错。
+
+模块发现只保存启动主函数，不执行它。每个模块的 `startup()` 成功后，框架调用并等待该模块启动主函数，
+二者都完成后才启动其依赖方。自动补入的前置模块也会执行自己的启动主函数，没有显式参数时接收空参数列表。
+启动主函数应完成有限的参数分发，不应作为长期运行循环；模块后台服务仍由生命周期钩子管理。
+启动主函数与生命周期钩子执行时持有模块管理操作锁，不能反向调用获取同一锁的模块管理器操作。
+
+启动主函数返回 `str` 或 `None`。所有启动任务结束后，框架先打印模块依赖计划，再按模块依赖图遍历顺序
+逐一 `print` 返回字符串；并发任务的完成先后不改变文本输出顺序。`None` 不输出，空字符串输出空行。
+启动主函数自行 `print` 的文本会立即输出，不参与返回字符串收集。
+启动主函数抛普通异常、返回不支持的类型或被取消时，沿用 `startup()` 的失败或取消清理流程；
+`startup()` 失败时不会调用启动主函数。未定义启动主函数的模块继续只执行生命周期钩子。
+
+Python 调用通过 `module_args` 和 `module_kwargs` 分别传递位置参数与关键词参数：
+
+```python
+from alira.kernel.module import module_manager
+
+await module_manager.load(
+    "reports",
+    module_args={"reports": ["describe"]},
+    module_kwargs={"reports": {"label": "hello world"}},
+)
+```
+
+参数只能指向这次加载选中的模块及其前置模块；Python 调用直接提供已解析的参数名与参数值。
+
 ## 两种依赖
 
 - `required_modules` 是 Alira 前置模块列表，每项为模块名和可选的 PEP 440 约束。该列表决定启动顺序。
@@ -57,11 +119,11 @@ class ReportsModule(BaseModule):
 
 | 钩子 | 调用时机与完成含义 |
 | --- | --- |
-| `async startup() -> None` | 所有前置模块已成功就绪后调用；返回即表示该模块就绪，不能只是启动一个尚未就绪的模块后台任务 |
+| `async startup() -> None` | 所有前置模块已成功就绪后调用；等待资源就绪后返回，再执行可选的 `module_entry`，二者都完成才启动依赖方 |
 | `async shutdown() -> None` | 正常退出，或启动失败、取消后的部分资源清理；返回即表示该模块拥有的清理工作完成 |
 | `async health() -> ModuleStatus` | 调用方主动检查资源；框架不定时调用，不应隐式启动或停止服务 |
 
-独立分支并行启动。某模块 `startup()` 抛普通异常时，内核立即记录异常，跳过其后继依赖方，
+独立分支并行启动。某模块 `startup()` 或 `module_entry()` 抛普通异常时，内核立即记录异常，跳过其后继依赖方，
 保留成功的前置模块和无关分支。该失败模块立即执行 `shutdown()`；`ImportError` 会附依赖修复提示。
 因此资源应随获取随记录，清理必须能处理“只完成了一部分初始化”的状态。
 
@@ -123,6 +185,9 @@ AgentModule 与 DatabaseModule 按此顺序管理各自的 Host。
 | 术语 | 本文含义 |
 | --- | --- |
 | 模块元数据清单 | `module.yaml`；由模块作者维护，描述模块名称、版本、依赖及作者等信息。 |
-| 模块入口 | 模块根目录的 `main.py`，定义供内核发现和构造的 `BaseModule` 子类。 |
+| 模块入口 | 模块根目录的 `main.py`，定义供内核发现和构造的 `BaseModule` 子类及可选的启动主函数。 |
+| 启动主函数 | `main.py` 的 `module_entry`；在本模块 `startup()` 成功后接收实例及 CLI 参数，返回待统一输出的文本或 `None`。 |
+| 模块位置参数 | 模块引号组中未被关键词选项消耗的普通值；按出现顺序传给启动主函数的后续位置参数。 |
+| 模块关键词参数 | 模块引号组中的 `--name` 选项；以归一化后的参数名传给启动主函数的关键词参数。 |
 | 前置模块 | 在 `required_modules` 中声明的 Alira 模块；依赖方须等待这些模块成功启动后再启动。 |
 | 模块发现 | 校验所选模块及其前置模块的元数据，挂接 Python 导入路径、导入模块入口并创建模块实例；不执行启动钩子。 |

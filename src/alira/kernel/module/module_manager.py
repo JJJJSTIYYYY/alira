@@ -6,7 +6,7 @@ import json
 import platform
 import sys
 import tomllib
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType
@@ -980,16 +980,31 @@ class ModuleManager:
                         )
                 raise
 
-    async def load(self, *names: str, verify_dependencies: bool = True) -> None:
+    async def load(
+        self,
+        *names: str,
+        verify_dependencies: bool = True,
+        module_args: Mapping[str, Sequence[str]] | None = None,
+        module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
+    ) -> None:
         """Verify dependencies and start the application's selected modules once.
 
         Args:
             *names: Registered module names; no names selects every registered module.
             verify_dependencies: Check deployed requirements and installed versions.
                 CLI launch already performs this preflight before business imports.
+            module_args: Positional string arguments keyed by selected or prerequisite
+                module name. After startup, main.py's optional module_entry receives the
+                initialized instance first, followed by these arguments. Omitted
+                modules receive no arguments. Entries may be synchronous or async
+                and return str or None. Arguments require a declared module_entry.
+            module_kwargs: Keyword arguments keyed by selected or prerequisite module
+                name, forwarded as **kwargs. CLI option values are strings; options
+                without a value are True. Python callers supply already parsed keys.
 
         Raises:
-            ModuleLoadError: A module or prerequisite is unknown or the graph cycles.
+            ModuleLoadError: A module or prerequisite is unknown, the graph cycles,
+                or arguments target an unselected module or one without module_entry.
             DependencyError: Recorded requirements changed, a package version is wrong
                 or missing, or explicit dependency installation fails.
             RuntimeError: Runtime modules have already been started in this process.
@@ -997,16 +1012,22 @@ class ModuleManager:
 
         Notes:
             Named loads discover their prerequisites before importing entries.
-            The application loads only once; later calls, including after stop, are rejected. Independent
-            startups run concurrently and dependents wait for readiness.
+            The application loads only once; later calls, including after stop,
+            are rejected. Independent startups run concurrently and dependents
+            wait for readiness.
+            An optional module_entry must also finish before dependents start;
+            entry failure or cancellation follows the startup cleanup policy.
             Startup failure skips dependent modules while independent branches finish.
             Each startup exception is logged immediately by the kernel and does not
             propagate to the application. Successful modules remain running.
             Dependency paths and their results are printed together after startup tasks
-            finish; these display plans do not control scheduling. Failed startup
-            attempts are cleaned up immediately; successful modules are closed by stop
-            at application exit. Cleanup errors are logged without retries. This method
-            does not start the kernel's other lifecycle services on its own.
+            finish; these display plans do not control scheduling.
+            Entry return strings print after the plans in graph traversal order,
+            independently of task completion order; None produces no output.
+            Failed startup attempts are cleaned up immediately; successful modules
+            are closed by stop at application exit. Cleanup errors are logged
+            without retries. This method does not start the kernel's other
+            lifecycle services on its own.
         """
         async with self._lock:
             if not self._registry.discovered and (
@@ -1014,6 +1035,19 @@ class ModuleManager:
             ):
                 self.discover(names=names or None)
             graph = self._registry.graph(names or self._registry.modules.keys())
+            arguments = module_args or {}
+            keywords = module_kwargs or {}
+            for name in arguments.keys() | keywords.keys():
+                if name not in graph:
+                    raise ModuleLoadError(
+                        "Arguments target an unselected module", module=name
+                    )
+                if (
+                    arguments.get(name) or keywords.get(name)
+                ) and name not in self._registry.entries:
+                    raise ModuleLoadError(
+                        "Arguments require module_entry in main.py", module=name
+                    )
             if verify_dependencies:
                 requirements = {
                     name: self._registry.modules[name].requirements
@@ -1024,7 +1058,7 @@ class ModuleManager:
                     installed = self._dependencies.installed()
                     for name in sorted(requirements):
                         self._dependencies.verify(name, requirements[name], installed)
-            await self._runtime.load(graph)
+            await self._runtime.load(graph, arguments, keywords)
 
     async def stop(self) -> None:
         """Close runtime modules once in reverse startup order at application exit.

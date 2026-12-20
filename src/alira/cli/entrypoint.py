@@ -4,7 +4,7 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
-from alira.cli.parser import build_parser
+from alira.cli.parser import build_parser, parse_module_arguments
 from alira.kernel.module import ModuleLoadError, module_manager
 from alira.kernel.module.dependencies import DependencyError
 
@@ -23,6 +23,9 @@ async def run(argv: Sequence[str] | None = None) -> None:
         await arguments.command_handler(arguments, module_manager)
         return
 
+    arguments.modules, module_args, module_kwargs = parse_module_arguments(
+        parser, arguments.modules
+    )
     await module_manager.prepare_run(
         *arguments.modules,
         no_sync=arguments.no_sync,
@@ -43,7 +46,12 @@ async def run(argv: Sequence[str] | None = None) -> None:
 
     from alira.cli.application import run_application
 
-    await run_application(module_manager, arguments.modules)
+    await run_application(
+        module_manager,
+        arguments.modules,
+        module_args=module_args,
+        module_kwargs=module_kwargs,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:

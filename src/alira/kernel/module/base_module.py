@@ -40,7 +40,9 @@ class BaseModule(ModuleMetadata):
         register event handlers and start services.
 
         Returns:
-            None. Successful completion marks the module loaded.
+            None. The kernel then calls main.py's optional module_entry with this
+            instance and CLI arguments. The module is marked loaded after both
+            complete successfully, before its dependents can start.
 
         Raises:
             Exception: A startup failure, caught and logged immediately by the kernel.
@@ -49,7 +51,7 @@ class BaseModule(ModuleMetadata):
 
         Notes:
             Record acquired resources incrementally: shutdown may be called after
-            this hook fails or is cancelled before completion.
+            this hook or module_entry fails or is cancelled before completion.
         """
 
     async def shutdown(self) -> None:
