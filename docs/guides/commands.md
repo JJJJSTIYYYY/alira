@@ -2,6 +2,7 @@
 
 以下命令通过 `alira` 执行，也可加上 `uv run` 前缀；需要保留现有虚拟环境时使用 `uv run --no-sync alira ...`。
 占位符应替换为实际名称、路径或 URL，不能直接作为 shell 参数复制执行。
+命令对应接口、执行顺序和设计点见[命令封装与公共 Python 接口](#命令封装与公共-python-接口)。
 
 ## 源码、模块安装声明和模块依赖锁
 
@@ -65,6 +66,184 @@ Alira 运行选项写在引号组外；组内同名选项仍传给模块。无�
 模块 `startup()` 或 `module_entry()` 异常会立即打印日志，失败模块标为红色 `name[x]`，被跳过的模块标为灰色；
 汇合分支显示为 `(A -> B, C) -> D`。共享非叶子子图单独展开一次，其他位置引用名称，避免打印全部依赖路径。
 
+## 命令封装与公共 Python 接口
+
+CLI 已通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python 接口；适配器负责参数解析、打印和终端确认。本文中的 `manager` 指 `alira.kernel.module_manager`。
+“公共接口”表示可供 Python 调用，并不表示可以在模块运行期间修改部署或反复加载模块。当前不提供热重载、增量加载、定向停止模块或运行中版本替换。
+
+### 状态和职责分离
+
+| 状态 | 读取方式 | 含义 |
+| --- | --- | --- |
+| 源码存在 | 模块目录和 `module.yaml` | 有来源文件，不证明已登记、依赖已安装或服务已启动 |
+| 已登记部署 | `manager.list()`、`manager.deployments` | 安装声明中的模块；`--no-sync` 也会登记，不证明实际包环境就绪 |
+| 已注册实例 | `manager.modules` | 已发现并构造的模块实例，或调用方手工注册的实例 |
+| 已启动模块 | `manager.loaded` | 启动钩子及入口完成，且尚未关闭 |
+
+`add/install` 准备源码、安装声明、模块依赖锁和 Python 包；`discover` 才导入入口并构造实例；`load` 才执行启动钩子及 `module_entry`。三个阶段不互相替代。
+元数据和 Python 导入对象保留进程内快照，修改磁盘文件不会刷新旧对象；模块发现也只执行一次。没有用于清除这些快照或替换已加载代码的公共接口。
+
+### 接口与参数对照
+
+除 `list()` 外，表中的管理方法均需 `await`。返回 `None` 的部署操作不代表模块已经启动。
+
+| CLI | 公共 Python 接口及默认参数 | 返回值 |
+| --- | --- | --- |
+| `init` | `manager.init(path)` | 新源码目录的 `Path` |
+| `list` | `manager.list()` | 按名称排序的名称到记录版本字典 |
+| `add` | `manager.add(*sources, ref=None, manifest=None, no_sync=False, background=False, repair=False)` | `None` |
+| `install` | `manager.install(source=None, manifest=None, ref=None, no_sync=False, background=False, repair=False)` | `None` |
+| `lock` | `manager.lock(check=False, repair=False)` | `None` |
+| `sync` | `manager.sync(locked=False, frozen=False, repair=False, background=False, prune=True)` | `None` |
+| `tree` | `manager.tree(locked=False, frozen=False)` | 依赖树文本，CLI 负责打印 |
+| `remove` | `manager.remove(*names, purge=False, no_sync=False, background=False, repair=False, confirm_delete=None)` | `None` |
+| `uninstall` | `manager.uninstall(*names, background=False, repair=False, confirm_delete=None)` | `None` |
+| `migrate` | `manager.migrate()` | `None` |
+| `run` | `manager.prepare_run(...)` → `manager.discover(...)` → `lifespan()` 内的 `manager.load(...)` | 准备与加载返回 `None`；CLI 随后等待退出信号 |
+
+`install` 的 `--manifest`、`--package`、`-r` 对应同一 `manifest` 参数。`run --sync` 对应 `prepare_run(force_sync=True)`；入口位置参数和关键词参数分别使用 `module_args`、`module_kwargs`。
+`background=True` 是捕获依赖子进程输出后等待其完成，不是立即返回的后台任务；`prune` 控制是否精确清理无关包。这两项供 Python 集成使用，没有同名 CLI 开关。
+`confirm_delete` 是回收站失败后的同步授权回调，CLI 传入终端确认函数；公共删除接口不读取 stdin。
+
+模块管理器用异步操作锁串行化同实例的管理操作，部署写入另用进程文件锁串行化，默认等待上限 30 秒。
+`lock`、`sync`、`add/install`、`remove/uninstall` 和 `migrate` 检查当前模块资源是否活跃；活跃时拒绝依赖环境修改。`lock(check=True)` 也经过这个限制；`tree(frozen=True)` 直接读原模块依赖锁，不经锁定准备。
+没有按运行模块固定 Python 包版本、选择性关闭模块或自动解决版本冲突的并行机制。另一个 CLI 进程也不会向已有进程发送管理请求。
+
+### `init`：只创建源码仓库
+
+对应 `await manager.init(path)`。
+
+1. 校验目标父路径是绝对路径，目录名合法且目标不存在。
+2. 在临时目录生成 `module.yaml`、`main.py`、包标记、README 和 `src/shared` 骨架，初始版本为 `0.1.0`。
+3. 执行 Git 初始化后通过目录重命名发布；CLI 打印返回路径。
+
+刻意设计点：不登记部署、不读依赖记录、不导入业务入口、不安装包、不启动模块，也不要求先关闭已运行模块。已有目标不覆盖；生成或 Git 初始化失败不发布半成品仓库。
+
+### `list`：只读安装声明
+
+对应同步接口 `manager.list()`，CLI 增加表头后打印。
+
+1. 读取并校验当前部署的 `modules.json`；不存在时视为空部署。
+2. 按模块名称排序，返回记录版本。
+
+刻意设计点：不扫描源码，不读模块依赖锁，不验证实际包环境，不调用健康检查。因此包含 `add --no-sync` 登记的模块，不能代替 `loaded` 判断服务是否启动。损坏记录直接报错，不用空结果掩盖错误。
+
+### `add`：合并来源和部署，再安装包
+
+对应 `await manager.add(...)`。`manifest` 与位置来源、命令行 `ref` 互斥；清单中的修订逐项填写。
+
+1. 读取输入，在修改部署前确认当前模块资源未运行。
+2. 开启部署事务。模块名用于查找已有来源；绝对本地目录原地登记；ZIP/GitHub 来源先暂存校验，再发布到状态目录。`ref` 只用于 GitHub 来源。
+3. 合并原部署全部模块、本次请求及其前置依赖，检查缺失模块、版本约束、内核约束和依赖环。同名模块不能直接改指向另一目录。
+4. 联合解析 Python 依赖，固定内核包版本，生成并写入安装声明和模块依赖锁。旧锁中的其他版本仅是解析偏好。
+5. 默认安装新锁中的包并保留无关包；`no_sync=True` 仍完成源码发布、解析和部署文件写入，只跳过包安装。
+
+刻意设计点：不导入入口、不构造实例、不启动模块；再次 `add` 不会触发运行实例或代码替换。版本冲突直接报错，不暗中更换请求目标或升级运行模块。
+失败或取消会恢复本次事务的两个部署文件；已发布源码保留供重试，已发生的包变更不作完整回滚。`repair=True` 用于恢复残留事务，不用于忽略依赖冲突。
+
+### `install`：源码安装的统一入口
+
+对应 `await manager.install(source=..., ...)` 或 `await manager.install(manifest=..., ...)`。
+
+1. 公共 API 校验恰好提供 `source`、`manifest` 之一；使用清单时不得同时传命令行 `ref`。
+2. 单个来源委托 `add(source, ...)`，清单经 `install_package(path, ...)` 委托 `add(manifest=path, ...)`。
+3. 其他执行步骤、停止要求、包安装和失败恢复与 `add` 相同。
+
+刻意设计点：只保留一条部署实现；CLI 不重复判断来源组合，也不实现自己的安装算法。公共参数错误抛 `ValueError`，CLI 将其转换为用法错误。`install_package` 保留既有 Python 清单安装入口，没有额外解析或安装过程。
+
+### `lock`：检查或生成模块依赖锁
+
+对应 `await manager.lock(check=False, repair=False)`。
+
+1. 在管理操作锁内检查当前模块资源未运行，读取安装声明并校验其完整前置依赖闭包。
+2. `check=True` 只检查现有模块依赖锁新鲜度，缺失或过期直接报错，不解析、不写入。
+3. 默认模式进入部署事务：输入未变则复用原锁，否则联合解析并更新声明与模块依赖锁。`repair=True` 允许先恢复中断事务。
+
+刻意设计点：不安装包、不导入入口、不启动模块。新鲜度检查不证明普通模块包已经安装。声明损坏或前置模块未登记时不能凭空推断部署意图；CLI 的 `--check` 与 `--repair` 互斥。
+
+### `sync`：按声明或原锁准备环境
+
+对应 `await manager.sync(...)`。
+
+1. 检查模块资源未运行，在部署事务中处理残留恢复记录并读取模块依赖锁。
+2. 默认按声明恢复可恢复的缺失来源、校验完整模块依赖图；原锁无效或过期时重新解析。安装声明本身损坏仍报错。
+3. `locked=True` 要求原锁最新，先核对仍存在的来源及缺失来源记录，再按原锁恢复缺失来源，不重新解析。`frozen=True` 则直接使用已有有效锁，跳过与当前声明的新鲜度比较。
+4. 安装原锁或新锁中的确定包版本。默认 `prune=True` 清理多余包，保留内核及已安装项目 dev 依赖；`prune=False` 保留其他无关包。
+
+刻意设计点：不同于 `add`，显式 `sync` 默认精确清理；启动准备调用它时传 `prune=False`。ZIP/GitHub 发布来源可按记录和摘要恢复，本地目录或内置来源丢失时不创建替代副本。
+不重新启用未登记的磁盘源码，不导入或启动业务模块。包操作失败可能部分生效，部署文件恢复不等于 Python 环境回滚；重复同步用于收敛包状态。CLI 的 `--locked` 与 `--frozen` 互斥。
+
+### `tree`：准备一次，再读取依赖树
+
+对应 `await manager.tree(locked=False, frozen=False)`，返回文本而不打印。
+
+1. 默认调用一次 `lock()`；`locked=True` 调用一次 `lock(check=True)`；`frozen=True` 跳过锁定准备。
+2. 读取结果锁，按名称显示模块版本、声明的模块依赖和所属传递 Python 包版本；CLI 直接打印。
+
+刻意设计点：普通 `tree` 可能写锁，`locked/frozen` 不生成新锁。锁定准备已经校验输入，渲染阶段不再重复遍历元数据和检查新鲜度。
+不安装包，不加载模块；输出是锁记录，不是健康检查或实际包环境验证。两个 API 参数同时为 True 会抛 `ValueError`。默认和 locked 模式继承 `lock` 的模块活跃限制。
+
+### `remove`：删除部署声明，默认保留源码
+
+对应 `await manager.remove(*names, ...)`。
+
+1. 检查当前模块资源未运行，开启部署事务；所选名称必须在安装声明中。
+2. 确认保留的已登记模块不依赖待移除模块；`purge=True` 还检查待删目录没有包含未选中的已知来源。
+3. 读取保留模块元数据和旧锁。若 purge，则先备份并删除所选源码；回收站失败时通过 `confirm_delete(directory)` 决定是否永久删除。
+4. 解析保留模块的部署并写入新的声明和模块依赖锁。源码删除在解析前，保证包含被删嵌套来源的保留目录摘要按删除后的内容计算。
+5. 默认安装新锁所需包，再释放“旧锁拥有、新锁不再拥有”的包；保留内核和已安装 dev 依赖。`no_sync=True` 跳过包操作，仍更新部署文件及处理 purge。
+
+刻意设计点：不自动关闭任何模块，也不自动扩大删除范围；运行模块必须由现有生命周期先统一停止。默认不删除源码，后续 `sync` 也不重新登记它。
+不做全环境精确清理，不把无关手动安装包纳入永久保护。删除和后续解析、包操作失败时恢复本次源码及部署文件，包变更可能需再次同步修复；恢复也失败时异常组保留两类错误。
+公共 API 无回调或回调返回 False 时取消永久删除，不读取 stdin；CLI 回调只接受 y/Y。模块元数据、Python 导入对象和既有运行注册不因部署删除而刷新。
+
+### `uninstall`：复用带源码删除的 remove
+
+对应 `await manager.uninstall(*names, background=False, repair=False, confirm_delete=None)`，直接调用 `remove(..., purge=True)`。
+执行流程、运行模块停止要求、确认和失败恢复都与 `remove --purge` 相同，没有独立卸载算法，也不清除 Python 导入缓存。当前 CLI 和该接口不提供 `no_sync` 选项；需要只删声明和源码而不动包时，可调用 `remove(..., purge=True, no_sync=True)`。
+
+### `migrate`：转换旧依赖状态文件
+
+对应 `await manager.migrate()`。
+
+1. 要求当前部署没有安装声明和模块依赖锁，读取旧全局 JSON 与 pylock，核对摘要关系。
+2. 检查当前模块资源未运行，在部署事务中再次检查目标为空；按现有元数据校验旧版本、依赖指纹和包归属。
+3. 直接转换旧锁中的版本与归档，不重新求解或安装包。写入新声明与新 JSON 锁，保留旧文件及内容一致的 `.v1.bak` 备份。
+
+刻意设计点：迁移的是依赖状态，不是业务数据库或运行实例。目标已存在或旧输入不匹配时拒绝；失败恢复新状态并移除本次创建的备份，原文件和原有备份保留。
+
+### `run`：预检、启动一次，然后等待退出
+
+CLI 按以下顺序组合现有接口，不存在增量启动的 `kernel.start` 接口：
+
+1. 解析引号组，生成模块名称、入口位置参数和关键词参数。
+2. 调用 `await manager.prepare_run(*names, no_sync=..., locked=..., frozen=..., force_sync=...)`。默认按需同步部署环境；显式 sync 强制准备，使用 `background=True, prune=False, repair=True`。no_sync 跳过这整个阶段。
+3. 调用 `manager.discover(names=names, frozen=...)`，检查未知或不可用模块。元数据和依赖图通过后才导入入口，实例尚未启动。发现结果只生成一次。
+4. `run_application` 安装 SIGTERM 处理器并进入 `lifespan()`，依次启动 Logger、Computer、ComlinkBus、ResourceCleaner、ModuleManager。
+5. 选择非空时调用 `await manager.load(*names, verify_dependencies=False, module_args=..., module_kwargs=...)`。CLI 已先准备环境，因此此处不重复执行 Python 依赖验证；模块依赖图及入口参数仍会验证。
+6. 按依赖图启动一次。每个模块 startup 后执行可选入口，前置完成后才启动依赖方；独立分支可并行。CLI 等待退出信号，退出时逆序关闭模块和内核服务，不卸载源码或包。
+
+刻意设计点：准备环境发生在业务入口导入之前，并在进入内核生命周期前释放部署文件锁。入口参数字典按纯模块名索引；Python 调用方无需构造 shell 参数，可调用相同的准备、发现和加载接口。
+直接调用 `manager.load()` 默认会校验非空 Python requirements 的锁定版本，但不安装包，也不自动启动其他内核服务；CLI 将 `verify_dependencies=False` 仅用于已经完成预检的启动路径。
+CLI 没有模块名时仍准备部署环境、启动内核服务，但不调用 load；直接不带名称调用 `manager.load()` 则选择全部已注册模块，两者语义不同。
+
+实际启动调度一旦开始，本管理器只允许一次 load；即使模块启动失败或 stop 完成，再次 load 仍报错。既有依赖分支失败隔离、启动入口参数、延迟输出和逆序清理能力保留，不提供逐模块加载结果字典或 already_loaded 状态。
+启动钩子或入口的普通异常即时记录，跳过依赖方，独立分支继续；因此 CLI 继续运行不证明全部模块成功。依赖预检和入口导入错误直接传播，不纳入钩子的失败隔离。
+SIGTERM 请求退出，模块加载完成后进入统一清理；取消也经生命周期上下文执行清理。再次执行 alira run 是新进程，不是向已有进程提交加载请求。
+
+### 帮助、空命令与错误处理
+
+`--help` 由参数解析器打印并退出，不调用模块管理方法。没有子命令时先执行 `offer_command_install()` 再显示帮助，没有对应的 ModuleManager 操作。
+首次交互可询问安装绑定当前解释器和部署的全局启动器；可能更新用户 PATH，不安装业务模块或复制环境。非交互不询问，安装失败可重试，提示状态按部署记录。
+刻意设计点是把终端引导与模块部署分开，Python 服务直接调用管理接口，不调用交互引导。
+
+公共 API 返回数据或抛出异常，不替调用方退出进程；CLI 再转换为退出码：用法错误 2、普通依赖或文件错误通常 1、部署文件锁超时 2、包安装卸载失败 3、Ctrl+C 或取消 130，正常帮助为 0。
+源码恢复也失败时异常组保留原错误和恢复错误；CLI 对全为已处理依赖/文件错误的异常组逐项报告并取最大退出码，其他异常仍传播。启动钩子异常按上面的分支隔离规则处理，不保证非零退出。
+
+共同的 repair 处理对象是两个部署文件的事务前快照。取得部署文件锁后，残留 journal 的记录快照与当前文件相同则可清理；已经不同则要求明确修复授权。恢复不是重放原操作，不恢复运行实例或撤销已完成的包操作。
+
+执行依据：[命令适配器](../../src/alira/cli/commands)、[CLI 分发](../../src/alira/cli/entrypoint.py)、[应用启动](../../src/alira/cli/application.py)、[管理器](../../src/alira/kernel/module/module_manager.py)、[源码处理](../../src/alira/kernel/module/sources/archive.py)。内部所有权和实现分析见[模块管理实现](../development/module-management.md)。
+
 ## Python 包的保留范围
 
 Python 包安装到执行 Alira 的解释器，而不是单独的模块环境。
@@ -109,6 +288,8 @@ modules:
 回收站失败时，会询问是否永久删除剩余源码；仅输入完整的 `y` 或 `Y` 确认。
 `n`、`N`、其他输入或无法读取 stdin 均取消，恢复本次源码和状态，不卸载依赖包。
 源码删除或后续包操作失败时会尝试恢复源码、模块安装声明和模块依赖锁；已经发生的包变动需要后续 `sync` 修复。
+
+Python 删除接口不读取 stdin；回收站失败时由 `confirm_delete(directory)` 返回值决定是否永久删除，未提供回调或返回 False 时取消。
 
 崩溃后残留的依赖恢复记录 `journal.json` 的处理、`--repair` 参数及退出码见[状态恢复](troubleshooting.md#中断后的恢复)。
 `add`、`install`、`remove`、`uninstall`、`sync` 支持 `--repair`；`lock --repair` 与 `lock --check` 互斥。

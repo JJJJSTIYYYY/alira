@@ -347,11 +347,13 @@ def test_source_trash_restores_partial_failure(
         path.rename(trash / path.name)
 
     monkeypatch.setattr("send2trash.send2trash", move)
-    monkeypatch.setattr("builtins.input", lambda prompt: "n")
     if trash_fails:
         with (
             pytest.raises(DependencyError, match="cancelled"),
-            uninstall_sources([modules_root / name for name in ("one", "two", "one")]),
+            uninstall_sources(
+                [modules_root / name for name in ("one", "two", "one")],
+                confirm_delete=lambda directory: False,
+            ),
         ):
             pass
         assert (modules_root / "one/main.py").read_text() == "one"
@@ -364,8 +366,8 @@ def test_source_trash_restores_partial_failure(
     assert not list(Path(sources.config.ALIRA_HOME_TMP).glob("alira-uninstall-*"))
 
 
-@pytest.mark.parametrize("input_error", [EOFError, OSError])
-def test_source_removal_without_input_cancels(modules_root, monkeypatch, input_error):
+@pytest.mark.parametrize("confirm_delete", [None, lambda directory: False], ids=["absent", "declined"])
+def test_source_removal_without_confirmation_cancels(modules_root, monkeypatch, confirm_delete):
     directory = modules_root / "one"
     directory.mkdir()
     (directory / "main.py").write_text("original")
@@ -374,13 +376,13 @@ def test_source_removal_without_input_cancels(modules_root, monkeypatch, input_e
         raise OSError("trash unavailable")
 
     def no_input(prompt):
-        raise input_error("stdin unavailable")
+        pytest.fail("Source removal APIs must not read terminal input")
 
     monkeypatch.setattr("send2trash.send2trash", unavailable)
     monkeypatch.setattr("builtins.input", no_input)
     with (
         pytest.raises(DependencyError, match="cancelled"),
-        uninstall_sources([modules_root / "one"]),
+        uninstall_sources([modules_root / "one"], confirm_delete=confirm_delete),
     ):
         pytest.fail("Cancellation must precede dependency changes")
     assert (directory / "main.py").read_text() == "original"
@@ -403,15 +405,36 @@ def test_partial_permanent_deletion_failure_restores_source(modules_root, monkey
         return rmtree(path, *args, **kwargs)
 
     monkeypatch.setattr("send2trash.send2trash", unavailable)
-    monkeypatch.setattr("builtins.input", lambda prompt: "y")
     monkeypatch.setattr(sources.shutil, "rmtree", partial_delete)
     with (
         pytest.raises(OSError, match="deletion failed"),
-        uninstall_sources([modules_root / "one"]),
+        uninstall_sources([modules_root / "one"], confirm_delete=lambda path: path == directory),
     ):
         pytest.fail("Incomplete source deletion must not change dependencies")
     assert (directory / "main.py").read_text() == "original"
     assert (directory / "data.txt").read_text() == "data"
+
+
+def test_permanent_removal_confirmation_receives_source_and_runs_once(modules_root, monkeypatch):
+    directories = [modules_root / name for name in ("one", "two")]
+    for directory in directories:
+        directory.mkdir()
+        (directory / "main.py").touch()
+
+    def unavailable(path):
+        raise OSError("trash unavailable")
+
+    confirmations = []
+
+    def confirm(directory):
+        confirmations.append(directory)
+        return True
+
+    monkeypatch.setattr("send2trash.send2trash", unavailable)
+    with uninstall_sources(directories, confirm_delete=confirm):
+        assert not any(directory.exists() for directory in directories)
+
+    assert confirmations == [directories[0]]
 
 
 @pytest.mark.parametrize(

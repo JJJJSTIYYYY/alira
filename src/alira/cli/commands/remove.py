@@ -1,8 +1,22 @@
 """Remove declarations and exclusive packages, keeping sources by default."""
 
 from argparse import ArgumentParser, Namespace
+from pathlib import Path
 
 from alira.kernel.module import ModuleManager
+
+
+def confirm_delete(directory: Path) -> bool:
+    """Ask once before permanently deleting sources when the system trash fails."""
+    try:
+        response = input(
+            f"System trash unavailable for {directory}.\n"
+            "Permanently delete the remaining selected module sources? "
+            "This cannot be undone. [y/N]: "
+        )
+    except (EOFError, OSError):
+        return False
+    return response in {"y", "Y"}
 
 
 def configure(parser: ArgumentParser) -> None:
@@ -31,4 +45,5 @@ async def run(arguments: Namespace, manager: ModuleManager) -> None:
         purge=arguments.purge,
         no_sync=arguments.no_sync,
         repair=arguments.repair,
+        confirm_delete=confirm_delete,
     )

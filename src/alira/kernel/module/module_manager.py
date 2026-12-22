@@ -6,7 +6,7 @@ import json
 import platform
 import sys
 import tomllib
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType
@@ -660,14 +660,30 @@ class ModuleManager:
 
     async def install(
         self,
-        source: str,
+        source: str | None = None,
         *,
+        manifest: Path | str | None = None,
         ref: str | None = None,
         no_sync: bool = False,
         background: bool = False,
         repair: bool = False,
     ) -> None:
-        """Alias for add(source), preserving the module-source installation entry point."""
+        """Install one source or source manifest through the shared add operation.
+
+        Exactly one of source and manifest is required. ref applies only to a
+        single GitHub source; manifests declare revisions per source. Invalid
+        combinations raise ValueError before accessing deployment state. Other
+        options have add()'s meanings. This method does not start modules.
+        """
+        if (source is None) == (manifest is None):
+            raise ValueError("Specify either a module source or --manifest FILE")
+        if manifest is not None:
+            if ref is not None:
+                raise ValueError("Set ref per module inside the manifest")
+            await self.install_package(
+                manifest, no_sync=no_sync, background=background, repair=repair,
+            )
+            return
         await self.add(
             source, ref=ref, no_sync=no_sync, background=background, repair=repair
         )
@@ -692,6 +708,7 @@ class ModuleManager:
         no_sync: bool = False,
         background: bool = False,
         repair: bool = False,
+        confirm_delete: Callable[[Path], bool] | None = None,
     ) -> None:
         """Release declarations and exclusive packages, preserving sources by default.
 
@@ -699,8 +716,9 @@ class ModuleManager:
         including dev's transitive dependencies. Retained modules must not require
         a removed name. ``purge`` sends selected sources to the system trash before
         changing packages. If trash fails,
-        permanent deletion requires an exact y/Y confirmation; other input or
-        unavailable stdin cancels without changing packages. Errors restore
+        permanent deletion requires confirm_delete(path) to return True; missing
+        or declined confirmation cancels without changing packages. The API does
+        not read stdin. Errors restore
         sources and declaration/lock snapshots; package recovery after a package
         operation fails is an explicit sync. Purging a repository containing an
         unselected module is rejected before changing state or packages.
@@ -743,7 +761,9 @@ class ModuleManager:
                 specs = self._specifications(declaration)
                 previous = ledger.read_lock()
                 with (
-                    uninstall_sources([locations[name] for name in names])
+                    uninstall_sources(
+                        [locations[name] for name in names], confirm_delete=confirm_delete,
+                    )
                     if purge
                     else nullcontext()
                 ):
@@ -765,14 +785,18 @@ class ModuleManager:
                         )
 
     async def uninstall(
-        self, *names: str, background: bool = False, repair: bool = False
+        self, *names: str, background: bool = False, repair: bool = False,
+        confirm_delete: Callable[[Path], bool] | None = None,
     ) -> None:
         """Remove declarations, packages and sources using ``remove(purge=True)``.
 
-        If the system trash fails, only y/Y confirms permanent source deletion;
-        other input or unavailable stdin cancels before packages are changed.
+        confirm_delete is remove()'s optional permanent-deletion callback. None
+        declines permanent deletion after trash failure; this API never reads stdin.
         """
-        await self.remove(*names, purge=True, background=background, repair=repair)
+        await self.remove(
+            *names, purge=True, background=background, repair=repair,
+            confirm_delete=confirm_delete,
+        )
 
     async def prepare_run(
         self,
@@ -882,18 +906,21 @@ class ModuleManager:
             for name, record in lock["modules"].items()
         )
 
-    def tree(self, *, frozen: bool = False) -> str:
-        """Render the current lock's module and package ownership without importing entries."""
+    async def tree(self, *, locked: bool = False, frozen: bool = False) -> str:
+        """Prepare and render dependency ownership without installing packages.
+
+        Default mode refreshes a stale lock; locked checks freshness without
+        resolving. frozen reads the existing lock without checking declarations.
+        The flags are mutually exclusive. Returns text without printing. Missing
+        or invalid locks raise DependencyError; incompatible flags raise ValueError.
+        """
+        if locked and frozen:
+            raise ValueError("locked and frozen are mutually exclusive")
+        if not frozen:
+            await self.lock(check=locked)
         lock = self._dependencies.ledger.read_lock()
         if lock is None:
             raise DependencyError("Module lock is missing", hint="alira lock")
-        if not frozen:
-            declaration = self._dependencies.ledger.read()
-            specs = self._specifications(declaration)
-            if not self._dependencies.lock_is_current(declaration, specs, lock=lock):
-                raise DependencyError(
-                    "Module lock is missing or outdated", hint="alira lock"
-                )
         lines = []
         for name, record in sorted(lock["modules"].items()):
             lines.append(f"{name} v{record['version']}")

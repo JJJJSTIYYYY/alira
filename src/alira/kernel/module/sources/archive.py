@@ -327,13 +327,18 @@ async def install_source(
 
 
 @contextmanager
-def uninstall_sources(directories: Collection[Path]) -> Iterator[None]:
+def uninstall_sources(
+    directories: Collection[Path], *, confirm_delete: Callable[[Path], bool] | None = None,
+) -> Iterator[None]:
     """Back up and remove selected sources before yielding to dependency removal.
 
     Args:
         directories: Registered source directories to remove. Repeated paths are
             processed once; nested selections are covered by their outer source.
             Callers resolve paths and protect unselected nested modules beforehand.
+        confirm_delete: Optional permission callback for permanent deletion after
+            system trash failure. Receives the first failed source path and is
+            called once for the remaining selection. None declines deletion.
 
     Yields:
         None after source removal. The caller removes dependency
@@ -348,9 +353,8 @@ def uninstall_sources(directories: Collection[Path]) -> Iterator[None]:
     Notes:
         Backups use temporary subdirectories of ALIRA_HOME_TMP and are cleaned
         after successful removal or restoration.
-        System trash failure prompts once for permission to permanently delete
-        remaining sources. Only an exact y or Y response accepts; every other
-        response or unavailable input cancels. Body failure, cancellation or
+        System trash failure delegates confirmation to the caller; no terminal
+        input is read here. A false result cancels. Body failure, cancellation or
         partial removal restores sources before propagating to the caller's
         dependency transaction. No dependency records or packages are accessed.
     """
@@ -380,16 +384,8 @@ def uninstall_sources(directories: Collection[Path]) -> Iterator[None]:
                     send2trash(str(directory))
                 except OSError as exc:
                     if not confirmed:
-                        try:
-                            response = input(
-                                f"System trash unavailable: {exc}\n"
-                                "Permanently delete the remaining selected module sources? "
-                                "This cannot be undone. [y/N]: "
-                            )
-                        except (EOFError, OSError):
-                            response = ""
-                        if response not in {"y", "Y"}:
-                            raise DependencyError("Module removal cancelled") from None
+                        if confirm_delete is None or not confirm_delete(directory):
+                            raise DependencyError("Module removal cancelled") from exc
                         confirmed = True
                     permanent.add(directory)
                     shutil.rmtree(directory)

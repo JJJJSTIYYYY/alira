@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from alira.kernel.module import BaseModule
 from alira.kernel.module.dependencies import DependencyError
 from alira.kernel.module.dependencies.uv import EMPTY_LOCK
 from alira.kernel.module.metadata import module_metadata_manager
@@ -47,6 +48,55 @@ async def test_sync_preserves_removed_and_unselected_sources(managed):
     assert (manager.modules_dir / "unselected/main.py").is_file()
     manager._dependencies.install.assert_awaited()
     assert manager._dependencies.ledger.read_lock()["modules"] == {}
+
+
+async def test_tree_modes_preserve_or_refresh_deployment_without_installing(managed):
+    directory = declare(managed.modules_dir, "demo")
+    await managed.add("demo", no_sync=True)
+    snapshot = managed._dependencies.ledger.snapshot()
+    (directory / "README.md").write_text("Changed source fingerprint")
+
+    with pytest.raises(DependencyError, match="outdated"):
+        await managed.tree(locked=True)
+    assert managed._dependencies.ledger.snapshot() == snapshot
+    assert await managed.tree(frozen=True) == "demo v1"
+    assert managed._dependencies.ledger.snapshot() == snapshot
+
+    assert await managed.tree() == "demo v1"
+    assert managed._dependencies.ledger.snapshot() != snapshot
+    await managed.lock(check=True)
+    managed._dependencies.install.assert_not_awaited()
+
+
+async def test_tree_rejects_incompatible_options_before_writing(managed):
+    snapshot = managed._dependencies.ledger.snapshot()
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        await managed.tree(locked=True, frozen=True)
+    assert managed._dependencies.ledger.snapshot() == snapshot
+
+
+async def test_management_interfaces_reject_changes_while_modules_run(managed):
+    module = BaseModule("manual", "1")
+    managed.register(module)
+    await managed.load("manual", verify_dependencies=False)
+    snapshot = managed._dependencies.ledger.snapshot()
+    try:
+        for operation in (
+            lambda: managed.add("another", no_sync=True),
+            lambda: managed.install("another", no_sync=True),
+            lambda: managed.remove("manual", no_sync=True),
+            lambda: managed.uninstall("manual"),
+            managed.lock,
+            managed.sync,
+            managed.tree,
+        ):
+            with pytest.raises(DependencyError, match="Stop running modules"):
+                await operation()
+            assert managed.loaded == {"manual"}
+            assert managed.modules["manual"] is module
+            assert managed._dependencies.ledger.snapshot() == snapshot
+    finally:
+        await managed.stop()
 
 
 async def test_locked_check_and_frozen_preserve_state_on_changed_inputs(managed):
@@ -279,27 +329,28 @@ async def test_purging_a_nested_source_keeps_the_retained_parent_lock_current(
 
 
 @pytest.mark.parametrize("operation", ["remove", "uninstall"])
-@pytest.mark.parametrize("response", ["y", "Y", "n", "N", "x", "", "yes"])
+@pytest.mark.parametrize("confirmed", [False, True])
 async def test_purge_requires_confirmation_when_trash_is_unavailable(
-    managed, monkeypatch, operation, response
+    managed, monkeypatch, operation, confirmed,
 ):
     for name in ("one", "two"):
         declare(managed.modules_dir, name)
     await managed.add("one", "two", no_sync=True)
     snapshot = managed._dependencies.ledger.snapshot()
-    prompts = []
+    confirmations = []
 
     def unavailable(path):
         raise OSError("trash unavailable")
 
-    def confirm(prompt):
-        prompts.append(prompt)
-        return response
+    def confirm(directory):
+        confirmations.append(directory)
+        return confirmed
 
     monkeypatch.setattr("send2trash.send2trash", unavailable)
-    monkeypatch.setattr("builtins.input", confirm)
-    arguments = {"purge": True} if operation == "remove" else {}
-    if response in {"y", "Y"}:
+    arguments = {"confirm_delete": confirm}
+    if operation == "remove":
+        arguments["purge"] = True
+    if confirmed:
         await getattr(managed, operation)("one", "two", **arguments)
         assert managed.deployments == set()
         for name in ("one", "two"):
@@ -314,8 +365,7 @@ async def test_purge_requires_confirmation_when_trash_is_unavailable(
             assert (managed.modules_dir / name / "main.py").is_file()
         managed._dependencies.install.assert_not_awaited()
         managed._dependencies.uninstall_packages.assert_not_awaited()
-    assert len(prompts) == 1
-    assert "permanently" in prompts[0].lower()
+    assert confirmations == [managed.modules_dir / "one"]
 
 
 async def test_purge_restores_permanently_deleted_sources_when_package_removal_fails(
@@ -330,10 +380,9 @@ async def test_purge_restores_permanently_deleted_sources_when_package_removal_f
         raise OSError("trash unavailable")
 
     monkeypatch.setattr("send2trash.send2trash", unavailable)
-    monkeypatch.setattr("builtins.input", lambda prompt: "Y")
     managed._dependencies.uninstall_packages.side_effect = OSError("removal failed")
     with pytest.raises(OSError, match="removal failed"):
-        await managed.uninstall("demo")
+        await managed.uninstall("demo", confirm_delete=lambda path: path == directory)
     assert managed._dependencies.ledger.snapshot() == snapshot
     assert (directory / "main.py").is_file()
     assert (directory / "data.txt").read_text() == "original"

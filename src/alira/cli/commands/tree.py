@@ -19,6 +19,4 @@ def configure(parser: ArgumentParser) -> None:
 
 
 async def run(arguments: Namespace, manager: ModuleManager) -> None:
-    if not arguments.frozen:
-        await manager.lock(check=arguments.locked)
-    print(manager.tree(frozen=arguments.frozen))
+    print(await manager.tree(locked=arguments.locked, frozen=arguments.frozen))

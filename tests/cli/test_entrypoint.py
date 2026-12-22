@@ -7,7 +7,8 @@ from uuid import uuid4
 import pytest
 
 from alira.cli import entrypoint as cli
-from alira.kernel.module import BaseModule
+from alira.cli.commands.remove import confirm_delete
+from alira.kernel.module import BaseModule, DependencyError
 
 
 @pytest.fixture
@@ -271,19 +272,25 @@ async def test_run_help_describes_positionals_without_module_discovery(
             "install",
             ["https://github.com/example/plugin", "--ref", "v1"],
             ("https://github.com/example/plugin",),
-            {"ref": "v1", "no_sync": False, "repair": False},
+            {"manifest": None, "ref": "v1", "no_sync": False, "repair": False},
         ),
         (
             "remove",
             ["child", "base"],
             ("child", "base"),
-            {"purge": False, "no_sync": False, "repair": False},
+            {
+                "purge": False, "no_sync": False, "repair": False,
+                "confirm_delete": confirm_delete,
+            },
         ),
         (
             "remove",
             ["child", "--purge"],
             ("child",),
-            {"purge": True, "no_sync": False, "repair": False},
+            {
+                "purge": True, "no_sync": False, "repair": False,
+                "confirm_delete": confirm_delete,
+            },
         ),
         ("sync", [], (), {"locked": False, "frozen": False, "repair": False}),
         ("sync", ["--locked"], (), {"locked": True, "frozen": False, "repair": False}),
@@ -291,7 +298,10 @@ async def test_run_help_describes_positionals_without_module_discovery(
         ("sync", ["--repair"], (), {"locked": False, "frozen": False, "repair": True}),
         ("lock", [], (), {"check": False, "repair": False}),
         ("lock", ["--check"], (), {"check": True, "repair": False}),
-        ("uninstall", ["child"], ("child",), {"repair": False}),
+        (
+            "uninstall", ["child"], ("child",),
+            {"repair": False, "confirm_delete": confirm_delete},
+        ),
         ("migrate", [], (), {}),
     ],
 )
@@ -313,13 +323,74 @@ async def test_cli_module_commands_finish_without_starting_modules(
 
 
 @pytest.mark.parametrize("flag", ["--manifest", "--package", "-r"])
-async def test_cli_package_install_uses_batch_operation(application, monkeypatch, flag):
+async def test_cli_package_install_uses_install_interface(application, monkeypatch, flag):
     manager, calls, _ = application
     operation = AsyncMock()
-    monkeypatch.setattr(manager, "install_package", operation)
+    monkeypatch.setattr(manager, "install", operation)
     await cli.run(["install", flag, "package.yml"])
-    operation.assert_awaited_once_with("package.yml", no_sync=False, repair=False)
+    operation.assert_awaited_once_with(
+        None, manifest="package.yml", ref=None, no_sync=False, repair=False,
+    )
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "arguments, options",
+    [
+        ([], {"locked": False, "frozen": False}),
+        (["--locked"], {"locked": True, "frozen": False}),
+        (["--frozen"], {"locked": False, "frozen": True}),
+    ],
+)
+async def test_cli_tree_uses_complete_public_operation(
+    application, monkeypatch, capsys, arguments, options,
+):
+    manager, calls, _ = application
+    tree = AsyncMock(return_value="child v1\n  module: base")
+    monkeypatch.setattr(manager, "tree", tree)
+    monkeypatch.setattr(manager, "lock", AsyncMock(side_effect=AssertionError("CLI lock")))
+
+    await cli.run(["tree", *arguments])
+
+    tree.assert_awaited_once_with(**options)
+    assert capsys.readouterr().out == "child v1\n  module: base\n"
+    assert calls == []
+
+
+@pytest.mark.parametrize("reply, accepted", [("y", True), ("Y", True), ("yes", False), ("", False)])
+def test_cli_permanent_deletion_confirmation_is_explicit(
+    tmp_path, monkeypatch, reply, accepted,
+):
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        return reply
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert confirm_delete(tmp_path) is accepted
+    assert str(tmp_path) in prompts[0]
+    assert "permanently" in prompts[0].lower()
+
+
+@pytest.mark.parametrize("failure", [EOFError(), OSError("no terminal")])
+def test_cli_permanent_deletion_without_input_is_declined(tmp_path, monkeypatch, failure):
+    def unavailable(prompt):
+        raise failure
+
+    monkeypatch.setattr("builtins.input", unavailable)
+    assert confirm_delete(tmp_path) is False
+
+
+async def test_cli_install_preserves_deployment_errors(application, monkeypatch):
+    manager, _, _ = application
+    failure = DependencyError("source is not available")
+    monkeypatch.setattr(manager, "install", AsyncMock(side_effect=failure))
+
+    with pytest.raises(DependencyError) as caught:
+        await cli.run(["install", "module.zip"])
+
+    assert caught.value is failure
 
 
 async def test_cli_init_creates_sources_without_starting_services(application, capsys):
@@ -399,7 +470,8 @@ async def test_cli_rejects_module_commands_with_runtime_options(
 
 
 @pytest.mark.parametrize(
-    "options", [[], ["--sync"], ["--locked"], ["--frozen"], ["--no-sync"]]
+    "options",
+    [[], ["--sync"], ["--locked"], ["--frozen"], ["--no-sync"], ["--no-sync", "--frozen"]],
 )
 async def test_run_prepares_environment_before_discovery_and_startup(
     application, monkeypatch, options
@@ -410,6 +482,8 @@ async def test_run_prepares_environment_before_discovery_and_startup(
     discover = Mock(return_value=manager.modules)
 
     def discover_after_preparation(**kwargs):
+        if not discover.called:
+            assert calls == []
         prepare.assert_awaited_once_with(
             "child",
             no_sync="--no-sync" in options,

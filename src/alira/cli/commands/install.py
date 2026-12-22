@@ -1,4 +1,4 @@
-"""Compatibility entry point for adding module sources."""
+"""Install module sources through the shared management interface."""
 
 from argparse import ArgumentParser, Namespace
 
@@ -30,20 +30,13 @@ def configure(parser: ArgumentParser) -> None:
 
 
 async def run(arguments: Namespace, manager: ModuleManager) -> None:
-    if bool(arguments.source) == bool(arguments.manifest):
-        arguments.command_parser.error(
-            "Specify either a module source or --manifest FILE"
-        )
-    if arguments.manifest:
-        if arguments.ref:
-            arguments.command_parser.error("Set ref per module inside the manifest")
-        await manager.install_package(
-            arguments.manifest, no_sync=arguments.no_sync, repair=arguments.repair
-        )
-    else:
+    try:
         await manager.install(
             arguments.source,
+            manifest=arguments.manifest,
             ref=arguments.ref,
             no_sync=arguments.no_sync,
             repair=arguments.repair,
         )
+    except ValueError as exc:
+        arguments.command_parser.error(str(exc))
