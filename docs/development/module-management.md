@@ -29,6 +29,7 @@
 ### 元数据接口
 
 - `read(directory, name=None, use_cache=True)` 读取指定目录的模块元数据清单，返回完整的 `ModuleSpec`。可用 `name` 检查模块元数据清单中的模块名称是否与选中的来源名称一致。默认复用并填充进程缓存；`use_cache=False` 每次从磁盘读取和校验，不查询、不填充、不覆盖进程缓存，返回独立的最新声明。
+- `has_changes(directory)` 将磁盘上的最新模块声明与该规范化目录已缓存的声明比较，返回 `bool`。按 `ModuleMetadata` 的全部字段比较值，包含名称、版本、描述、依赖和作者信息，列表按顺序比较；降版本也算变化。源码、时间戳、YAML 格式和 `ModuleSpec.directory` 不参与比较。未缓存、文件缺失或声明无效时抛 `DependencyError`；比较不填充或覆盖缓存，重复调用始终与原快照比较。
 - `find(source)` 查询源码文件所属模块，返回同一份 `ModuleSpec`。首次查询向上查找第一个 `module.yaml`，模块不支持嵌套。
 - `names(directory)` 列出具有模块元数据清单的可见直接子目录名，不解析模块元数据清单，不校验依赖图。结果是来源目录键，外部仓库的真实模块名以模块元数据清单为准。
 
@@ -94,6 +95,8 @@ Alira 部署身份是实际加载的包目录，源码安装为 `src/alira/`，w
 uv 输出的 PEP 751 数据转换成唯一持久的 JSON 格式的模块依赖锁。归档 URL/本地路径、SHA256、上传时间等信息保留；本地归档会补齐字节哈希。安装时仅由模块依赖锁生成临时 `pylock.toml`，不把临时文件作为另一份持久真相。
 
 [`run_uv`](../../src/alira/kernel/module/dependencies/uv.py)使用独立 argv 启动 `uv pip`，显式传入当前解释器。前台依赖操作继承终端输出；后台依赖准备捕获输出并在失败时报告。两者都等待子进程完成。调用取消会杀死并回收 uv 子进程，已发生的包变更可能部分保留。
+
+`run_uv`、`resolve_requirements` 和求解结果类型 `ModuleRequirements` 属于内部实现，不从依赖包入口公开导出。CLI 与运行时集成通过 `ModuleManager` 的公共管理方法执行同一条部署流程；直接在 Alira 外执行 `pip` 或 `uv pip` 属于外部环境操作，不是另一条 Alira 管理入口。
 
 内核发行包 `alira-harness` 的适用运行时直接及传递依赖受保护；同解释器中安装的 uv 也受保护。模块包解析不得改动这些版本，内核包不写入受管 Python 包集合。卸载其他发行包前，还会解除其 RECORD 中对内核文件的重叠声明，避免删除仍由内核拥有的文件。
 

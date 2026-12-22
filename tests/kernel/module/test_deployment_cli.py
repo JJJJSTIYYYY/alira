@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from alira.kernel.module.dependencies import run_uv
+from alira.kernel.module.dependencies.uv import run_uv
 from tests.kernel.module.dependencies.test_uv import environment as environment  # noqa: PLC0414 - export the shared pytest fixture
 from tests.kernel.module.dependencies.test_uv import installed, wheel
 

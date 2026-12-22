@@ -35,6 +35,9 @@ lifespan = import_module("alira.kernel.lifespan")
 comlink = import_module("alira.kernel.comlink")
 modules = import_module("alira.kernel.module")
 dependencies = import_module("alira.kernel.module.dependencies")
+for name in ("run_uv", "resolve_requirements", "ModuleRequirements"):
+    assert name not in dependencies.__all__
+    assert not hasattr(dependencies, name)
 cli = import_module("alira.cli")
 commands = import_module("alira.cli.commands")
 assert not any(name in sys.modules for name in ("pydantic", "my_llm", "fastapi", "uvicorn"))

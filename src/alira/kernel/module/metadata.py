@@ -182,6 +182,43 @@ class ModuleMetadataManager:
             self._modules[prefix] = spec
         return spec
 
+    def has_changes(self, directory: Path | str) -> bool:
+        """Compare the current disk declaration with its cached metadata snapshot.
+
+        Args:
+            directory: Module directory already cached by read() or find(). Relative
+                paths use the working directory; symlinks resolve to their target.
+
+        Returns:
+            True if any ModuleMetadata field differs, including name, version,
+            description, dependency requirements or author details. A version
+            downgrade also counts as a change. Lists use ordered value equality.
+            Source code, file timestamps, YAML formatting and ModuleSpec.directory
+            are not compared.
+
+        Raises:
+            DependencyError: No cached snapshot exists, or the current module.yaml
+                is missing, unreadable or invalid, as described by read().
+
+        Notes:
+            Reads the latest declaration through read(use_cache=False). Never
+            populates, replaces or mutates the cache, imports Python entries or
+            changes running modules. Repeated comparisons use the original snapshot.
+
+        Example:
+            original = module_metadata_manager.read(directory)
+            changed = module_metadata_manager.has_changes(directory)
+        """
+        directory = Path(directory).resolve()
+        cached = self._modules.get(os.path.normcase(str(directory)) + os.sep)
+        if cached is None:
+            raise DependencyError(f"Module metadata is not cached: {directory}")
+        current = self.read(directory, use_cache=False)
+        return any(
+            getattr(current, item.name) != getattr(cached, item.name)
+            for item in fields(ModuleMetadata)
+        )
+
     def find(self, source: Path | str) -> ModuleSpec:
         """Return the metadata owning a source filename without loading a module.
 

@@ -1,4 +1,4 @@
-"""Public dependency contracts and uv operations."""
+"""Public dependency information and errors."""
 
 from alira.kernel.module.dependencies.types import (
     DependencyError,
@@ -7,9 +7,7 @@ from alira.kernel.module.dependencies.types import (
     DependencyLockError,
     DependencyResolutionError,
     ModuleLoadError,
-    ModuleRequirements,
 )
-from alira.kernel.module.dependencies.uv import resolve_requirements, run_uv
 
 __all__ = [
     "DependencyError",
@@ -18,7 +16,4 @@ __all__ = [
     "DependencyLockError",
     "DependencyResolutionError",
     "ModuleLoadError",
-    "ModuleRequirements",
-    "resolve_requirements",
-    "run_uv",
 ]

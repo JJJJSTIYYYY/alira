@@ -1,5 +1,6 @@
 """One metadata authority serves source lookup and all manifest consumers."""
 
+import json
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import Mock
@@ -146,6 +147,90 @@ def test_uncached_read_reports_changed_invalid_or_missing_manifest(tmp_path):
         metadata.read(root, use_cache=False)
     assert metadata.read(root) is original
     assert metadata.find(root / "worker.py") is original
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("name", "renamed"),
+        ("version", "2"),
+        ("version", "0.5"),
+        ("description", "Updated description"),
+        ("required_modules", ["base>=2"]),
+        ("required_kernel", ">=3.1"),
+        ("requirements", ["package>=2"]),
+        ("author", "Alex"),
+        ("email", "alex@example.test"),
+        ("repository", "https://example.test/repo"),
+        ("issue", "https://example.test/issues"),
+    ],
+)
+def test_has_changes_compares_metadata_without_updating_cache(tmp_path, field, value):
+    root = module(tmp_path / "example", "example")
+    metadata = ModuleMetadataManager._new_for_tests()
+    original = metadata.read(root)
+    data = {"name": "example", "version": "1", field: value}
+    (root / "module.yaml").write_text(json.dumps(data))
+
+    assert metadata.has_changes(root)
+    assert metadata.has_changes(root)
+    assert metadata.read(root) is original
+    assert metadata.find(root / "worker.py") is original
+    assert original.name == "example"
+    assert original.version == "1"
+    assert original.requirements == []
+
+
+def test_has_changes_ignores_source_and_yaml_formatting_changes(tmp_path):
+    root = module(tmp_path / "example", "example")
+    metadata = ModuleMetadataManager._new_for_tests()
+    original = metadata.read(root)
+    assert not metadata.has_changes(root)
+    (root / "main.py").write_text("raise AssertionError('new code imported')\n")
+    (root / "README.md").write_text("Updated source documentation")
+    (root / "module.yaml").write_text(
+        "# Reformatted declaration\nversion: '1'\nname: example\nrequirements: []\n"
+    )
+    assert not metadata.has_changes(root)
+    assert metadata.read(root) is original
+
+
+def test_has_changes_requires_a_cached_snapshot_without_creating_one(tmp_path):
+    root = module(tmp_path / "example", "example")
+    metadata = ModuleMetadataManager._new_for_tests()
+    metadata.read(root, use_cache=False)
+    with pytest.raises(DependencyError, match="not cached"):
+        metadata.has_changes(root)
+    (root / "module.yaml").write_text("name: example\nversion: '2'\n")
+    assert metadata.read(root).version == "2"
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_has_changes_reports_invalid_or_missing_current_declaration(tmp_path, missing):
+    root = module(tmp_path / "example", "example")
+    metadata = ModuleMetadataManager._new_for_tests()
+    original = metadata.read(root)
+    manifest = root / "module.yaml"
+    if missing:
+        manifest.unlink()
+    else:
+        manifest.write_text("name: example\nversion: '2'\nrequirements: ['-r deps.txt']\n")
+    with pytest.raises(DependencyError, match="Module not found|Invalid Python requirement"):
+        metadata.has_changes(root)
+    assert metadata.read(root) is original
+
+
+def test_has_changes_matches_relative_and_symlinked_directories(tmp_path, monkeypatch):
+    root = module(tmp_path / "example", "example")
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    metadata = ModuleMetadataManager._new_for_tests()
+    original = metadata.read(root)
+    (root / "module.yaml").write_text("name: example\nversion: '2'\n")
+    monkeypatch.chdir(tmp_path)
+    assert metadata.has_changes("example")
+    assert metadata.has_changes(alias)
+    assert metadata.read(alias) is original
 
 
 def test_independent_metadata_managers_have_independent_snapshots(tmp_path):

@@ -12,7 +12,9 @@ from zipfile import ZipFile
 import pytest
 
 from alira.kernel.module import BaseModule
-from alira.kernel.module.dependencies import DependencyError, run_uv
+from alira.kernel.module.dependencies import DependencyError
+from alira.kernel.module.dependencies.types import ModuleRequirements
+from alira.kernel.module.dependencies.uv import resolve_requirements, run_uv
 from alira.kernel.module.metadata import module_metadata_manager
 
 deployment_module = importlib.import_module(
@@ -494,11 +496,6 @@ async def test_visible_uv_progress_is_available_before_command_finishes(
 async def test_per_module_resolution_failure_preserves_uv_error_details(
     tmp_path, monkeypatch
 ):
-    from alira.kernel.module.dependencies import (
-        ModuleRequirements,
-        resolve_requirements,
-    )
-
     uv_code = importlib.import_module("alira.kernel.module.dependencies.uv")
     work = tmp_path / "work"
     work.mkdir()
