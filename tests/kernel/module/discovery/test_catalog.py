@@ -4,7 +4,7 @@ import pytest
 
 from alira.kernel.module.dependencies import DependencyError
 from alira.kernel.module.discovery.catalog import ModuleCatalog
-from alira.kernel.module.metadata import ModuleMetadataManager
+from alira.kernel.module.metadata import ModuleMetadataManager, module_metadata_manager
 
 
 def entry(root, name, manifest):
@@ -71,3 +71,25 @@ def test_selection_reports_missing_prerequisites_and_cycles(tmp_path):
     entry(tmp_path, "b", "name: b\nversion: '1'\nrequired_modules: [a]")
     with pytest.raises(DependencyError, match="cycle"):
         catalog.select(["a"])
+
+
+def test_uncached_selection_reads_latest_transitive_declarations(tmp_path):
+    consumer = entry(
+        tmp_path, "consumer", "name: consumer\nversion: '1'\nrequired_modules: [base>=1]",
+    )
+    base = entry(tmp_path, "base", "name: base\nversion: '1'")
+    catalog = ModuleCatalog(tmp_path)
+    original = catalog.select(["consumer"])
+    (consumer / "module.yaml").write_text(
+        "name: consumer\nversion: '2'\nrequired_modules: [base>=2]\n"
+    )
+    (base / "module.yaml").write_text("name: base\nversion: '2'\n")
+
+    current = catalog.select(["consumer"], use_cache=False)
+
+    assert list(current) == ["base", "consumer"]
+    assert {name: spec.version for name, spec in current.items()} == {
+        "base": "2", "consumer": "2",
+    }
+    assert module_metadata_manager.read(consumer) is original["consumer"]
+    assert module_metadata_manager.read(base) is original["base"]

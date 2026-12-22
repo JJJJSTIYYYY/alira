@@ -121,6 +121,76 @@ def installed(site):
     }
 
 
+@pytest.mark.parametrize(
+    ("operation", "source_kind"),
+    [("add", "name"), ("add", "directory"), ("add", "manifest"), ("install", "manifest")],
+)
+async def test_runtime_management_installs_latest_declarations_without_refreshing_modules(
+    environment, module_manager_factory, monkeypatch, operation, source_kind,
+):
+    root, packages, site = environment
+    sources = root / "modules"
+    sources.mkdir()
+    manager = module_manager_factory(sources)
+    base = add_module(manager, packages, "base", "leaf-pkg==1.0")
+    demo = add_module(manager, packages, "demo", "shared-pkg==1.0")
+    demo.required_modules = ["base>=1"]
+    manifest = sources / "demo/module.yaml"
+    manifest.write_text(manifest.read_text() + "required_modules: [base>=1]\n")
+    original = {
+        name: module_metadata_manager.read(sources / name) for name in ("base", "demo")
+    }
+    await manager.add("demo")
+    await manager.load("demo")
+    try:
+        assert base.running and demo.running
+        assert installed(site) == {"leaf-pkg": "1.0", "shared-pkg": "1.0"}
+        (sources / "base/module.yaml").write_text(
+            "name: base\nversion: '2.0'\nrequirements: [leaf-pkg==1.0]\n"
+        )
+        manifest.write_text(
+            "name: demo\nversion: '2.0'\nrequired_modules: [base>=2]\n"
+            "requirements: [shared-pkg==2.0]\n"
+        )
+
+        if source_kind == "manifest":
+            package = root / "package.yml"
+            package.write_text(
+                f"modules:\n  - source: {sources / 'base'}\n  - source: {sources / 'demo'}\n"
+            )
+            await getattr(manager, operation)(manifest=package)
+        else:
+            selected = (
+                ["base", "demo"] if source_kind == "name"
+                else [str(sources / name) for name in ("base", "demo")]
+            )
+            await manager.add(*selected)
+
+        assert installed(site) == {"leaf-pkg": "1.0", "shared-pkg": "2.0"}
+        assert manager.list() == {"base": "2.0", "demo": "2.0"}
+        lock = manager._dependencies.ledger.read_lock()
+        assert lock["modules"]["demo"]["required-modules"] == ["base>=2"]
+        assert lock["packages"]["shared-pkg"]["version"] == "2.0"
+        assert dict(manager.modules) == {"base": base, "demo": demo}
+        assert manager.loaded == {"base", "demo"}
+        assert base.running and demo.running
+        assert base.version == demo.version == "1.0"
+        assert demo.requirements == ["shared-pkg==1.0"]
+        assert demo.required_modules == ["base>=1"]
+        for name, snapshot in original.items():
+            assert module_metadata_manager.read(sources / name) is snapshot
+            assert snapshot.version == "1.0"
+
+        async def unexpected_sync(*args, **kwargs):
+            raise AssertionError("Prepared deployment needed another package synchronization")
+
+        monkeypatch.setattr(manager, "sync", unexpected_sync)
+        await manager.prepare_run("demo", locked=True)
+    finally:
+        await manager.stop()
+    assert not base.running and not demo.running
+
+
 @pytest.mark.parametrize("builtin_exists", [False, True])
 async def test_external_repository_installs_without_a_builtin_directory(
     environment, module_manager_factory, builtin_exists

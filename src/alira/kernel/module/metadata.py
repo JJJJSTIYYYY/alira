@@ -40,8 +40,8 @@ class ModuleMetadata:
 class ModuleSpec(ModuleMetadata):
     """Validated module manifest with its canonical source directory.
 
-    Consumers treat metadata as a process-local snapshot. Lists must not be
-    modified. No Python entry, runtime instance or dependency graph is loaded.
+    Consumers treat each specification as a read-only snapshot. Lists must not
+    be modified. No Python entry, runtime instance or dependency graph is loaded.
     """
 
     directory: Path
@@ -61,10 +61,10 @@ def validate_module_name(name: str) -> None:
 class ModuleMetadataManager:
     """Own complete module metadata shared by the kernel's consumers.
 
-    Construction performs no I/O. Each canonical module directory is read and
-    validated once, then all readers receive the same ModuleSpec. Sources must
-    not contain nested modules. Metadata remains fixed for this manager's lifetime
-    and has no refresh or invalidation interface. Dependency selection, ordering,
+    Construction performs no I/O. Cached reads share one ModuleSpec per canonical
+    directory for runtime discovery and source ownership. Uncached reads validate
+    the current declaration without reading or changing that cache. Sources must
+    not contain nested modules. Dependency selection, ordering,
     Python package installation, entry imports and lifecycle are consumer duties.
 
     All normal construction returns the process singleton. Repeated construction
@@ -101,16 +101,22 @@ class ModuleMetadataManager:
                 f"Module name {actual!r} does not match registered name {expected!r}"
             )
 
-    def read(self, directory: Path | str, *, name: str | None = None) -> ModuleSpec:
+    def read(
+        self, directory: Path | str, *, name: str | None = None, use_cache: bool = True,
+    ) -> ModuleSpec:
         """Return the complete metadata of one module directory.
 
         Args:
             directory: Directory containing module.yaml. Relative paths use the
                 current working directory. Cold lookups resolve symlinks.
             name: Optional expected module identifier, checked on every lookup.
+            use_cache: Reuse and populate the process snapshot by default. False
+                always reads and validates module.yaml from disk, without reading,
+                populating or replacing the runtime metadata cache.
 
         Returns:
-            The same ModuleSpec on subsequent reads of the canonical directory.
+            With caching, the same ModuleSpec on subsequent reads of the canonical
+            directory; otherwise a new specification of the current disk contents.
             The directory's basename may differ from the manifest name.
 
         Raises:
@@ -120,20 +126,23 @@ class ModuleMetadataManager:
 
         Notes:
             Reads only module.yaml. Does not require or inspect main.py. A failed
-            read is not cached. Successful reads never reload changed files.
+            read is not cached. Cached reads never reload changed files; management
+            operations use use_cache=False to inspect the latest declaration.
             Kernel and dependency compatibility are checked by graph resolution.
         """
-        prefix = os.path.normcase(os.path.abspath(directory)) + os.sep
-        cached = self._modules.get(prefix)
-        if cached is not None:
-            self._check_name(cached.name, name)
-            return cached
+        if use_cache:
+            prefix = os.path.normcase(os.path.abspath(directory)) + os.sep
+            cached = self._modules.get(prefix)
+            if cached is not None:
+                self._check_name(cached.name, name)
+                return cached
         directory = Path(directory).resolve()
-        prefix = os.path.normcase(str(directory)) + os.sep
-        cached = self._modules.get(prefix)
-        if cached is not None:
-            self._check_name(cached.name, name)
-            return cached
+        if use_cache:
+            prefix = os.path.normcase(str(directory)) + os.sep
+            cached = self._modules.get(prefix)
+            if cached is not None:
+                self._check_name(cached.name, name)
+                return cached
         path = directory / "module.yaml"
         try:
             data = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader)
@@ -169,7 +178,8 @@ class ModuleMetadataManager:
             except InvalidRequirement as exc:
                 raise DependencyError(f"Invalid Python requirement in {path}: {exc}") from exc
         spec = ModuleSpec(directory=directory, **data)
-        self._modules[prefix] = spec
+        if use_cache:
+            self._modules[prefix] = spec
         return spec
 
     def find(self, source: Path | str) -> ModuleSpec:

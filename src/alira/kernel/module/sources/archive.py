@@ -432,6 +432,8 @@ async def prepare_module_source(
     Notes:
         Blocking copy/download/extraction runs in a thread. Cancellation waits for that
         worker instead of deleting its workspace underneath it. No entry is imported.
+        The prepared declaration is read from disk without consulting or populating
+        the runtime metadata cache.
     """
     preparing = asyncio.create_task(
         asyncio.to_thread(prepare_source, str(source), directory, ref)
@@ -443,4 +445,4 @@ async def prepare_module_source(
         raise
     if not (root / "src").is_dir() or not (root / "main.py").is_file():
         raise DependencyError("Module source must contain module.yaml, main.py and src/")
-    return module_metadata_manager.read(root)
+    return module_metadata_manager.read(root, use_cache=False)

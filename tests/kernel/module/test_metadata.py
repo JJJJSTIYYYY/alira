@@ -103,6 +103,51 @@ def test_metadata_read_does_not_require_python_entry_or_validate_dependency_orde
     assert not (tmp_path / "main.py").exists()
 
 
+def test_uncached_reads_follow_disk_changes_without_replacing_runtime_snapshot(tmp_path):
+    root = module(tmp_path / "example", "example")
+    metadata = ModuleMetadataManager._new_for_tests()
+    original = metadata.read(root)
+    manifest = root / "module.yaml"
+    for version in ("2", "3"):
+        manifest.write_text(
+            f"name: example\nversion: '{version}'\nrequirements: [package=={version}]\n"
+        )
+        current = metadata.read(root, name="example", use_cache=False)
+        assert current.version == version
+        assert current.requirements == [f"package=={version}"]
+        assert current.directory == root.resolve()
+        assert metadata.read(root) is original
+        assert metadata.find(root / "worker.py") is original
+        assert original.version == "1"
+        assert original.requirements == []
+
+
+def test_uncached_read_does_not_seed_a_runtime_snapshot(tmp_path):
+    root = module(tmp_path / "example", "example")
+    metadata = ModuleMetadataManager._new_for_tests()
+    assert metadata.read(root, use_cache=False).version == "1"
+    (root / "module.yaml").write_text("name: example\nversion: '2'\n")
+    assert metadata.read(root).version == "2"
+
+
+def test_uncached_read_reports_changed_invalid_or_missing_manifest(tmp_path):
+    root = module(tmp_path / "example", "example")
+    metadata = ModuleMetadataManager._new_for_tests()
+    original = metadata.read(root)
+    manifest = root / "module.yaml"
+    manifest.write_text("name: renamed\nversion: '2'\n")
+    with pytest.raises(DependencyError, match="does not match"):
+        metadata.read(root, name="example", use_cache=False)
+    manifest.write_text("name: example\nversion: '2'\nrequirements: ['-r deps.txt']\n")
+    with pytest.raises(DependencyError, match="Invalid Python requirement"):
+        metadata.read(root, use_cache=False)
+    manifest.unlink()
+    with pytest.raises(DependencyError, match="Module not found"):
+        metadata.read(root, use_cache=False)
+    assert metadata.read(root) is original
+    assert metadata.find(root / "worker.py") is original
+
+
 def test_independent_metadata_managers_have_independent_snapshots(tmp_path):
     root = module(tmp_path / "example", "first")
     first = ModuleMetadataManager._new_for_tests()

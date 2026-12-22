@@ -43,6 +43,11 @@ class ModuleManager:
     declarations and the reproducible lock live in a ~/.alira namespace. Mutations
     use an event-loop lock and a process lock. Runtime hooks never hold a process lock.
     Constructing the singleton performs no filesystem writes or business imports.
+    Management operations may run while modules are active; they do not refresh
+    registered instances or invoke their lifecycle hooks. Package and source changes
+    retain each operation's explicit options, independently of loaded-module state.
+    Management reads current declarations from disk without changing the metadata
+    snapshots used by runtime discovery and source ownership.
     """
 
     _instance: ClassVar[Self | None] = None
@@ -314,13 +319,6 @@ class ModuleManager:
         """Inspect registered locations through the common static graph resolver."""
         return ModuleCatalog(self.modules_dir, self._locations(records))
 
-    def _check_idle(self) -> None:
-        """Reject dependency changes while module resources are active."""
-        if self._runtime.active:
-            raise DependencyError(
-                "Stop running modules before modifying their Python environment."
-            )
-
     async def init(self, path: Path | str) -> Path:
         """Create a standalone module repository at an absolute path.
 
@@ -368,20 +366,23 @@ class ModuleManager:
     def _specifications(
         self, declaration: dict, *, allow_missing: bool = False
     ) -> dict:
-        """Read source declarations, normally validating their complete dependency graph.
+        """Read current disk declarations and validate their complete dependency graph.
 
         Locked preflight may inspect only present sources before recovering absent
         ones from the unchanged lock. Full graph validation follows recovery.
+        Neither path reads or updates runtime metadata snapshots.
         """
         if allow_missing:
             specifications = {}
             for name, record in declaration["modules"].items():
                 directory = self._source_directory(name, record["source"])
                 if (directory / "main.py").is_file():
-                    specifications[name] = module_metadata_manager.read(directory, name=name)
+                    specifications[name] = module_metadata_manager.read(
+                        directory, name=name, use_cache=False,
+                    )
         else:
             specifications = self._catalog(declaration["modules"]).select(
-                tuple(declaration["modules"])
+                tuple(declaration["modules"]), use_cache=False,
             )
         for name, spec in specifications.items():
             record = declaration["modules"].get(name)
@@ -450,7 +451,6 @@ class ModuleManager:
         before resolving. Declared versions must match module.yaml exactly.
         """
         async with self._lock:
-            self._check_idle()
             ledger = self._dependencies.ledger
             if check:
                 declaration = ledger.read()
@@ -490,7 +490,6 @@ class ModuleManager:
         partial package changes remain available for an idempotent retry.
         """
         async with self._lock:
-            self._check_idle()
             ledger = self._dependencies.ledger
             async with ledger.transaction("sync", repair=repair):
                 try:
@@ -572,7 +571,6 @@ class ModuleManager:
         if not incoming:
             raise DependencyError("Specify a module name, source or --manifest")
         async with self._lock:
-            self._check_idle()
             ledger = self._dependencies.ledger
             async with ledger.transaction("add", repair=repair):
                 declaration = ledger.read()
@@ -593,7 +591,7 @@ class ModuleManager:
                                 "--ref requires a GitHub repository source"
                             )
                         directory = self._absolute_path(source)
-                        spec = module_metadata_manager.read(directory)
+                        spec = module_metadata_manager.read(directory, use_cache=False)
                         name = spec.name
                         if not (directory / "src").is_dir() or not (directory / "main.py").is_file():
                             raise DependencyError(
@@ -631,6 +629,7 @@ class ModuleManager:
                 specs = self._catalog(records).select(
                     tuple(dict.fromkeys((*declaration["modules"], *names))),
                     prepared=prepared,
+                    use_cache=False,
                 )
                 requested = set(names)
                 for name, spec in specs.items():
@@ -724,7 +723,6 @@ class ModuleManager:
         unselected module is rejected before changing state or packages.
         """
         async with self._lock:
-            self._check_idle()
             ledger = self._dependencies.ledger
             async with ledger.transaction("remove", repair=repair):
                 declaration = ledger.read()
@@ -956,7 +954,6 @@ class ModuleManager:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise DependencyError(f"Cannot read legacy module state: {exc}") from exc
         async with self._lock:
-            self._check_idle()
             created_backups = []
             try:
                 async with ledger.transaction("migrate"):
@@ -964,7 +961,7 @@ class ModuleManager:
                         raise DependencyError(
                             "Project state already exists; migration is unnecessary"
                         )
-                    specs = self._catalog().select(tuple(records))
+                    specs = self._catalog().select(tuple(records), use_cache=False)
                     declaration = {
                         "format": 2,
                         "requires-kernel": f">={__version__},<4",

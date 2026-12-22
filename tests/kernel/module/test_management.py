@@ -75,28 +75,75 @@ async def test_tree_rejects_incompatible_options_before_writing(managed):
     assert managed._dependencies.ledger.snapshot() == snapshot
 
 
-async def test_management_interfaces_reject_changes_while_modules_run(managed):
-    module = BaseModule("manual", "1")
+@pytest.mark.parametrize(
+    ("operation", "no_sync"),
+    [
+        ("add", False),
+        ("add", True),
+        ("install", False),
+        ("install", True),
+        ("remove", False),
+        ("remove", True),
+        ("uninstall", False),
+        ("lock", False),
+        ("sync", False),
+        ("tree", False),
+    ],
+)
+async def test_management_updates_deployment_without_changing_running_modules(
+    managed, monkeypatch, operation, no_sync
+):
+    directory = declare(managed.modules_dir, "demo")
+    declare(managed.modules_dir, "another")
+    await managed.add("demo", no_sync=True)
+    module = BaseModule("demo", "1")
+    module.startup = AsyncMock()
+    module.shutdown = AsyncMock()
     managed.register(module)
-    await managed.load("manual", verify_dependencies=False)
+    await managed.load("demo", verify_dependencies=False)
     snapshot = managed._dependencies.ledger.snapshot()
+    monkeypatch.setattr("send2trash.send2trash", shutil.rmtree)
     try:
-        for operation in (
-            lambda: managed.add("another", no_sync=True),
-            lambda: managed.install("another", no_sync=True),
-            lambda: managed.remove("manual", no_sync=True),
-            lambda: managed.uninstall("manual"),
-            managed.lock,
-            managed.sync,
-            managed.tree,
-        ):
-            with pytest.raises(DependencyError, match="Stop running modules"):
-                await operation()
-            assert managed.loaded == {"manual"}
-            assert managed.modules["manual"] is module
-            assert managed._dependencies.ledger.snapshot() == snapshot
+        if operation in {"add", "install"}:
+            await getattr(managed, operation)("another", no_sync=no_sync)
+            expected = {"demo": "1", "another": "1"}
+        elif operation == "remove":
+            await managed.remove("demo", no_sync=no_sync)
+            assert directory.exists()
+            expected = {}
+        elif operation == "uninstall":
+            await managed.uninstall("demo")
+            assert not directory.exists()
+            expected = {}
+        else:
+            (directory / "README.md").write_text("Changed source fingerprint")
+            result = await getattr(managed, operation)()
+            if operation == "tree":
+                assert result == "demo v1"
+                assert await managed.tree(locked=True) == result
+                assert await managed.tree(frozen=True) == result
+            expected = {"demo": "1"}
+
+        ledger = managed._dependencies.ledger
+        assert ledger.snapshot() != snapshot
+        assert managed.list() == expected
+        assert set(ledger.read_lock()["modules"]) == set(expected)
+        await managed.lock(check=True)
+        assert managed.loaded == {"demo"}
+        assert dict(managed.modules) == {"demo": module}
+        module.startup.assert_awaited_once()
+        module.shutdown.assert_not_awaited()
+        if operation in {"add", "install", "remove", "sync", "uninstall"} and not no_sync:
+            managed._dependencies.install.assert_awaited_once()
+        else:
+            managed._dependencies.install.assert_not_awaited()
+        if operation in {"remove", "uninstall"} and not no_sync:
+            managed._dependencies.uninstall_packages.assert_awaited_once()
+        else:
+            managed._dependencies.uninstall_packages.assert_not_awaited()
     finally:
         await managed.stop()
+    module.shutdown.assert_awaited_once()
 
 
 async def test_locked_check_and_frozen_preserve_state_on_changed_inputs(managed):
@@ -169,22 +216,43 @@ async def test_cancelled_package_install_restores_files_but_retains_source(
     assert (manager.modules_dir / "after/main.py").is_file()
 
 
-async def test_declared_version_mismatch_requires_explicit_add(
-    managed, module_manager_factory, monkeypatch,
-):
+async def test_declared_version_mismatch_requires_explicit_add(managed):
     directory = declare(managed.modules_dir, "demo")
     await managed.add("demo", no_sync=True)
+    original = module_metadata_manager.read(directory)
     snapshot = managed._dependencies.ledger.snapshot()
     (directory / "module.yaml").write_text("name: demo\nversion: '2'")
-    # Model the fresh singleton state of the next CLI process.
-    monkeypatch.setattr(module_metadata_manager, "_modules", {})
-    restarted = module_manager_factory(managed.modules_dir)
-    restarted._dependencies.ledger = managed._dependencies.ledger
     with pytest.raises(DependencyError, match="declares version"):
-        await restarted.lock()
+        await managed.lock()
     assert managed._dependencies.ledger.snapshot() == snapshot
-    await restarted.add("demo", no_sync=True)
-    assert restarted._dependencies.ledger.read_lock()["modules"]["demo"]["version"] == "2"
+    await managed.add("demo", no_sync=True)
+    assert managed._dependencies.ledger.read_lock()["modules"]["demo"]["version"] == "2"
+    assert module_metadata_manager.read(directory) is original
+    assert original.version == "1"
+
+
+@pytest.mark.parametrize(
+    "operation", ["add", "install", "lock", "sync", "tree", "remove", "uninstall", "prepare_run"],
+)
+async def test_management_rejects_latest_invalid_declaration_despite_runtime_cache(
+    managed, operation,
+):
+    directory = declare(managed.modules_dir, "demo")
+    declare(managed.modules_dir, "another")
+    await managed.add("demo", "another", no_sync=True)
+    original = module_metadata_manager.read(directory)
+    snapshot = managed._dependencies.ledger.snapshot()
+    (directory / "module.yaml").write_text(
+        "name: demo\nversion: '1'\nrequirements: ['-r deps.txt']\n"
+    )
+
+    args = ("another",) if operation in {"add", "install", "remove", "uninstall"} else ()
+    with pytest.raises(DependencyError, match="Invalid Python requirement"):
+        await getattr(managed, operation)(*args)
+
+    assert managed._dependencies.ledger.snapshot() == snapshot
+    managed._dependencies.install.assert_not_awaited()
+    assert module_metadata_manager.read(directory) is original
 
 
 async def test_locked_operations_reject_a_lock_pointing_to_a_different_repository(
@@ -229,13 +297,26 @@ async def test_migration_reuses_old_artifacts_without_resolving(
         AsyncMock(side_effect=AssertionError("Migration resolved packages")),
     )
     old = {path: path.read_bytes() for path in home.iterdir()}
-    await manager.migrate()
-    assert manager.deployments == {"demo"}
-    for path, content in old.items():
-        assert path.read_bytes() == content
-        assert path.with_name(path.name + ".v1.bak").read_bytes() == content
-    manager._dependencies.install.assert_not_awaited()
-    await manager.lock(check=True)
+    module = BaseModule("demo", "1")
+    module.startup = AsyncMock()
+    module.shutdown = AsyncMock()
+    manager.register(module)
+    await manager.load("demo", verify_dependencies=False)
+    try:
+        await manager.migrate()
+        assert manager.deployments == {"demo"}
+        for path, content in old.items():
+            assert path.read_bytes() == content
+            assert path.with_name(path.name + ".v1.bak").read_bytes() == content
+        manager._dependencies.install.assert_not_awaited()
+        await manager.lock(check=True)
+        assert manager.loaded == {"demo"}
+        assert dict(manager.modules) == {"demo": module}
+        module.startup.assert_awaited_once()
+        module.shutdown.assert_not_awaited()
+    finally:
+        await manager.stop()
+    module.shutdown.assert_awaited_once()
 
 
 async def test_external_module_does_not_require_a_builtin_source_root(

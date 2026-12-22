@@ -53,6 +53,7 @@ class ModuleCatalog:
         *,
         prepared: Mapping[str, ModuleSpec] | None = None,
         registered: Mapping[str, ModuleMetadata] | None = None,
+        use_cache: bool = True,
     ) -> dict[str, ModuleSpec]:
         """Read a selected source closure and order prerequisites before dependents.
 
@@ -62,6 +63,9 @@ class ModuleCatalog:
                 Other prerequisite specifications are read from this catalogue's root.
             registered: Existing runtime instances satisfying graph dependencies.
                 They participate in validation but need no further imports.
+            use_cache: Reuse runtime metadata snapshots by default. False reads
+                each unprepared source's latest declaration without changing those
+                snapshots; installation management uses this mode.
 
         Returns:
             Name/spec mapping in topological order, including transitive prerequisites.
@@ -81,7 +85,9 @@ class ModuleCatalog:
                     if self.locations is not None and name in self.locations
                     else module_directory(self.directory, name)
                 )
-                selected[name] = module_metadata_manager.read(directory, name=name)
+                selected[name] = module_metadata_manager.read(
+                    directory, name=name, use_cache=use_cache,
+                )
                 if not (directory / "main.py").is_file():
                     raise DependencyError(f"Module source is missing: {directory / 'main.py'}")
             return selected[name]
