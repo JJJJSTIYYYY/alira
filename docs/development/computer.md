@@ -4,7 +4,7 @@
 
 调用参数、异常、重试和取消契约集中在[子进程计算](../modules/computer.md)。
 
-[`Computer`](../../src/alira/shared/computer.py) 属于 shared 的应用基础设施，可通过 `from alira.shared import computer` 导入 Computer 全局单例；重复调用 `Computer()` 返回相同对象，保留已有状态。shared 不依赖内核或业务模块，由内核 `initialize()` 将单例注册到 `auto_init`。导入时不创建任务或进程；`start()` 读取并校验 `COMPUTER.pool_size` 和 `COMPUTER.keep_alive_ms`，执行一次计算进程预热，启动一个子进程并等待其就绪，首次计算无需再冷启动进程。只有启动完成后才能调用 `compute()`，业务调用方无需单独启停。退出时模块与事件总线先停止，Computer 随后回收全部进程，日志最后关闭。
+[`Computer`](../../src/alira/shared/computer.py) 属于 shared 的应用基础设施，可通过 `from alira.shared import computer` 导入 Computer 全局单例；重复调用 `Computer()` 返回相同对象，保留已有状态。shared 不依赖内核或业务模块，由内核 `initialize()` 将单例注册到 `auto_init`。导入时不创建任务或进程；`start()` 读取并校验 `COMPUTER.pool_size` 和 `COMPUTER.keep_alive_ms`，执行一次计算进程预热，启动一个子进程并等待其就绪，首次计算无需再冷启动进程。只有启动完成后才能调用 `compute()`，业务调用方无需单独启停。计算子进程忽略 `SIGINT`，终端中断只由父进程处理并触发统一关闭；退出时模块与事件总线先停止，Computer 随后回收全部进程，日志最后关闭。
 
 Computer 全局单例通过 FIFO 计算任务队列将计算任务分给至多 `pool_size` 个标准库计算单进程执行器。每个计算单进程执行器先运行无业务副作用的计算进程预热调用，确认启动成功后才提交业务函数；启动或提交失败的计算单进程执行器会被关闭，不复用其待执行计算任务队列。额外进程空闲超时后在线程中关闭计算单进程执行器并等待进程退出，退出完成前继续占用名额；最后一个可用进程不因空闲退出。最后一个进程崩溃后会补充进程并执行计算进程预热；若操作系统资源不足，后台计算进程预热失败会记录错误，后续任务仍可触发创建。实例不保留已完成的计算结果，没有额外的周期清理循环，不登记到 ResourceCleaner。
 

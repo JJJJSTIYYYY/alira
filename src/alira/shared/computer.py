@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import multiprocessing
 import os
+import signal
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
@@ -19,6 +20,11 @@ R = TypeVar("R")
 
 async def _await_result(result: Awaitable[R]) -> R:
     return await result
+
+
+def _ignore_sigint() -> None:
+    """Leave terminal interrupt handling to the parent process."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
 def _invoke(
@@ -284,6 +290,7 @@ class Computer:
             try:
                 executor = ProcessPoolExecutor(
                     max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_ignore_sigint,
                 )
                 # Never put user work in an executor whose startup may still fail.
                 await asyncio.wrap_future(executor.submit(os.getpid))

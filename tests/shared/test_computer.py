@@ -4,6 +4,7 @@ import asyncio
 import gc
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -53,6 +54,10 @@ def _raise_control(kind):
     if kind == "interrupt":
         raise KeyboardInterrupt("child interrupt")
     raise asyncio.CancelledError("child cancellation")
+
+
+def _sigint_is_ignored():
+    return signal.getsignal(signal.SIGINT) is signal.SIG_IGN
 
 
 async def _raise_control_async(kind):
@@ -583,6 +588,11 @@ if __name__ == "__main__":
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == "parent survived and children joined"
+
+
+async def test_child_process_ignores_sigint():
+    async with _running_computer() as instance:
+        assert await instance.compute(_sigint_is_ignored)
 
 
 async def test_queued_cancellation_does_not_strand_later_waiter(tmp_path, monkeypatch):
