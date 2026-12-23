@@ -282,6 +282,21 @@ async def test_adding_a_registered_name_is_independent_of_cwd(
     assert external_manager.list() == {"example": "1.0"}
 
 
+@pytest.mark.parametrize("operation", ["add", "install"])
+async def test_local_source_paths_resolve_relative_to_cwd(
+    external_manager, tmp_path, monkeypatch, operation
+):
+    manager = external_manager
+    root = repository(tmp_path / "repos" / "example", "example")
+    monkeypatch.chdir(tmp_path / "repos")
+
+    await getattr(manager, operation)("./example", no_sync=True)
+
+    assert manager.list() == {"example": "1.0"}
+    record = manager._dependencies.ledger.read()["modules"]["example"]
+    assert record["source"] == {"type": "directory", "path": str(root)}
+
+
 async def test_existing_builtin_can_be_readded_by_its_absolute_location(
     external_manager,
 ):

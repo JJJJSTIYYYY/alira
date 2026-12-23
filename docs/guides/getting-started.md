@@ -38,13 +38,13 @@ uv run alira
 无需复制到内置目录，也无需手工设置 `PYTHONPATH`：
 
 ```bash
-alira init /absolute/path/my_module
-alira add /absolute/path/my_module
+alira init my_module
+alira add ./my_module
 alira list
 alira run my_module
 ```
 
-`init` 创建独立 Git 仓库；已有仓库可直接 `add`。内核持久记录绝对路径，从其他工作目录执行也能找到这些模块。
+`init` 创建独立 Git 仓库，`my_module` 等相对路径基于当前工作目录；`add` 登记本地源码目录时同样按当前工作目录解析相对路径，并持久记录解析后的绝对路径。`add` 的裸模块名按已登记模块名或内置模块查找；登记当前目录下的源码目录时使用带路径的写法，如 `./my_module`。已有仓库可直接 `add`。从其他工作目录执行也能找到这些模块。
 `list` 只列出已通过 `add` / `install` 登记的模块及其记录版本，不扫描或导入源码、不启动服务或安装依赖。
 尚未登记的内置模块或外部源码不会列出；`--no-sync` 登记的模块也会列出，这不代表其 Python 依赖已经安装。
 内置模块根固定为该 Alira 部署的 `alira/modules/`；独立外部仓库通过 `add` 登记。详见[命令与依赖管理](commands.md)。

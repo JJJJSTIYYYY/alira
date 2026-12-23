@@ -4,8 +4,8 @@
 
 ## 源码组织
 
-`alira init /absolute/path/module` 创建独立 Git 仓库和最小源码骨架，不声明部署、不安装依赖、不启动模块。
-通过 `alira add /absolute/path/module` 原地登记；模块无需位于 Alira 源码仓库内。初始化需要 Git 命令可用。
+`alira init path` 创建独立 Git 仓库和最小源码骨架；相对路径基于当前工作目录，例如 `alira init module` 在当前目录创建 `module`。不声明部署、不安装依赖、不启动模块。
+通过 `alira add path` 原地登记，相对路径基于当前工作目录；模块无需位于 Alira 源码仓库内。初始化需要 Git 命令可用。
 目标路径已存在或是符号链接时初始化失败，不创建替代目标；Git 初始化使用模块自己的仓库路径，不继承 `GIT_DIR`、`GIT_WORK_TREE` 等仓库路径覆盖。
 
 ```text

@@ -6,7 +6,11 @@ from alira.kernel.module import module_manager
 
 
 def configure(parser: ArgumentParser) -> None:
-    parser.add_argument("source", nargs="?", help="Local ZIP/directory or GitHub URL")
+    parser.add_argument(
+        "source",
+        nargs="?",
+        help="Local ZIP/directory (relative paths use the current directory) or GitHub URL",
+    )
     parser.add_argument(
         "--manifest",
         "--package",

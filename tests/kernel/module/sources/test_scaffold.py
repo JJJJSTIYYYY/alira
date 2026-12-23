@@ -108,11 +108,20 @@ async def test_init_rejects_invalid_names_without_creating_sources(manager, name
     assert list(manager.modules_dir.iterdir()) == [manager.modules_dir / "__init__.py"]
 
 
-@pytest.mark.parametrize("path", ["relative", "../outside"])
-async def test_init_requires_an_absolute_destination(manager, path):
-    with pytest.raises(DependencyError, match="absolute"):
-        await manager.init(path)
-    assert list(manager.modules_dir.iterdir()) == [manager.modules_dir / "__init__.py"]
+@pytest.mark.parametrize("path", ["demo", "nested/demo"])
+async def test_init_resolves_relative_destination_from_the_working_directory(
+    manager, tmp_path, monkeypatch, path
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
+    directory = await manager.init(path)
+
+    expected = (workspace / path).resolve()
+    assert directory == expected
+    assert (directory / "main.py").is_file()
+    assert (directory / ".git").is_dir()
 
 
 @pytest.mark.parametrize("kind", ["directory", "file", "symlink"])

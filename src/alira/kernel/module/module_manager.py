@@ -281,11 +281,8 @@ class ModuleManager:
 
     @staticmethod
     def _absolute_path(path: Path | str) -> Path:
-        """Require an explicit absolute location at command/API boundaries."""
-        directory = Path(path).expanduser()
-        if not directory.is_absolute():
-            raise DependencyError(f"Use an absolute module path: {path}")
-        return directory.resolve()
+        """Resolve a local module source path against the current directory."""
+        return Path(path).expanduser().resolve()
 
     @property
     def _working_directory(self) -> Path:
@@ -324,10 +321,11 @@ class ModuleManager:
         return ModuleCatalog(self.modules_dir, self._locations(records))
 
     async def init(self, path: Path | str) -> Path:
-        """Create a standalone module repository at an absolute path.
+        """Create a standalone module repository at a path.
 
         Args:
-            path: Absolute destination whose final component is a Python identifier.
+            path: Destination whose final component is a Python identifier.
+                Relative paths resolve against the current working directory.
                 The generated declaration uses this name and version "0.1.0".
 
         Returns:
@@ -338,8 +336,8 @@ class ModuleManager:
             and health hooks.
 
         Raises:
-            DependencyError: The path is relative, its final component is not a
-                module identifier, the destination exists, or Git initialization fails.
+            DependencyError: The final component is not a module identifier, the
+                destination exists, or Git initialization fails.
             OSError: Writing the skeleton or launching Git failed.
 
         Notes:
@@ -351,7 +349,9 @@ class ModuleManager:
             module in the destination; no overwrite or merge mode is provided.
         """
         destination = Path(path).expanduser()
-        directory = self._absolute_path(destination.parent) / destination.name
+        if not destination.is_absolute():
+            destination = Path.cwd() / destination
+        directory = destination.parent.resolve() / destination.name
         async with self._lock:
             return initialize_module(directory.parent, directory.name)
 
@@ -547,14 +547,15 @@ class ModuleManager:
         background: bool = False,
         repair: bool = False,
     ) -> None:
-        """Register modules by name, absolute repository path, ZIP or GitHub URL.
+        """Register modules by name, local repository path, ZIP or GitHub URL.
 
         Local directories stay in place, including their Git history; their declared
         name need not match the checkout directory. ZIPs and GitHub snapshots publish
         under this installation's state directory, preserving the Alira package.
-        Prerequisites are included automatically. Manifest paths resolve relative to
-        the manifest. Published sources survive later failures for idempotent retry.
-        ``no_sync`` writes declarations and the lock without changing packages.
+        Local paths resolve relative to the current working directory. Prerequisites
+        are included automatically. Manifest paths resolve relative to the manifest.
+        Published sources survive later failures for idempotent retry. ``no_sync``
+        writes declarations and the lock without changing packages.
 
         Raises:
             DependencyError: Sources or declarations are invalid, names conflict,

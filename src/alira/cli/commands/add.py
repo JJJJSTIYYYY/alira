@@ -7,7 +7,9 @@ from alira.kernel.module import module_manager
 
 def configure(parser: ArgumentParser) -> None:
     parser.add_argument(
-        "names", nargs="*", help="Module names, local ZIPs/directories or GitHub URLs"
+        "names",
+        nargs="*",
+        help="Module names, local ZIPs/directories (relative paths use the current directory) or GitHub URLs",
     )
     parser.add_argument(
         "--manifest", metavar="FILE", help="Read module sources from a YAML manifest"

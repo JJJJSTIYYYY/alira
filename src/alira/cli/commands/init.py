@@ -6,7 +6,10 @@ from alira.kernel.module import module_manager
 
 
 def configure(parser: ArgumentParser) -> None:
-    parser.add_argument("path", help="Absolute path of the new module Git repository")
+    parser.add_argument(
+        "path",
+        help="Path of the new module Git repository; relative paths use the current directory",
+    )
     parser.set_defaults(command_handler=run)
 
 
