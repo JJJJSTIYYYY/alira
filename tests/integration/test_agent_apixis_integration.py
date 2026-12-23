@@ -105,7 +105,7 @@ async def test_server_lifespan_handles_local_events_health_and_shutdown(
         received.set()
 
     try:
-        async with kernel_lifecycle.lifespan(), app.router.lifespan_context(app):
+        async with kernel_lifecycle(), app.router.lifespan_context(app):
             assert get_event_runtime_status().running
             await post_event(
                 event_type=EventType.WORKFLOW, event_name="alira.migration.health"

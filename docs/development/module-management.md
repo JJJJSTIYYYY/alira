@@ -64,7 +64,7 @@
 
 发现流程使用同一份静态模块元数据，不从模块实例反推模块元数据。管理命令无需导入入口，也无法由模块元数据清单推断服务健康状态。
 
-`run` 不带模块名时只启动内核。有选择时，`discover(names=...)` 先校验所选模块及其全部传递前置模块的模块元数据清单，外部仓库通过 ModuleFinder 挂接，模块入口按前置顺序导入。`ComlinkBus` 通过元数据管理中心查询源码归属。源码归属解析与模块发现、实例化和启动相互独立。Apixis 负责事件订阅声明收集、对象注册和注销。
+`manager.run()` 不带模块名时只执行模块部署预检，不发现或加载业务模块；CLI 的内核启动由 application 独立负责。有选择时，`discover(names=...)` 先校验所选模块及其全部传递前置模块的模块元数据清单，外部仓库通过 ModuleFinder 挂接，模块入口按前置顺序导入。`ComlinkBus` 通过元数据管理中心查询源码归属。源码归属解析与模块发现、实例化和启动相互独立。Apixis 负责事件订阅声明收集、对象注册和注销。
 
 内核查找每个 `main.py` 本地定义的唯一 `BaseModule` 子类，用模块元数据清单字段构造实例。没有实现类的入口记入 `unavailable`。成功发现后复用同一批实例。入口导入或构造失败会释放本次查找器并丢弃本次待登记的实例。Python 已成功导入的模块仍可能被缓存。入口异常直接传播，`startup()` 的失败隔离仅适用于启动钩子。
 
@@ -116,6 +116,14 @@ ModuleManager 的 asyncio 锁串行化同实例操作，DependencyLedger 的并�
 
 ## 模块启动和清理
 
+`ModuleManager.run` 是 CLI 与运行时调用共用的模块启动编排入口：先完成 `prepare_run`，再按需发现和检查所选模块，最后调用 `load(verify_dependencies=False)`。空模块选择只执行部署预检，不调用业务模块加载。该接口不读取内核启动状态，不登记或启停内核服务，不打印应用 Logo。依赖解析、版本检查与冻结模块依赖锁模式沿用原规则。
+
+内核生命周期由 application 或显式 `initialize()` / `auto_init.start()` 持有。CLI 的 `run_application` 在内核尚未尝试启动时调用 `initialize()`，按 Logger、Computer、ComlinkBus、ResourceCleaner、ModuleManager 的顺序登记全局服务，再执行 `auto_init.start()`；已启动内核由它复用。模块管理器不依赖这条内核组装路径。AutoInit 的 `status` 按 `idle` → `starting` → `running` → `stopping` → `stopped` 转移，并暴露同名布尔属性供状态判断复用，`transition_to()` 拒绝其他转移；`auto_init.started` 表示曾尝试启动，`auto_init.running` 表示全部服务已经就绪，`auto_init.active` 表示仍有待清理的注册服务。`start()` 串行化并发启动检查，返回 `True` 表示本次完成启动、`False` 表示复用已运行服务；负责首次服务启动的调用在失败或取消时清理已登记服务后传播错误，取消等待启动锁的其他调用不会取消实际启动。
+
+CLI 的 `entrypoint.run` 只解析和分发命令，所有命令适配器直接使用全局单例，不接受管理器实例。`commands.run` 适配器完成引号组解析和 CLI 用法错误转换，再调用 `run_application`；application 打印应用输出、安装信号处理器并登记和启动内核后，将全部模块选项转发给全局 `module_manager.run`，并负责退出等待和最终关闭。因此 CLI 的模块依赖预检、模块发现发生在内核服务启动之后，但在业务模块 startup 之前。application 的 finally 在 `auto_init.active` 为真时调用统一 stop，继续清理中断后剩余的服务；模块接口本身不执行内核关闭。显式 Python 应用先调用 `initialize()`，再以 `await auto_init.start()` 和 `finally` 中的 `await auto_init.stop()` 包围 `manager.run()`，或由自己的 application 以同样职责管理内核。
+
+`protect_running` 默认关闭；开启后允许增量发现与加载，复用已注册实例，调度器直接完成已 loaded 的节点，不再次执行 startup 或入口。新增模块仍经过原有依赖图校验，保护参数不提供已有实例与最新声明的版本一致性保证。模块管理操作锁串行化加载请求；取消新增模块启动仅清理本次未完成节点，既有内核和已经成功启动的模块保留到全局 stop。退出时按注册逆序停止内核服务，先关闭模块，再依次关闭 ResourceCleaner、ComlinkBus、Computer 和 Logger；stop 后禁止再次加载。
+
 [ModuleRuntime](../../src/alira/kernel/module/runtime/lifecycle.py)只消费预先校验的模块依赖图，不负责安装依赖。TopologicalSorter 决定可启动节点；为当前依赖已满足的模块节点创建并发任务，有依赖关系的模块须等所有前置模块成功加入 `loaded`。
 
 `startup()` 的普通异常立即日志化。失败模块清理部分资源，只跳过后继依赖方，其他分支继续；失败不自动使 CLI 退出。导入依赖错误会补充同步提示，但模块入口导入错误发生在 runtime 之外。`ModuleManager.load()` 在模块管理操作锁内执行，hook 不应重新进入需要该模块管理操作锁的管理方法。
@@ -132,3 +140,4 @@ ModuleManager 的 asyncio 锁串行化同实例操作，DependencyLedger 的并�
 | 模块安装声明 | `modules.json`；记录当前 Alira 部署要管理的模块、版本及源码位置，不表示模块已经启动。 |
 | 模块依赖锁 | `modules.lock.json`；记录模块源码信息、Python 依赖版本和包归属，由 Alira 管理。 |
 | 依赖恢复记录 | `journal.json`；保存修改依赖状态前的文件快照等恢复信息，不是应用运行日志。 |
+| application | 持有内核服务生命周期的应用外层；模块启动接口在其管理的内核生命周期内运行。 |

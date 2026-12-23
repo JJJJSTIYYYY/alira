@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser, Namespace
 
-from alira.kernel.module import ModuleManager
+from alira.kernel.module import module_manager
 
 
 def configure(parser: ArgumentParser) -> None:
@@ -29,9 +29,9 @@ def configure(parser: ArgumentParser) -> None:
     parser.set_defaults(command_handler=run, command_parser=parser)
 
 
-async def run(arguments: Namespace, manager: ModuleManager) -> None:
+async def run(arguments: Namespace) -> None:
     try:
-        await manager.install(
+        await module_manager.install(
             arguments.source,
             manifest=arguments.manifest,
             ref=arguments.ref,

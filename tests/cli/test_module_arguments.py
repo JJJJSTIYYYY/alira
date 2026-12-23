@@ -2,7 +2,8 @@
 
 import pytest
 
-from alira.cli.parser import build_parser, parse_module_arguments
+from alira.cli.commands.run import parse_module_arguments
+from alira.cli.parser import build_parser
 
 
 @pytest.mark.parametrize(

@@ -55,6 +55,7 @@ class ModuleRegistry:
 
     def discover(
         self, locations: Mapping[str, Path], names: Collection[str] | None = None,
+        *, incremental: bool = False,
     ) -> Mapping[str, BaseModule]:
         """Read the selected manifests before importing any lifecycle classes.
 
@@ -67,8 +68,10 @@ class ModuleRegistry:
         An entry without a lifecycle class is unavailable. Import or construction
         failure rolls back pending instances and releases the finder so discovery
         can be retried.
+        incremental=True permits additional selections after the initial discovery,
+        reusing registered instances and accumulating newly unavailable entries.
         """
-        if self.discovered:
+        if self.discovered and not incremental:
             return self.modules
         selected = locations.keys() if names is None else names
         unknown = set(selected) - locations.keys() - self.modules.keys()
@@ -109,7 +112,7 @@ class ModuleRegistry:
                 raise
             self.modules.update(instances)
             self.entries.update(entries)
-            self.unavailable = unavailable
+            self.unavailable.update(unavailable)
         self.discovered = True
         return self.modules
 

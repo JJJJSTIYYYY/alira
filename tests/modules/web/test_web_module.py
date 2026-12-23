@@ -36,7 +36,7 @@ async def test_web_module_serves_health_and_stops_with_core(
     core_lifecycle.register(manager)
     # Requirements are already provided by the test environment. Package
     # installation is exercised against a separate environment in kernel tests.
-    async with kernel_lifecycle.lifespan():
+    async with kernel_lifecycle():
         assert not manager.loaded
         await manager.load("web", verify_dependencies=False)
         assert manager.loaded == {"web"}

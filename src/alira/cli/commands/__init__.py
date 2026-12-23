@@ -1,4 +1,4 @@
-"""Lifecycle-free dependency and source management commands."""
+"""CLI adapters for module management and application startup."""
 
 from alira.cli.commands import (
     add,
@@ -8,6 +8,7 @@ from alira.cli.commands import (
     lock,
     migrate,
     remove,
+    run,
     sync,
     tree,
     uninstall,
@@ -21,6 +22,7 @@ __all__ = [
     "lock",
     "migrate",
     "remove",
+    "run",
     "sync",
     "tree",
     "uninstall",

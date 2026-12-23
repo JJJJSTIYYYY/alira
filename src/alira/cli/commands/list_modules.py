@@ -2,15 +2,15 @@
 
 from argparse import ArgumentParser, Namespace
 
-from alira.kernel.module import ModuleManager
+from alira.kernel.module import module_manager
 
 
 def configure(parser: ArgumentParser) -> None:
     parser.set_defaults(command_handler=run)
 
 
-async def run(arguments: Namespace, manager: ModuleManager) -> None:
-    modules = manager.list()
+async def run(arguments: Namespace) -> None:
+    modules = module_manager.list()
     width = max(len("NAME"), max(map(len, modules), default=0)) + 2
     print(f"{'NAME':<{width}}VERSION")
     for name, version in modules.items():

@@ -1,50 +1,56 @@
-"""Launch the application kernel and own its process signal handlers."""
+"""CLI signal handling and process lifetime around the shared runtime run API."""
 
 import asyncio
 import signal
 from collections.abc import Mapping, Sequence
 
-from alira.kernel.initialize import lifespan
-from alira.kernel.module import ModuleManager
-from alira.shared.application.config import ALIRA_HOME
+from alira.kernel.initialize import initialize
+from alira.kernel.lifespan import auto_init
+from alira.kernel.module import module_manager
+from alira.shared.application import config
 from alira.shared.application.version import print_logo
 from alira.shared.logger import logger
 
 
 async def run_application(
-    manager: ModuleManager,
     modules: Sequence[str],
     *,
     module_args: Mapping[str, Sequence[str]] | None = None,
     module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
+    protect_running: bool = False,
+    no_sync: bool = False,
+    locked: bool = False,
+    frozen: bool = False,
+    force_sync: bool = False,
 ) -> None:
-    """Start the kernel, load selected modules, and wait for process shutdown.
+    """Own the kernel lifetime around the shared module run interface.
 
-    Args:
-        manager: Module manager prepared by CLI dependency preflight and discovery.
-        modules: Selected names; an empty selection runs only kernel services.
-        module_args: Positional arguments keyed by module name, forwarded to module_entry
-            after that module's startup. Missing names receive no arguments.
-        module_kwargs: Keyword arguments keyed by module name, forwarded as **kwargs.
-
-    SIGTERM requests exit after module loading finishes. Cancellation propagates
-    through the kernel lifespan, which closes module resources. The process signal
-    handler is removed even if startup or shutdown fails.
+    Start or reuse kernel services before forwarding modules and keyword options
+    unchanged to module_manager.run(). Module preflight, discovery and startup
+    remain in that interface; it never starts or stops kernel services itself.
+    SIGTERM requests exit after loading finishes; cancellation also enters the
+    final cleanup. The CLI owns the global kernel lifetime and signal handler.
+    Runtime callers use module_manager.run() inside an existing application
+    lifetime, without this process wait.
     """
     print_logo()
+    logger.info(f"Alira directory: {config.ALIRA_HOME}")
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, stopped.set)
     try:
-        async with lifespan():
-            logger.info(f"Alira directory: {ALIRA_HOME}")
-            if modules:
-                await manager.load(
-                    *modules,
-                    verify_dependencies=False,
-                    module_args=module_args,
-                    module_kwargs=module_kwargs,
-                )
-            await stopped.wait()
+        if not auto_init.started:
+            initialize()
+        await auto_init.start()
+        await module_manager.run(
+            *modules, module_args=module_args, module_kwargs=module_kwargs,
+            protect_running=protect_running, no_sync=no_sync,
+            locked=locked, frozen=frozen, force_sync=force_sync,
+        )
+        await stopped.wait()
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        try:
+            if auto_init.active:
+                await auto_init.stop()
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)

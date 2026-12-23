@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -145,11 +146,16 @@ async def core_lifecycle(auto_init_factory):
 
 
 @pytest.fixture
-def kernel_lifecycle(core_lifecycle, monkeypatch):
-    initialization = importlib.import_module("alira.kernel.initialize")
-    monkeypatch.setattr(initialization, "auto_init", core_lifecycle)
-    monkeypatch.setattr(initialization, "initialize", lambda: None)
-    return initialization
+def kernel_lifecycle(core_lifecycle):
+    @asynccontextmanager
+    async def lifecycle():
+        await core_lifecycle.start()
+        try:
+            yield core_lifecycle
+        finally:
+            await core_lifecycle.stop()
+
+    return lifecycle
 
 
 @pytest_asyncio.fixture(autouse=True, loop_scope="session")

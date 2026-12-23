@@ -13,6 +13,52 @@
 在 `shutdown()` 注销订阅、停止并等待自己的任务。构造另一个 `ComlinkBus` 不会获得独立总线。
 本项目当前使用共享 asyncio 事件循环，模块不能在没有明确上游支持时从任意线程操作 Apixis 事件核心。
 
+## 模块间导入
+
+模块的运行时包名为 `alira.modules.<module.yaml 中的模块名>`，与模块源码的仓库目录名无关。
+事件名常量、事件载荷类型、可复用的公共模型和纯方法定义在所属模块的 `src/shared`；
+其他模块只从该公开位置导入这些契约定义：
+
+```python
+from alira.modules.agent.src.shared.events import (
+    AGENT_CONTEXT_LOAD_MESSAGES,
+    ContextLoadMessagesRequest,
+)
+```
+
+模块自身实现优先使用相对导入。跨模块代码不能导入另一模块的服务、缓存或运行时实例；
+业务数据通过事件传递，调用方式见下文。
+
+外部模块源码通过 `alira add` 或源码安装清单登记到同一 Alira 部署。模块在 `module.yaml`
+声明前置模块及版本约束，例如：
+
+```yaml
+required_modules:
+  - "agent>=3,<4"
+```
+
+`required_modules` 决定选择、启动顺序和版本检查，并随所选模块纳入已登记或内置的前置模块；
+它不会查找外部仓库或下载未登记的模块源码。仅声明而不同时登记外部前置模块时，`add` 会因模块源码缺失失败。
+需要一次安装多个外部来源时使用[源码安装清单](../guides/commands.md#源码来源)。
+模块的 Python 包依赖写在 `requirements`，由 Alira 在安装和同步阶段解析安装，不使用 `required_modules` 声明。
+
+运行时导入映射由模块发现在当前进程内建立。使用模块启动（例如 `alira run <module>`）时会执行发现，且在业务模块 startup 之前完成；
+独立脚本或测试要先在同一部署完成发现，再导入其他模块的公开类型：
+
+```python
+from alira.kernel.module import module_manager
+
+module_manager.discover(names=["module_B"])
+
+from alira.modules.module_A.src.shared import SharedItem
+```
+
+发现会为当前部署已登记的模块建立包名映射，但只有选中模块及其前置模块会被构造，并在启动阶段执行 `startup()`。
+导入公开类型不表示目标模块已启动或提供服务；未选中模块只能使用其公共定义，不能依赖其运行时服务。
+模块名来自 `module.yaml`，仓库目录可以不同；同一部署不能为同名模块登记多个来源。
+
+完整的独立仓库登记、`src/shared` 骨架与导入方向说明见[模块结构与边界](conventions.md#独立仓库间导入-shared)。
+
 ## 统一事件模型
 
 Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用下列一种事件载荷模型，
@@ -325,3 +371,4 @@ request 最初描述该扩展点的参数和返回值，插件可以修改或替
 | 事件载荷 | `ApixEvent.context` 中的 `ReqRespDTO` 或 `NotificationDTO` 对象；不同于等待器的异步上下文管理器。 |
 | 前台事件处理 | 按处理器顺序等待执行的事件处理阶段；`post_and_wait` 等待该阶段，不等待另行启动的后台处理器。 |
 | 后台事件处理器 | 通过 `background=True` 注册、不会阻塞后续处理器派发的处理器；其完成不包含在前台事件处理完成中。 |
+| 运行时包名 | `alira.modules.<module.yaml 中的模块名>`；模块发现流程把当前部署已登记的模块映射到这个包名，与仓库目录名无关。 |

@@ -412,6 +412,129 @@ async def test_load_is_once_per_application(manager, selection, after_stop):
     await manager.stop()
 
 
+async def test_protected_run_discovers_new_modules_and_preserves_started_entries(
+    tmp_path, monkeypatch, module_manager_factory,
+):
+    package = f"incremental_{uuid4().hex}"
+    root = tmp_path / package
+    root.mkdir()
+    (root / "__init__.py").touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name, required in (("base", []), ("extra", []), ("child", ["base>=1", "extra"])):
+        directory = root / name
+        directory.mkdir()
+        (directory / "module.yaml").write_text(
+            f"name: {name}\nversion: '1'\nrequired_modules: {required!r}\n"
+        )
+        (directory / "main.py").write_text(
+            "from alira.kernel.module import BaseModule\n"
+            "class Module(BaseModule):\n"
+            "    async def startup(self):\n"
+            "        self.starts = getattr(self, 'starts', 0) + 1\n"
+            "        self.entries = []\n"
+            "        self.stops = 0\n"
+            "    async def shutdown(self): self.stops += 1\n"
+            "def module_entry(module, *args, **kwargs):\n"
+            "    module.entries.append((args, kwargs))\n"
+        )
+    manager = module_manager_factory(root, package=package)
+    await manager.add("base", no_sync=True)
+    await manager.run("base", module_args={"base": ["initial"]})
+    base = manager.modules["base"]
+    try:
+        await manager.add("child")
+        await manager.run(
+            "child", protect_running=True,
+            module_args={"base": ["ignored"], "child": ["new"]},
+            module_kwargs={"child": {"flag": True}},
+        )
+        child = manager.modules["child"]
+        extra = manager.modules["extra"]
+        await manager.run("child", protect_running=True)
+        assert manager.loaded == {"base", "child", "extra"}
+        assert manager.modules["base"] is base
+        assert base.starts == child.starts == extra.starts == 1
+        assert base.entries == [(("initial",), {})]
+        assert child.entries == [(("new",), {"flag": True})]
+        assert extra.entries == [((), {})]
+        assert base.stops == child.stops == extra.stops == 0
+    finally:
+        await manager.stop()
+    assert base.stops == child.stops == extra.stops == 1
+    with pytest.raises(RuntimeError, match="after application stop"):
+        await manager.run("child", no_sync=True, protect_running=True)
+
+
+async def test_protected_load_serializes_calls_and_retries_failed_modules(manager):
+    calls = []
+    base = Service("base", calls)
+    child = Service("child", calls, required_modules=["base"])
+    child.startup.side_effect = [RuntimeError("first attempt"), None]
+    manager.register(base)
+    manager.register(child)
+    await manager.load("child")
+    assert manager.loaded == {"base"}
+    await asyncio.gather(
+        manager.run("child", no_sync=True, protect_running=True),
+        manager.run("child", no_sync=True, protect_running=True),
+    )
+    assert manager.loaded == {"base", "child"}
+    base.startup.assert_awaited_once()
+    assert child.startup.await_count == 2
+    base.shutdown.assert_not_awaited()
+    child.shutdown.assert_awaited_once()
+    await manager.stop()
+    base.shutdown.assert_awaited_once()
+    assert child.shutdown.await_count == 2
+
+
+async def test_protected_startup_cancellation_keeps_running_prerequisites(manager):
+    base = Service("base", [])
+    child = Service("child", [], required_modules=["base"])
+    entered = asyncio.Event()
+
+    async def blocked():
+        entered.set()
+        await asyncio.Event().wait()
+
+    child.startup.side_effect = blocked
+    manager.register(base)
+    manager.register(child)
+    await manager.load("base")
+    task = asyncio.create_task(manager.run("child", no_sync=True, protect_running=True))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert manager.loaded == {"base"}
+    base.shutdown.assert_not_awaited()
+    child.shutdown.assert_awaited_once()
+    await manager.stop()
+
+
+async def test_run_never_manages_kernel_lifecycle(manager, monkeypatch):
+    from alira.kernel.lifespan import AutoInit
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Module run touched kernel lifecycle")
+
+    for name in ("register", "start", "stop"):
+        monkeypatch.setattr(AutoInit, name, forbidden)
+    calls = []
+    base = Service("base", calls)
+    child = Service("child", calls, required_modules=["base"])
+    manager.register(base)
+    manager.register(child)
+    await manager.run(no_sync=True)
+    assert not manager.loaded
+    await manager.run("base", no_sync=True)
+    await manager.run("child", no_sync=True, protect_running=True)
+    assert calls == ["start:base", "start:child"]
+    assert manager.loaded == {"base", "child"}
+    await manager.stop()
+    assert calls[-2:] == ["stop:child", "stop:base"]
+
+
 async def test_load_reports_results_even_when_failed_startup_cleanup_fails(
     manager, capsys, startup_errors
 ):

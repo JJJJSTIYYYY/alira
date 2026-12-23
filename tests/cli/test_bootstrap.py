@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from alira.cli import bootstrap, entrypoint
+from alira.kernel.module import module_manager
 
 
 @pytest.fixture
@@ -36,7 +37,7 @@ async def test_first_empty_invocation_installs_once_and_launcher_runs_without_uv
     prompt = Mock(return_value=answer)
     monkeypatch.setattr("builtins.input", prompt)
     monkeypatch.setattr(
-        entrypoint.module_manager,
+        module_manager,
         "discover",
         Mock(side_effect=AssertionError("discovered modules")),
     )

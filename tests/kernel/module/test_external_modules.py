@@ -1,5 +1,6 @@
 """Independent repositories retain their locations across manager processes."""
 
+import asyncio
 import importlib
 import sys
 from types import ModuleType
@@ -317,7 +318,7 @@ def test_existing_nonpackage_import_is_reported_as_a_module_conflict(
 
 @pytest.mark.parametrize("no_sync", [False, True])
 async def test_frozen_discovery_uses_locked_repository_locations(
-    external_manager, tmp_path, monkeypatch, no_sync
+    external_manager, tmp_path, monkeypatch, no_sync, module_kernel,
 ):
     from alira.cli import entrypoint
 
@@ -333,11 +334,23 @@ async def test_frozen_discovery_uses_locked_repository_locations(
     declaration["modules"]["example"]["source"]["path"] = str(second)
     ledger.write_declaration(declaration)
 
-    monkeypatch.setattr(entrypoint, "module_manager", manager)
-    monkeypatch.setattr("alira.cli.application.run_application", AsyncMock())
+    monkeypatch.setattr("alira.cli.application.module_manager", manager)
+    loaded = asyncio.Event()
+    load = manager.load
+
+    async def loading(*names, **options):
+        await load(*names, **options)
+        loaded.set()
+
+    monkeypatch.setattr(manager, "load", loading)
     arguments = ["run", "example", "--frozen"]
     if no_sync:
         arguments.append("--no-sync")
-    await entrypoint.run(arguments)
-
-    assert manager.modules["example"].description == "first"
+    task = asyncio.create_task(entrypoint.run(arguments))
+    try:
+        await asyncio.wait_for(loaded.wait(), 2)
+        assert manager.modules["example"].description == "first"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

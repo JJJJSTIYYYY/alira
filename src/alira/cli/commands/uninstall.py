@@ -3,7 +3,7 @@
 from argparse import ArgumentParser, Namespace
 
 from alira.cli.commands.remove import confirm_delete
-from alira.kernel.module import ModuleManager
+from alira.kernel.module import module_manager
 
 
 def configure(parser: ArgumentParser) -> None:
@@ -16,7 +16,7 @@ def configure(parser: ArgumentParser) -> None:
     parser.set_defaults(command_handler=run)
 
 
-async def run(arguments: Namespace, manager: ModuleManager) -> None:
-    await manager.uninstall(
+async def run(arguments: Namespace) -> None:
+    await module_manager.uninstall(
         *arguments.names, repair=arguments.repair, confirm_delete=confirm_delete,
     )

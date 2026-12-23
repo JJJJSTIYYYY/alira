@@ -1,7 +1,6 @@
 """Module entries receive initialized instances and participate in startup."""
 
 import asyncio
-from contextlib import asynccontextmanager
 from importlib import import_module
 from uuid import uuid4
 
@@ -39,7 +38,7 @@ def sources(tmp_path, monkeypatch, module_manager_factory):
 
 
 async def test_cli_routes_quoted_arguments_and_prints_returns_after_all_plans(
-    sources, monkeypatch, capsys
+    sources, monkeypatch, capsys, module_kernel,
 ):
     manager, create = sources
     create(
@@ -62,18 +61,11 @@ async def test_cli_routes_quoted_arguments_and_prints_returns_after_all_plans(
         requires=("base",),
     )
     create("legacy")
-    monkeypatch.setattr(entrypoint, "module_manager", manager)
-    monkeypatch.setattr("alira.cli.application.print_logo", lambda: None)
-    monkeypatch.setattr("alira.cli.application.logger.info", lambda message: None)
-
-    @asynccontextmanager
-    async def lifespan():
-        try:
-            yield
-        finally:
-            await manager.stop()
-
-    monkeypatch.setattr("alira.cli.application.lifespan", lifespan)
+    monkeypatch.setattr("alira.cli.application.module_manager", manager)
+    application = import_module("alira.cli.application")
+    monkeypatch.setattr(application, "print_logo", lambda: None)
+    monkeypatch.setattr(application.logger, "info", lambda message: None)
+    monkeypatch.setattr(application.logger, "debug", lambda message: None)
     loaded = asyncio.Event()
     load = manager.load
 

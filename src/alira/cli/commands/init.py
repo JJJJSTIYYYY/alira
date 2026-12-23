@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser, Namespace
 
-from alira.kernel.module import ModuleManager
+from alira.kernel.module import module_manager
 
 
 def configure(parser: ArgumentParser) -> None:
@@ -10,6 +10,6 @@ def configure(parser: ArgumentParser) -> None:
     parser.set_defaults(command_handler=run)
 
 
-async def run(arguments: Namespace, manager: ModuleManager) -> None:
-    directory = await manager.init(arguments.path)
+async def run(arguments: Namespace) -> None:
+    directory = await module_manager.init(arguments.path)
     print(f"Initialized module: {directory}")

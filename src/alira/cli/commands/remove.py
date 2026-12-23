@@ -3,7 +3,7 @@
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
 
-from alira.kernel.module import ModuleManager
+from alira.kernel.module import module_manager
 
 
 def confirm_delete(directory: Path) -> bool:
@@ -39,8 +39,8 @@ def configure(parser: ArgumentParser) -> None:
     parser.set_defaults(command_handler=run)
 
 
-async def run(arguments: Namespace, manager: ModuleManager) -> None:
-    await manager.remove(
+async def run(arguments: Namespace) -> None:
+    await module_manager.remove(
         *arguments.names,
         purge=arguments.purge,
         no_sync=arguments.no_sync,

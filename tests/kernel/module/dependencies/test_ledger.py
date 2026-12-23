@@ -162,6 +162,7 @@ def test_malformed_lock_metadata_produces_clean_cli_error(
     tmp_path, monkeypatch, module_manager_factory, capsys, path, value
 ):
     from alira.cli import entrypoint
+    from alira.cli.commands import sync
 
     modules = tmp_path / "modules"
     modules.mkdir()
@@ -178,7 +179,7 @@ def test_malformed_lock_metadata_produces_clean_cli_error(
     else:
         target[path[-1]] = value
     ledger.write_lock(data)
-    monkeypatch.setattr(entrypoint, "module_manager", manager)
+    monkeypatch.setattr(sync, "module_manager", manager)
     before = ledger.snapshot()
     with pytest.raises(SystemExit) as caught:
         entrypoint.main(["sync", "--frozen"])

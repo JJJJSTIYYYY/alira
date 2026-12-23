@@ -1,5 +1,4 @@
 import asyncio
-import importlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -12,7 +11,9 @@ from alira.kernel.module import BaseModule, DependencyError
 
 
 @pytest.fixture
-def application(tmp_path, monkeypatch, module_manager_factory, auto_init_factory):
+def application(
+    tmp_path, monkeypatch, module_manager_factory, auto_init_factory, bind_cli_manager,
+):
     manager = module_manager_factory(tmp_path)
     calls = []
     core_ready = asyncio.Event()
@@ -46,12 +47,7 @@ def application(tmp_path, monkeypatch, module_manager_factory, auto_init_factory
             stop=AsyncMock(side_effect=lambda: calls.append("core:stop")),
         )
     )
-    initialization = importlib.import_module("alira.kernel.initialize")
-    monkeypatch.setattr(initialization, "auto_init", registry)
-    monkeypatch.setattr(
-        initialization, "initialize", lambda: registry.register(manager)
-    )
-    monkeypatch.setattr(cli, "module_manager", manager)
+    bind_cli_manager(manager, registry=registry)
     return manager, calls, core_ready
 
 
@@ -164,6 +160,45 @@ async def test_run_without_modules_runs_only_the_kernel(application):
     assert calls == ["core:start", "core:stop"]
 
 
+async def test_runtime_incremental_run_does_not_manage_application_kernel(
+    application, monkeypatch,
+):
+    from alira.cli import application as cli_application
+
+    manager, calls, _ = application
+    task = asyncio.create_task(cli.run(["run", "child", "--no-sync"]))
+    try:
+        await asyncio.wait_for(manager.modules["child"].ready.wait(), 2)
+        extra = BaseModule("extra", "1", required_modules=["child"])
+        extra.startup = AsyncMock()
+        extra.shutdown = AsyncMock()
+        manager.register(extra)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                cli_application.auto_init, "start",
+                AsyncMock(side_effect=AssertionError("Module run started the kernel")),
+            )
+            patch.setattr(
+                cli_application.auto_init, "register",
+                Mock(side_effect=AssertionError("Module run registered kernel services")),
+            )
+            patch.setattr(
+                cli_application.auto_init, "stop",
+                AsyncMock(side_effect=AssertionError("Module run stopped the kernel")),
+            )
+            await manager.run("extra", no_sync=True, protect_running=True)
+        assert manager.loaded == {"base", "child", "extra"}
+        assert calls == ["core:start", "start:base", "start:child"]
+        extra.startup.assert_awaited_once()
+        extra.shutdown.assert_not_awaited()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    extra.shutdown.assert_awaited_once()
+    assert calls[-1] == "core:stop"
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -207,7 +242,7 @@ async def test_cli_rejects_missing_command_or_unknown_modules(
     assert caught.value.code == 2
     assert "error:" in capsys.readouterr().err
     assert not manager.loaded
-    assert calls == []
+    assert calls == ["core:start", "core:stop"]
 
 
 @pytest.mark.parametrize("flag", ["--help", "-h"])
@@ -471,19 +506,31 @@ async def test_cli_rejects_module_commands_with_runtime_options(
 
 @pytest.mark.parametrize(
     "options",
-    [[], ["--sync"], ["--locked"], ["--frozen"], ["--no-sync"], ["--no-sync", "--frozen"]],
+    [
+        [],
+        ["--sync"],
+        ["--locked"],
+        ["--frozen"],
+        ["--no-sync"],
+        ["--no-sync", "--frozen"],
+        ["--no-sync", "--protect-running"],
+    ],
 )
-async def test_run_prepares_environment_before_discovery_and_startup(
+async def test_application_starts_kernel_before_run_prepares_and_discovers_modules(
     application, monkeypatch, options
 ):
     manager, calls, _ = application
-    prepare = AsyncMock()
+
+    async def preparing(*names, **options):
+        assert calls == ["core:start"]
+
+    prepare = AsyncMock(side_effect=preparing)
     monkeypatch.setattr(manager, "prepare_run", prepare)
     discover = Mock(return_value=manager.modules)
 
     def discover_after_preparation(**kwargs):
         if not discover.called:
-            assert calls == []
+            assert calls == ["core:start"]
         prepare.assert_awaited_once_with(
             "child",
             no_sync="--no-sync" in options,
@@ -497,12 +544,58 @@ async def test_run_prepares_environment_before_discovery_and_startup(
     task = asyncio.create_task(cli.run(["run", "child", *options]))
     try:
         await asyncio.wait_for(manager.modules["child"].ready.wait(), 2)
-        discover.assert_called_once_with(names=["child"], frozen="--frozen" in options)
+        discover.assert_called_once_with(
+            names=("child",), frozen="--frozen" in options,
+            incremental="--protect-running" in options,
+        )
         assert calls == ["core:start", "start:base", "start:child"]
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.parametrize(
+    "flags, options",
+    [
+        ([], {"no_sync": False, "force_sync": False, "locked": False, "frozen": False,
+              "protect_running": False}),
+        (["--sync", "--locked"],
+         {"no_sync": False, "force_sync": True, "locked": True, "frozen": False,
+          "protect_running": False}),
+        (["--no-sync", "--frozen", "--protect-running"],
+         {"no_sync": True, "force_sync": False, "locked": False, "frozen": True,
+          "protect_running": True}),
+    ],
+)
+async def test_cli_run_forwards_all_options_to_the_public_runtime_interface(
+    application, monkeypatch, flags, options,
+):
+    manager, calls, core_ready = application
+    entered = asyncio.Event()
+
+    async def running(*args, **kwargs):
+        assert core_ready.is_set()
+        assert calls == ["core:start"]
+        entered.set()
+
+    run = AsyncMock(side_effect=running)
+    monkeypatch.setattr(manager, "run", run)
+    task = asyncio.create_task(
+        cli.run(["run", "child value --flag true", "base", *flags])
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        run.assert_awaited_once_with(
+            "child", "base", **options,
+            module_args={"child": ["value"]},
+            module_kwargs={"child": {"flag": "true"}},
+        )
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert calls == ["core:start", "core:stop"]
 
 
 async def test_help_does_not_import_or_initialize_unavailable_entries(
@@ -535,7 +628,7 @@ async def test_help_does_not_import_or_initialize_unavailable_entries(
     assert not any(name.startswith(package + ".") for name in __import__("sys").modules)
 
 
-async def test_run_rejects_unavailable_source_before_kernel_start(
+async def test_run_rejects_unavailable_source_and_application_closes_kernel(
     application, capsys
 ):
     manager, calls, _ = application
@@ -547,7 +640,7 @@ async def test_run_rejects_unavailable_source_before_kernel_start(
         await cli.run(["run", "empty_entry", "--no-sync"])
     assert caught.value.code == 2
     assert "Unknown or unavailable modules: empty_entry" in capsys.readouterr().err
-    assert calls == []
+    assert calls == ["core:start", "core:stop"]
 
 
 def test_dependency_error_has_actionable_nonzero_cli_exit(monkeypatch, capsys):
@@ -569,7 +662,7 @@ def test_dependency_error_has_actionable_nonzero_cli_exit(monkeypatch, capsys):
 
 
 def test_discovery_load_error_has_clean_nonzero_cli_exit(
-    tmp_path, monkeypatch, capsys, module_manager_factory
+    tmp_path, monkeypatch, capsys, module_manager_factory, bind_cli_manager,
 ):
     package = f"modules_{uuid4().hex}"
     root = tmp_path / package
@@ -583,15 +676,15 @@ def test_discovery_load_error_has_clean_nonzero_cli_exit(
     )
     (folder / "module.yaml").write_text("name: other\nversion: '1'")
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(
-        cli, "module_manager", module_manager_factory(root, package=package)
-    )
+    registry = bind_cli_manager(module_manager_factory(root, package=package))
     with pytest.raises(SystemExit) as caught:
         cli.main(["run", "demo", "--no-sync"])
     assert caught.value.code == 1
     output = capsys.readouterr()
-    assert output.out == ""
+    assert "modules load " not in output.out
     assert output.err == "Module name 'other' does not match registered name 'demo'\n"
+    assert not registry.running
+    assert not registry.active
 
 
 def test_grouped_dependency_errors_keep_actionable_cli_output(monkeypatch, capsys):
@@ -617,7 +710,7 @@ def test_grouped_dependency_errors_keep_actionable_cli_output(monkeypatch, capsy
 
 
 async def test_list_reads_installed_versions_without_sources_or_dependency_checks(
-    tmp_path, monkeypatch, module_manager_factory, capsys
+    tmp_path, monkeypatch, module_manager_factory, capsys, bind_cli_manager,
 ):
     root = tmp_path / "modules"
     (root / "unregistered").mkdir(parents=True)
@@ -641,7 +734,7 @@ async def test_list_reads_installed_versions_without_sources_or_dependency_check
     )
     ledger.lockfile.write_text("broken dependency lock")
     before = ledger.snapshot()
-    monkeypatch.setattr(cli, "module_manager", manager)
+    bind_cli_manager(manager)
     for method in ("start", "stop", "load", "check_health"):
         monkeypatch.setattr(
             manager, method, AsyncMock(side_effect=AssertionError("Lifecycle invoked"))

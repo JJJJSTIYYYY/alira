@@ -340,6 +340,6 @@ async def test_application_shutdown_keeps_event_core_alive_until_runtimes_close(
         SimpleNamespace(start=AsyncMock(), stop=stop_services)
     )
     app = create_app()
-    async with kernel_lifecycle.lifespan(), app.router.lifespan_context(app):
+    async with kernel_lifecycle(), app.router.lifespan_context(app):
         assert await manager.call_tool(IDENTITY, "server", "echo") == "ok"
     assert client.closed and not factory.get_event_runtime_status().running

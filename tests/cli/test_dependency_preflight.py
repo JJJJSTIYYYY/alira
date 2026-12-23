@@ -1,6 +1,6 @@
 """Dependency graph validation precedes solving, startup and state replacement."""
 
-import importlib
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -57,7 +57,8 @@ def declaration(names):
     ],
 )
 async def test_commands_reject_invalid_graphs_before_state_or_package_mutation(
-    tmp_path, monkeypatch, module_manager_factory, command, problem, message
+    tmp_path, monkeypatch, module_manager_factory, bind_cli_manager,
+    command, problem, message,
 ):
     package = f"preflight_{uuid4().hex}"
     root = tmp_path / package
@@ -97,18 +98,7 @@ async def test_commands_reject_invalid_graphs_before_state_or_package_mutation(
     manager = module_manager_factory(root, package=package)
     manager._dependencies.ledger.write_declaration(declaration(definitions))
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(entrypoint, "module_manager", manager)
-    application = importlib.import_module("alira.cli.application")
-
-    async def start_application(manager, modules, *, module_args, module_kwargs):
-        await manager.load(
-            *modules,
-            verify_dependencies=False,
-            module_args=module_args,
-            module_kwargs=module_kwargs,
-        )
-
-    monkeypatch.setattr(application, "run_application", start_application)
+    bind_cli_manager(manager)
     python_resolution = AsyncMock(
         side_effect=AssertionError("Python solver ran before preflight")
     )
@@ -157,7 +147,7 @@ async def test_commands_reject_invalid_graphs_before_state_or_package_mutation(
 
 @pytest.mark.parametrize("command", ["remove", "uninstall"])
 async def test_removing_broken_source_is_allowed_when_retained_graph_is_valid(
-    tmp_path, monkeypatch, module_manager_factory, command
+    tmp_path, monkeypatch, module_manager_factory, bind_cli_manager, command,
 ):
     manager = module_manager_factory(tmp_path)
     for name, text in [
@@ -169,7 +159,7 @@ async def test_removing_broken_source_is_allowed_when_retained_graph_is_valid(
         (folder / "main.py").touch()
         (folder / "module.yaml").write_text(text)
     manager._dependencies.ledger.write_declaration(declaration(["bad", "good"]))
-    monkeypatch.setattr(entrypoint, "module_manager", manager)
+    bind_cli_manager(manager)
     monkeypatch.setattr(
         "send2trash.send2trash", lambda name: Path(name).rename(tmp_path / "trash")
     )
@@ -181,7 +171,7 @@ async def test_removing_broken_source_is_allowed_when_retained_graph_is_valid(
 
 @pytest.mark.parametrize("command", ["add", "remove", "uninstall", "sync", "lock"])
 async def test_damaged_declarations_require_user_repair(
-    tmp_path, monkeypatch, module_manager_factory, command
+    tmp_path, monkeypatch, module_manager_factory, bind_cli_manager, command,
 ):
     manager = module_manager_factory(tmp_path)
     folder = tmp_path / "good"
@@ -192,7 +182,7 @@ async def test_damaged_declarations_require_user_repair(
     ledger.path.parent.mkdir(parents=True)
     ledger.path.write_text("{interrupted write")
     before = ledger.snapshot()
-    monkeypatch.setattr(entrypoint, "module_manager", manager)
+    bind_cli_manager(manager)
     arguments = [command] if command in {"sync", "lock"} else [command, "good"]
     with pytest.raises(DependencyError, match="repair modules.json"):
         await entrypoint.run(arguments)
@@ -202,7 +192,7 @@ async def test_damaged_declarations_require_user_repair(
 
 @pytest.mark.parametrize("command", ["sync", "lock"])
 async def test_damaged_generated_lock_can_be_rebuilt_from_valid_declarations(
-    tmp_path, monkeypatch, module_manager_factory, command
+    tmp_path, monkeypatch, module_manager_factory, bind_cli_manager, command,
 ):
     manager = module_manager_factory(tmp_path)
     folder = tmp_path / "good"
@@ -212,14 +202,14 @@ async def test_damaged_generated_lock_can_be_rebuilt_from_valid_declarations(
     ledger = manager._dependencies.ledger
     ledger.write_declaration(declaration(["good"]))
     ledger.lockfile.write_text("{broken lock")
-    monkeypatch.setattr(entrypoint, "module_manager", manager)
+    bind_cli_manager(manager)
     monkeypatch.setattr(manager._dependencies, "installed", dict)
     await entrypoint.run([command])
     assert set(ledger.read_lock()["modules"]) == {"good"}
 
 
 async def test_default_run_synchronizes_before_source_import_and_releases_writer_lock(
-    tmp_path, monkeypatch, module_manager_factory
+    tmp_path, monkeypatch, module_manager_factory, bind_cli_manager,
 ):
     from filelock import FileLock
 
@@ -241,29 +231,30 @@ async def test_default_run_synchronizes_before_source_import_and_releases_writer
     ledger = manager._dependencies.ledger
     ledger.write_declaration(declaration(["demo"]))
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(entrypoint, "module_manager", manager)
+    bind_cli_manager(manager)
     monkeypatch.setattr(manager._dependencies, "installed", dict)
     install = AsyncMock(side_effect=lambda *args, **kwargs: synchronized.touch())
     monkeypatch.setattr(manager._dependencies, "install", install)
-    application = importlib.import_module("alira.cli.application")
-
-    async def application_after_sync(manager, modules, *, module_args, module_kwargs):
-        assert "demo" in manager.modules
-        assert modules == ["demo"]
-        assert module_args == {}
-        assert module_kwargs == {}
+    task = asyncio.create_task(entrypoint.run(["run", "demo"]))
+    try:
+        async with asyncio.timeout(2):
+            while "demo" not in manager.loaded:
+                if task.done():
+                    await task
+                await asyncio.sleep(0)
         assert not ledger.journal.exists()
         with FileLock(ledger.directory / ".lock", timeout=0):
             pass
+        install.assert_awaited_once()
+        assert install.await_args.kwargs["prune"] is False
+        assert ledger.read_lock()["modules"]["demo"]["version"] == "1.0"
+        snapshot = ledger.snapshot()
 
-    launch = AsyncMock(side_effect=application_after_sync)
-    monkeypatch.setattr(application, "run_application", launch)
-    await entrypoint.run(["run", "demo"])
-    install.assert_awaited_once()
-    assert install.await_args.kwargs["prune"] is False
-    assert ledger.read_lock()["modules"]["demo"]["version"] == "1.0"
-    snapshot = ledger.snapshot()
-    await entrypoint.run(["run", "demo"])
-    assert install.await_count == 1
-    assert launch.await_count == 2
-    assert ledger.snapshot() == snapshot
+        await manager.run("demo", protect_running=True)
+
+        assert install.await_count == 1
+        assert ledger.snapshot() == snapshot
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

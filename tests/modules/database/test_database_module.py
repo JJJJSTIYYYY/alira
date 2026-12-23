@@ -119,7 +119,7 @@ async def test_builtin_discovery_load_health_and_kernel_shutdown(
     manager = module_manager_factory()
     manager.discover(names=["database"])
     core_lifecycle.register(manager)
-    async with kernel_lifecycle.lifespan():
+    async with kernel_lifecycle():
         assert "database" in manager.modules
         assert "database" not in manager.unavailable
         assert not store.is_running
@@ -188,7 +188,7 @@ async def test_loading_agent_starts_database_before_generation_requests(
     manager = module_manager_factory()
     comlink_test_sources(Path(__file__).resolve().parent, "caller")
     core_lifecycle.register(manager)
-    async with kernel_lifecycle.lifespan():
+    async with kernel_lifecycle():
         await manager.load("agent", verify_dependencies=False)
         assert manager.loaded == {"agent", "database"}
         assert store.is_running

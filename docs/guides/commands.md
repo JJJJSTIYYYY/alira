@@ -36,10 +36,11 @@
 
 | 命令 | 行为 |
 | --- | --- |
-| `alira run` | 只运行内核，启动前默认检查并按需同步模块安装声明要求的环境 |
+| `alira run` | 由 application 启动内核，检查并按需同步模块安装声明要求的环境，不加载业务模块 |
 | `alira run <module> ...` | 启动选定模块及其前置模块 |
+| `alira run ... --protect-running` | 开启已启动模块保护；默认关闭，对已有进程增量启动使用 Python 接口 |
 | `alira run 'module_a --foo value' 'module_b --bar value'` | 按引号组分别向各模块的 `module_entry` 传递启动参数；模块名和参数需替换为实际模块契约 |
-| `alira run ... --sync` | 显式执行启动前同步，保留无关 Python 包 |
+| `alira run ... --sync` | 显式执行业务模块启动前同步，保留无关 Python 包 |
 | `alira run ... --no-sync` | 跳过模块依赖锁检查和包准备，仍读取模块位置、校验运行模块依赖图 |
 | `alira run ... --locked` | 要求模块依赖锁最新，不允许重新生成模块依赖锁，允许补齐缺包 |
 | `alira run ... --frozen` | 使用现有模块依赖锁并补齐环境，跳过依赖输入一致性检查 |
@@ -68,8 +69,8 @@ Alira 运行选项写在引号组外；组内同名选项仍传给模块。无�
 
 ## 命令封装与公共 Python 接口
 
-CLI 已通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python 接口；适配器负责参数解析、打印和终端确认。本文中的 `manager` 指 `alira.kernel.module_manager`。
-公共 Python 接口可以在同一 Alira 进程的模块运行期间修改部署文件。部署管理与运行实例分开处理；当前不提供热重载、增量加载、定向停止模块或运行中版本替换。
+CLI 通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python 接口；适配器负责参数解析、打印和终端确认，直接使用全局单例，不接收管理器实例参数。CLI 主入口只构造参数解析器并分发命令。本文中的 `manager` 指 `alira.kernel.module_manager`。
+公共 Python 接口可以在同一 Alira 进程的模块运行期间修改部署文件，并通过 `manager.run(..., protect_running=True)` 增量启动模块。部署管理与运行实例分开处理；当前不提供代码热重载、定向停止模块或运行中版本替换。
 
 ### 状态和职责分离
 
@@ -79,9 +80,10 @@ CLI 已通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python
 | 已登记部署 | `manager.list()`、`manager.deployments` | 安装声明中的模块；`--no-sync` 也会登记，不证明实际包环境就绪 |
 | 已注册实例 | `manager.modules` | 已发现并构造的模块实例，或调用方手工注册的实例 |
 | 已启动模块 | `manager.loaded` | 启动钩子及入口完成，且尚未关闭 |
+| 已启动内核 | `auto_init.running` | 本次注册的内核服务全部完成启动，且尚未进入统一停止流程 |
 
 `add/install` 准备源码、安装声明、模块依赖锁和 Python 包；`discover` 才导入入口并构造实例；`load` 才执行启动钩子及 `module_entry`。三个阶段不互相替代。
-运行发现和通信归属所用的元数据以及 Python 导入对象保留进程内快照，修改磁盘文件不会刷新旧对象；模块发现也只执行一次。安装管理独立读取磁盘上的最新模块声明，不清除或覆盖运行期快照，也不替换已加载代码。
+运行发现和通信归属所用的元数据以及 Python 导入对象保留进程内快照，修改磁盘文件不会刷新旧对象；保护启动允许继续发现新增模块，并保留已有实例。安装管理独立读取磁盘上的最新模块声明，不清除或覆盖运行期快照，也不替换已加载代码。
 
 ### 接口与参数对照
 
@@ -99,9 +101,9 @@ CLI 已通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python
 | `remove` | `manager.remove(*names, purge=False, no_sync=False, background=False, repair=False, confirm_delete=None)` | `None` |
 | `uninstall` | `manager.uninstall(*names, background=False, repair=False, confirm_delete=None)` | `None` |
 | `migrate` | `manager.migrate()` | `None` |
-| `run` | `manager.prepare_run(...)` → `manager.discover(...)` → `lifespan()` 内的 `manager.load(...)` | 准备与加载返回 `None`；CLI 随后等待退出信号 |
+| `run` | `manager.run(*names, protect_running=False, no_sync=False, locked=False, frozen=False, force_sync=False, module_args=None, module_kwargs=None)` | `None`；启动完成即返回，CLI 随后等待退出并负责统一关闭 |
 
-`install` 的 `--manifest`、`--package`、`-r` 对应同一 `manifest` 参数。`run --sync` 对应 `prepare_run(force_sync=True)`；入口位置参数和关键词参数分别使用 `module_args`、`module_kwargs`。
+`install` 的 `--manifest`、`--package`、`-r` 对应同一 `manifest` 参数。`run --sync` 对应 `manager.run(force_sync=True)`；入口位置参数和关键词参数分别使用 `module_args`、`module_kwargs`。
 `background=True` 是捕获依赖子进程输出后等待其完成，不是立即返回的后台任务；`prune` 控制是否精确清理无关包。这两项供 Python 集成使用，没有同名 CLI 开关。
 `confirm_delete` 是回收站失败后的同步授权回调，CLI 传入终端确认函数；公共删除接口不读取 stdin。
 
@@ -221,24 +223,49 @@ CLI 已通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python
 
 刻意设计点：迁移的是依赖状态，不是业务数据库或运行实例。目标已存在或旧输入不匹配时拒绝；失败恢复新状态并移除本次创建的备份，原文件和原有备份保留。
 
-### `run`：预检、启动一次，然后等待退出
+### `run`：预检、发现和启动
 
-CLI 按以下顺序组合现有接口，不存在增量启动的 `kernel.start` 接口：
+CLI 与 Python 调用通过同一 `manager.run()` 执行模块启动流程。CLI 入口只解析子命令并分发；`run` 命令适配器解析模块引号组，把模块名称、入口参数和全部运行选项交给 `run_application`。application 打印 Logo 和部署目录、安装 SIGTERM 处理器，登记并启动内核服务，再调用全局 `module_manager.run()`，模块启动完成后等待退出。这些应用输出由 application 负责，运行时模块接口不负责。
 
-1. 解析引号组，生成模块名称、入口位置参数和关键词参数。
-2. 调用 `await manager.prepare_run(*names, no_sync=..., locked=..., frozen=..., force_sync=...)`。默认按需同步部署环境；显式 sync 强制准备，使用 `background=True, prune=False, repair=True`。no_sync 跳过这整个阶段。
-3. 调用 `manager.discover(names=names, frozen=...)`，检查未知或不可用模块。元数据和依赖图通过后才导入入口，实例尚未启动。发现结果只生成一次。
-4. `run_application` 安装 SIGTERM 处理器并进入 `lifespan()`，依次启动 Logger、Computer、ComlinkBus、ResourceCleaner、ModuleManager。
-5. 选择非空时调用 `await manager.load(*names, verify_dependencies=False, module_args=..., module_kwargs=...)`。CLI 已先准备环境，因此此处不重复执行 Python 依赖验证；模块依赖图及入口参数仍会验证。
-6. 按依赖图启动一次。每个模块 startup 后执行可选入口，前置完成后才启动依赖方；独立分支可并行。CLI 等待退出信号，退出时逆序关闭模块和内核服务，不卸载源码或包。
+`manager.run()` 按以下顺序执行：
 
-刻意设计点：准备环境发生在业务入口导入之前，并在进入内核生命周期前释放部署文件锁。入口参数字典按纯模块名索引；Python 调用方无需构造 shell 参数，可调用相同的准备、发现和加载接口。
-直接调用 `manager.load()` 默认会校验非空 Python requirements 的锁定版本，但不安装包，也不自动启动其他内核服务；CLI 将 `verify_dependencies=False` 仅用于已经完成预检的启动路径。
-CLI 没有模块名时仍准备部署环境、启动内核服务，但不调用 load；直接不带名称调用 `manager.load()` 则选择全部已注册模块，两者语义不同。
+1. 调用 `prepare_run(*names, no_sync=..., locked=..., frozen=..., force_sync=...)`。默认按需同步部署环境；显式 sync 强制准备，使用 `background=True, prune=False, repair=True`。no_sync 跳过这整个依赖准备阶段。
+2. 有模块选择时调用 `discover(names=names, frozen=..., incremental=protect_running)`，检查未知或不可用模块。元数据和依赖图通过后才导入入口，实例尚未启动。默认复用首次发现结果，保护启动允许发现新增模块及其前置模块。
+3. 选择非空时调用 `load(*names, verify_dependencies=False, protect_running=..., module_args=..., module_kwargs=...)`。依赖准备已经完成，因此不重复执行 Python 包验证；模块依赖图及入口参数仍会验证。
+4. 按依赖图执行模块 startup 和可选入口，前置完成后才启动依赖方，独立分支可并行；模块加载完成后返回 `None`。
 
-实际启动调度一旦开始，本管理器只允许一次 load；即使模块启动失败或 stop 完成，再次 load 仍报错。既有依赖分支失败隔离、启动入口参数、延迟输出和逆序清理能力保留，不提供逐模块加载结果字典或 already_loaded 状态。
+刻意设计点：`manager.run()` 只管理模块相关流程，不检查、登记、启动或关闭内核服务。CLI 的 application 先启动内核，然后调用这条模块路径；模块依赖预检和发现仍在任何业务模块的 startup 之前完成，部署文件锁在依赖准备结束时释放。入口参数字典按纯模块名索引；Python 调用方无需构造 shell 参数，直接调用同一 `run` 接口。
+直接调用 `manager.load()` 默认会校验非空 Python requirements 的锁定版本，但不安装包，也不自动启动内核服务；统一 `run` 路径只在完成依赖预检后使用 `verify_dependencies=False`。
+没有模块名时，`manager.run()` 只准备部署环境，不发现或加载业务模块，也不改变内核生命周期；CLI 的 application 仍负责启动内核并等待退出。直接不带名称调用 `manager.load()` 则选择全部已注册模块。
+
+`protect_running=False` 为默认值，仍只允许一次 load；`True` 允许后续增量加载，跳过已成功启动模块的 startup 和 module_entry，传给这些入口的新参数不会执行。新模块复用同一套依赖调度、入口参数、失败隔离和清理流程；失败模块可以再次尝试。整个应用 stop 后不允许再次加载。不提供逐模块加载结果字典或 already_loaded 状态。
+
+运行时 `manager.run()` 由持有内核生命周期的 application 调用，加载结束即返回；它不等待进程退出、不安装信号处理器，也不关闭或重启任何已有模块。独立 Python 应用自行负责登记、启动并关闭内核生命周期：
+
+```python
+import asyncio
+
+from alira.kernel import auto_init, module_manager
+from alira.kernel.initialize import initialize
+
+
+async def main():
+    initialize()
+    await auto_init.start()
+    try:
+        await module_manager.run("new_module", protect_running=True)
+    finally:
+        await auto_init.stop()
+
+
+asyncio.run(main())
+```
+
+已有 application 的运行期代码直接调用 `manager.run()`，继续使用 application 所持有的内核生命周期。模块依赖预检、发现或增量启动失败不会通过该接口关闭内核；本次尚在启动的模块按原规则清理，已经成功启动的模块保留到 application 最终统一停止。上例在 `finally` 中调用 `auto_init.stop()` 时才会关闭模块和内核服务。
+
+该接口不会自动 add 未登记模块，调用前仍需按管理流程准备安装声明。依赖解析和既有版本检查保持不变，仍可能拒绝不兼容的请求；保护参数只控制重复启动，不保证被保留实例符合最新部署的版本要求。已有实例及其元数据快照不会被新声明替换。`manager.load(..., protect_running=True)` 也支持保护，但不执行包环境准备。
 启动钩子或入口的普通异常即时记录，跳过依赖方，独立分支继续；因此 CLI 继续运行不证明全部模块成功。依赖预检和入口导入错误直接传播，不纳入钩子的失败隔离。
-SIGTERM 请求退出，模块加载完成后进入统一清理；取消也经生命周期上下文执行清理。再次执行 alira run 是新进程，不是向已有进程提交加载请求。
+CLI 在 `run_application` 的 finally 中检查 `auto_init.active`，启动已尝试且仍有待清理服务时统一停止，然后移除信号处理器。SIGTERM 请求退出，模块加载完成后进入统一清理；取消 CLI 任务也执行这条关闭流程，不卸载源码或 Python 包。再次执行 alira run 是新进程，不是向已有进程提交加载请求。
 
 ### 帮助、空命令与错误处理
 
@@ -317,3 +344,4 @@ Python 删除接口不读取 stdin；回收站失败时由 `confirm_delete(direc
 | 模块启动主函数 | `main.py` 中的 `module_entry`；在本模块 `startup()` 成功后接收实例与启动参数，并可返回待输出文本。 |
 | 模块依赖锁 | `modules.lock.json`；由 Alira 管理，记录已登记模块的源码信息、Python 依赖版本和包归属。 |
 | 源码安装清单 | 传给 `add --manifest` 等命令的 YAML 文件，如 `package.yml`；列出模块源码位置及可选 Git 修订。 |
+| application | 持有内核服务生命周期的应用外层；CLI 中由 `run_application` 启动内核、调用模块接口并负责退出清理。 |

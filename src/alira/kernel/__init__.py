@@ -1,7 +1,6 @@
 """Kernel lifecycle services and module management APIs."""
 
 from alira.kernel.comlink import ComlinkBus, bus
-from alira.kernel.initialize import lifespan
 from alira.kernel.lifespan import (
     AutoInit,
     LifecycleService,
@@ -35,7 +34,6 @@ __all__ = [
     "ResourceCleaner",
     "auto_init",
     "bus",
-    "lifespan",
     "module_manager",
     "module_metadata_manager",
     "resource_cleaner",

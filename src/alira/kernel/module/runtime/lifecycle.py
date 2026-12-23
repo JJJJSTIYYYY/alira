@@ -76,7 +76,7 @@ def _load_plans(graph: dict[str, set[str]]) -> list[_LoadPlan]:
 
 
 class ModuleRuntime:
-    """Load one selected module graph and close its resources at process exit.
+    """Start selected graphs and close their resources at process exit.
 
     Attributes:
         registry: Declaration owner supplying module hooks and dependency metadata.
@@ -91,6 +91,7 @@ class ModuleRuntime:
         self.registry = registry
         self.loaded: set[str] = set()
         self._started = False
+        self._closed = False
         self._shutdown_order: list[str] = []
 
     @property
@@ -103,6 +104,8 @@ class ModuleRuntime:
         graph: dict[str, set[str]],
         module_args: Mapping[str, Sequence[str]] | None = None,
         module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
+        *,
+        protect_running: bool = False,
     ) -> None:
         """Start one verified graph with dependency-aware concurrency.
 
@@ -112,9 +115,11 @@ class ModuleRuntime:
                 receive no arguments. The initialized instance is passed first.
             module_kwargs: Keyword arguments for each module_entry; omitted modules
                 receive no keyword arguments.
+            protect_running: Permit incremental loads and skip both startup and
+                module_entry for names already loaded. Defaults to one startup call.
 
         Raises:
-            RuntimeError: This runtime has already attempted its one startup.
+            RuntimeError: Loading after stop, or repeating a load without protection.
             asyncio.CancelledError: The operation was cancelled; cleanup is attempted.
 
         Notes:
@@ -131,8 +136,10 @@ class ModuleRuntime:
             Successful modules remain running until stop; there is no runtime reload,
             individual unload or cleanup retry.
         """
-        if self._started:
+        if self._started and not protect_running:
             raise RuntimeError("Modules can only be loaded once per application run")
+        if self._closed:
+            raise RuntimeError("Modules cannot be loaded after application stop")
         self._started = True
         plans = _load_plans(graph)
         failed: set[str] = set()
@@ -147,6 +154,9 @@ class ModuleRuntime:
                 tasks = {}
                 while sorter.is_active():
                     for name in sorter.get_ready():
+                        if protect_running and name in self.loaded:
+                            sorter.done(name)
+                            continue
                         if not graph[name] <= self.loaded:
                             sorter.done(name)
                             continue
@@ -252,5 +262,6 @@ class ModuleRuntime:
         first without rebuilding the graph. Ordinary errors are logged immediately and
         remaining modules are still closed. Repeated stop calls have nothing to do.
         """
+        self._closed = True
         while self._shutdown_order:
             await self._shutdown_one(self._shutdown_order.pop())

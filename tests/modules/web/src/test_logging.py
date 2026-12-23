@@ -190,7 +190,6 @@ def test_logger_lifecycle_drains_service_shutdown_logs_without_outer_context(
     output, tmp_path, monkeypatch, fail, auto_init_factory
 ):
     entry = importlib.import_module("alira.cli.entrypoint")
-    initialization = importlib.import_module("alira.kernel.initialize")
     from alira.modules.web.src.application import create_app
 
     uvicorn.Config(create_app(), log_config=get_uvicorn_log_config())
@@ -210,15 +209,16 @@ def test_logger_lifecycle_drains_service_shutdown_logs_without_outer_context(
     registry = auto_init_factory()
     registry.register(application_logging.logger)
     registry.register(Application())
-    monkeypatch.setattr(initialization, "auto_init", registry)
-    monkeypatch.setattr(initialization, "initialize", lambda: None)
 
     async def run(argv=None):
         assert output._thread is None
-        async with initialization.lifespan():
+        await registry.start()
+        try:
             assert output._thread is not None and output._thread.is_alive()
             if fail:
                 raise RuntimeError("server failed")
+        finally:
+            await registry.stop()
 
     monkeypatch.setattr(entry, "run", run)
     if fail:

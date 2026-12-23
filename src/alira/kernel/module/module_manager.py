@@ -168,6 +168,7 @@ class ModuleManager:
 
     def discover(
         self, *, names: Collection[str] | None = None, frozen: bool = False,
+        incremental: bool = False,
     ) -> Mapping[str, BaseModule]:
         """Prepare one runtime selection without starting services.
 
@@ -175,10 +176,13 @@ class ModuleManager:
             names: Module names whose transitive prerequisites should also be
                 prepared. None selects all sources. An empty list selects none.
             frozen: Use external source locations from the deployment lock.
+            incremental: Discover additional selections while retaining all existing
+                instances. Used by protected runtime startup; defaults to one discovery.
 
         Returns:
             The live, read-only registry. Subsequent calls reuse the initial
-            selection. Entries without a lifecycle class appear in unavailable.
+            selection unless incremental=True. Entries without a lifecycle class
+            appear in unavailable.
 
         Raises:
             ModuleLoadError: Invalid manifest, dependency graph or ambiguous entry.
@@ -189,7 +193,7 @@ class ModuleManager:
         constructs each module with the fields from its manifest. Business
         resources are acquired by load().
         """
-        if self._registry.discovered:
+        if self._registry.discovered and not incremental:
             return self.modules
         if frozen:
             lock = self._dependencies.ledger.read_lock()
@@ -198,7 +202,7 @@ class ModuleManager:
             locations = self._locations(lock["modules"])
         else:
             locations = self._locations()
-        self._registry.discover(locations, names)
+        self._registry.discover(locations, names, incremental=incremental)
         return self.modules
 
     async def start(self) -> None:
@@ -1004,19 +1008,81 @@ class ModuleManager:
                         )
                 raise
 
+    async def run(
+        self, *names: str, protect_running: bool = False,
+        no_sync: bool = False, locked: bool = False, frozen: bool = False,
+        force_sync: bool = False,
+        module_args: Mapping[str, Sequence[str]] | None = None,
+        module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
+    ) -> None:
+        """Prepare dependencies, discover and start selected modules.
+
+        Args:
+            *names: Selected module names and their transitive prerequisites. Empty
+                selection starts no business modules, matching CLI run without names.
+            protect_running: Allow incremental startup, skipping startup and entry
+                hooks of already loaded names. False retains one-load behavior.
+            no_sync: Skip dependency preflight, as in prepare_run().
+            locked: Require the existing dependency lock to be current.
+            frozen: Prepare from existing locked source locations and packages.
+            force_sync: Force package synchronization, matching CLI run --sync.
+            module_args: Per-module entry positional arguments, as in load().
+            module_kwargs: Per-module entry keyword arguments, as in load().
+
+        Notes:
+            This is the shared CLI and runtime startup path. Dependency preflight
+            and discovery finish before invoking module startup hooks. Kernel
+            lifecycle and readiness belong to the application; this method does
+            not inspect, register, start or stop kernel services. Returns after
+            module loading without process signals, exit waits or application logs.
+            It never stops, replaces or restarts existing modules. Protection adds
+            no compatibility guarantee for their versions; existing dependency
+            resolution rules remain in force. Arguments for skipped entries are
+            not executed. Failed modules may be retried with protection enabled.
+
+        Raises:
+            DependencyError: Dependency preflight fails.
+            ModuleLoadError: Discovery, graph or entry arguments are invalid.
+            RuntimeError: A repeated unprotected load or any load after stop.
+            asyncio.CancelledError: Preparation or startup was cancelled.
+        """
+        await self.prepare_run(
+            *names, no_sync=no_sync, locked=locked, frozen=frozen, force_sync=force_sync,
+        )
+        if names:
+            async with self._lock:
+                self.discover(
+                    names=names, frozen=frozen, incremental=protect_running,
+                )
+                unknown = set(names) - self.modules.keys()
+                if unknown:
+                    name = min(unknown)
+                    raise ModuleLoadError("Unknown or unavailable module", module=name)
+        if names:
+            await self.load(
+                *names, verify_dependencies=False, protect_running=protect_running,
+                module_args=module_args, module_kwargs=module_kwargs,
+                frozen=frozen,
+            )
+
     async def load(
         self,
         *names: str,
         verify_dependencies: bool = True,
+        protect_running: bool = False,
+        frozen: bool = False,
         module_args: Mapping[str, Sequence[str]] | None = None,
         module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
     ) -> None:
-        """Verify dependencies and start the application's selected modules once.
+        """Verify dependencies and start selected modules, optionally incrementally.
 
         Args:
             *names: Registered module names; no names selects every registered module.
             verify_dependencies: Check deployed requirements and installed versions.
                 CLI launch already performs this preflight before business imports.
+            protect_running: Permit incremental discovery and startup; already loaded
+                modules keep their instances and do not execute startup or entry again.
+            frozen: Use lock source locations when discovering additional modules.
             module_args: Positional string arguments keyed by selected or prerequisite
                 module name. After startup, main.py's optional module_entry receives the
                 initialized instance first, followed by these arguments. Omitted
@@ -1036,8 +1102,9 @@ class ModuleManager:
 
         Notes:
             Named loads discover their prerequisites before importing entries.
-            The application loads only once; later calls, including after stop,
-            are rejected. Independent startups run concurrently and dependents
+            Without protection the application loads only once. Protected calls
+            load additional modules until stop; calls after stop are rejected.
+            Independent startups run concurrently and dependents
             wait for readiness.
             An optional module_entry must also finish before dependents start;
             entry failure or cancellation follows the startup cleanup policy.
@@ -1054,10 +1121,12 @@ class ModuleManager:
             lifecycle services on its own.
         """
         async with self._lock:
-            if not self._registry.discovered and (
+            if (protect_running or not self._registry.discovered) and (
                 not self.modules or any(name not in self.modules for name in names)
             ):
-                self.discover(names=names or None)
+                self.discover(
+                    names=names or None, frozen=frozen, incremental=protect_running,
+                )
             graph = self._registry.graph(names or self._registry.modules.keys())
             arguments = module_args or {}
             keywords = module_kwargs or {}
@@ -1076,13 +1145,16 @@ class ModuleManager:
                 requirements = {
                     name: self._registry.modules[name].requirements
                     for name in graph if self._registry.modules[name].requirements
+                    and not (protect_running and name in self._runtime.loaded)
                 }
                 if requirements:
                     self._dependencies.restore()
                     installed = self._dependencies.installed()
                     for name in sorted(requirements):
                         self._dependencies.verify(name, requirements[name], installed)
-            await self._runtime.load(graph, arguments, keywords)
+            await self._runtime.load(
+                graph, arguments, keywords, protect_running=protect_running,
+            )
 
     async def stop(self) -> None:
         """Close runtime modules once in reverse startup order at application exit.

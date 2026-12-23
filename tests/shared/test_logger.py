@@ -320,7 +320,7 @@ async def test_server_joins_writer_even_if_service_shutdown_fails(
     from alira.modules.web.src.application import create_app
 
     app = create_app()
-    async with kernel_lifecycle.lifespan(), app.router.lifespan_context(app):
+    async with kernel_lifecycle(), app.router.lifespan_context(app):
         assert writer._thread is not None
     assert "ValueError: cleanup failed" in capsys.readouterr().err
     service.stop.assert_awaited_once()

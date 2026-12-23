@@ -76,7 +76,7 @@ alira run --no-sync 'reports describe' 'another_module serve --port=8080'
 无值选项传入 `True`，例如末尾的 `--verbose` 或后接另一个 `--option` 的 `--verbose`。
 若无值选项后紧跟普通值，该普通值会作为其参数值；可用 `--` 明确结束模块关键词参数解析，之后全部作为位置参数。
 参数值以 `--` 开头时使用 `--name=--value`。同一模块的关键词参数名不能重复，且归一化后必须是合法的非保留字 Python 标识符。
-Alira 的 `--no-sync`、`--sync`、`--locked`、`--frozen` 放在模块引号组外，组内同名选项传给模块。
+Alira 的 `--no-sync`、`--sync`、`--locked`、`--frozen`、`--protect-running` 放在模块引号组外，组内同名选项传给模块。
 同一模块只能在一个引号组中携带参数；重复的无参数模块名不会重复启动实例或调用启动主函数。
 指定参数但模块未定义 `module_entry` 时，加载在调用任何 `startup()` 前报错。
 
@@ -91,19 +91,26 @@ Alira 的 `--no-sync`、`--sync`、`--locked`、`--frozen` 放在模块引号组
 启动主函数抛普通异常、返回不支持的类型或被取消时，沿用 `startup()` 的失败或取消清理流程；
 `startup()` 失败时不会调用启动主函数。未定义启动主函数的模块继续只执行生命周期钩子。
 
-Python 调用通过 `module_args` 和 `module_kwargs` 分别传递位置参数与关键词参数：
+Python 调用通过与 CLI 共用的 `run` 接口启动，使用 `module_args` 和 `module_kwargs` 分别传递位置参数与关键词参数。以下代码放在异步函数中，假定 reports 及其前置模块已经通过 `alira add` 登记：
 
 ```python
-from alira.kernel.module import module_manager
+from alira.kernel import auto_init, module_manager
+from alira.kernel.initialize import initialize
 
-await module_manager.load(
-    "reports",
-    module_args={"reports": ["describe"]},
-    module_kwargs={"reports": {"label": "hello world"}},
-)
+initialize()
+await auto_init.start()
+try:
+    await module_manager.run(
+        "reports",
+        module_args={"reports": ["describe"]},
+        module_kwargs={"reports": {"label": "hello world"}},
+    )
+finally:
+    await auto_init.stop()
 ```
 
-参数只能指向这次加载选中的模块及其前置模块；Python 调用直接提供已解析的参数名与参数值。
+参数只能指向这次加载选中的模块及其前置模块；Python 调用直接提供已解析的参数名与参数值。示例按有限的 describe 调用结束后关闭内核；长期运行的应用应在结束自身工作后统一关闭。
+`run` 只负责模块依赖预检、发现和启动，不检查或管理内核生命周期。无模块名时只准备模块部署环境，不加载业务模块，也不启动内核。接口加载结束即返回，不安装进程信号处理器或等待进程退出。内核由 application 或显式 `initialize()` / `auto_init.start()` 持有；CLI 的 application 先启动内核，再调用相同的 `run` 接口，并负责等待退出和统一关闭。
 
 ## 两种依赖
 
@@ -112,7 +119,7 @@ await module_manager.load(
 
 两个列表默认为空，`required_kernel` 默认为 `">=3.0.0"`。模块运行期间不要修改依赖声明。
 内核读取选中模块和全部传递依赖的模块元数据清单，验证名称、版本、内核约束和循环依赖，再导入模块入口。
-模块元数据清单或模块依赖图错误会阻止这次导入。模块入口顶层代码在服务启动前执行，业务依赖导入和资源获取应放在 `startup()`。
+模块元数据清单或模块依赖图错误会阻止这次导入。模块入口顶层代码在业务模块 startup 前执行，业务依赖导入和资源获取应放在 `startup()`；内核服务的启动由 application 独立管理。
 安装与启动命令见[依赖管理](../guides/commands.md)。
 
 ## 生命周期钩子
@@ -131,7 +138,8 @@ await module_manager.load(
 其他模块继续清理，该钩子不会重试。已开始的清理受到取消保护；模块应在钩子内等待自己创建的任务和资源结束。
 不要依赖内核关闭 Apixis 事件核心来代替模块任务回收。
 
-当前模块运行时每个进程只尝试一次模块加载；成功模块发现后不持续扫描目录，不提供运行时单独卸载或重新加载。
+默认每个进程只尝试一次模块加载。`module_manager.run(..., protect_running=True)` 可显式发现并增量启动新模块及其前置模块，跳过已成功启动模块的 startup 和 module_entry，保留其原实例和元数据。失败模块可以再次尝试；全局 stop 后不能重新加载。不持续扫描目录，不提供运行时单独卸载或代码替换。保护参数不改变既有依赖解析规则，也不保证原实例符合最新版本要求，详见[运行接口](../guides/commands.md#run预检发现和启动)。
+内核首次启动失败或被取消时，由 application 的内核生命周期流程清理服务。运行时 `manager.run` 的增量启动被取消时，仍在启动的模块执行部分资源清理；此前或本次已成功启动的模块继续运行，模块接口不会关闭内核。若 application 随后退出，才执行统一关闭。
 `shutdown()` 不会卸载 Python 包、删除源码或清除 Python import 缓存。
 
 ## 请求订阅的归属
@@ -191,3 +199,4 @@ AgentModule 与 DatabaseModule 按此顺序管理各自的 Host。
 | 模块关键词参数 | 模块引号组中的 `--name` 选项；以归一化后的参数名传给启动主函数的关键词参数。 |
 | 前置模块 | 在 `required_modules` 中声明的 Alira 模块；依赖方须等待这些模块成功启动后再启动。 |
 | 模块发现 | 校验所选模块及其前置模块的元数据，挂接 Python 导入路径、导入模块入口并创建模块实例；不执行启动钩子。 |
+| application | 持有内核服务生命周期的应用外层；模块通过其中的 `run` 调用启动，应用退出时统一关闭内核服务。 |

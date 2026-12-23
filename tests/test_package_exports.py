@@ -65,7 +65,7 @@ for name in ("COMPUTER_POOL_SIZE", "COMPUTER_KEEP_ALIVE_MS"):
 assert kernel.module_manager is import_module("alira.kernel.module").module_manager
 assert kernel.module_metadata_manager is modules.module_metadata_manager
 assert modules.ModuleMetadataManager() is modules.module_metadata_manager
-assert kernel.lifespan is import_module("alira.kernel.initialize").lifespan
+assert "lifespan" not in kernel.__all__
 assert not hasattr(kernel, "BaseHost")
 assert not hasattr(comlink, "BaseHost")
 assert not hasattr(comlink, "as_event_handler")
