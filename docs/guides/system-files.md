@@ -62,7 +62,7 @@
 | 源码安装清单，如 `package.yml` | 使用者编写，文件名任意 | `add --manifest` 或 `install --manifest` / `--package` / `-r` 明确传入时读取 | 该次安装报错 |
 | 项目的 `pyproject.toml`、`uv.lock` | 项目维护者与 uv 管理；Alira 管理命令不写入 | 外层 `uv sync` / `uv run` 准备项目环境；Alira 还从内置模块根的最近祖先 `pyproject.toml` 读取 dev 组，以保护已安装开发依赖 | 模块依赖锁仍独立工作；找不到项目配置时没有 dev 组保护 |
 
-`module.yaml` 包含名称、版本、描述、模块依赖、内核约束、Python 依赖列表及作者和仓库信息；字段见[模块元数据声明](../modules/declaration-lifecycle.md)。`<module>/config.yaml` 则存放模块业务选项，字段由各模块定义，见[模块业务配置](configuration.md#模块业务配置)。
+`module.yaml` 包含名称、别名、版本、描述、模块依赖、内核约束、Python 依赖列表及作者和仓库信息；字段见[模块元数据声明](../modules/declaration-lifecycle.md)。`<module>/config.yaml` 则存放模块业务选项，字段由各模块定义，见[模块业务配置](configuration.md#模块业务配置)。
 
 源码安装清单只列来源及可选 Git 修订，不代替每个来源中的 `module.yaml`。其中的本地路径相对于源码安装清单所在目录，格式见[源码来源](commands.md#源码来源)。
 

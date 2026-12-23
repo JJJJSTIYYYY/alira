@@ -20,7 +20,7 @@ def confirm_delete(directory: Path) -> bool:
 
 
 def configure(parser: ArgumentParser) -> None:
-    parser.add_argument("names", nargs="+", help="Declared module names")
+    parser.add_argument("names", nargs="+", help="Declared module names or aliases")
     parser.add_argument(
         "--purge",
         action="store_true",

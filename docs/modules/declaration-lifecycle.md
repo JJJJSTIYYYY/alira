@@ -10,6 +10,8 @@
 ```yaml
 name: reports
 version: "1.0.0"
+alias:
+  - report
 description: 生成报表
 required_modules:
   - "database>=3,<4"
@@ -25,6 +27,12 @@ issue: https://example.org/reports/issues
 `name` 和 `version` 是必填字符串，版本遵循 PEP 440，建议加引号以免 YAML 将版本解析成数字。
 名称必须是合法的 Python 标识符，不能是关键字或以 `__` 开头。内置模块名与目录名一致。
 外部仓库目录可任意命名，内核使用模块元数据清单里的名称挂接 `alira.modules.<name>`。
+`alias` 是可选的别名列表，默认为空；每项也必须是合法的模块名，不能等于本模块的 `name`，列表内不能重复。
+同一部署内，别名不能与其他模块的 `name` 或任何模块的别名重名；模块名本身仍保持唯一。
+别名可用于 `run`、`remove`、`uninstall` 等接受模块名的命令，以及接受已注册模块名的
+`load`、`check_health` 接口；`add`、`install` 按规范模块名或来源处理，不解析别名。
+`required_modules`、`alira.modules.<name>` 导入路径和事件归属始终使用规范名称 `name`。
+例如把 `hotreload` 的别名设为 `reload` 后，`alira run reload` 与 `alira run hotreload` 启动同一个模块实例。
 `description` 默认是空字符串，作者、邮箱和链接可省略。模块元数据清单中不能出现重复或未定义的字段。
 
 在 `main.py` 中定义一个 `BaseModule` 子类，继承基类构造函数即可。内核用模块元数据清单字段创建实例，
@@ -78,6 +86,8 @@ alira run --no-sync 'reports describe' 'another_module serve --port=8080'
 参数值以 `--` 开头时使用 `--name=--value`。同一模块的关键词参数名不能重复，且归一化后必须是合法的非保留字 Python 标识符。
 Alira 的 `--no-sync`、`--sync`、`--locked`、`--frozen`、`--protect-running` 放在模块引号组外，组内同名选项传给模块。
 同一模块只能在一个引号组中携带参数；重复的无参数模块名不会重复启动实例或调用启动主函数。
+别名与规范名称指向同一模块：同一命令中同时给出二者也只启动一次，参数只能提供一次；`module_args` 和
+`module_kwargs` 可以按别名或规范名称索引，执行时统一对应到规范名称的模块。
 指定参数但模块未定义 `module_entry` 时，加载在调用任何 `startup()` 前报错。
 
 模块发现只保存启动主函数，不执行它。每个模块的 `startup()` 成功后，框架调用并等待该模块启动主函数，

@@ -79,7 +79,7 @@ def configure(parser: ArgumentParser) -> None:
     parser.add_argument(
         "modules",
         nargs="*",
-        help="Module names or quoted groups, e.g. 'demo --port 8080'",
+        help="Module names, aliases or quoted groups, e.g. 'demo --port 8080'",
     )
     parser.add_argument(
         "--protect-running", action="store_true",

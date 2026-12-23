@@ -20,6 +20,7 @@ class ModuleMetadata:
     Name and version identify the module. required_modules contains Alira
     identifiers with optional PEP 440 constraints. required_kernel constrains
     the kernel version. requirements lists Python distribution requirements.
+    alias lists alternative identifiers that may be used to start the module.
     Description and contact fields are for module authors and consumers.
     """
 
@@ -27,6 +28,7 @@ class ModuleMetadata:
     version: str
     _: KW_ONLY
     description: str = ""
+    alias: list[str] = field(default_factory=list)
     required_modules: list[str] = field(default_factory=list)
     required_kernel: str = ">=3.0.0"
     requirements: list[str] = field(default_factory=list)
@@ -163,7 +165,7 @@ class ModuleMetadataManager:
         validate_module_name(data["name"])
         self._check_name(data["name"], name)
         for key, value in data.items():
-            if key in ("required_modules", "requirements"):
+            if key in ("required_modules", "requirements", "alias"):
                 if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                     raise DependencyError(f"{key} must be a list of strings in {path}")
             elif value is None and key in ("author", "email", "repository", "issue"):
@@ -177,6 +179,17 @@ class ModuleMetadataManager:
                 Requirement(requirement)
             except InvalidRequirement as exc:
                 raise DependencyError(f"Invalid Python requirement in {path}: {exc}") from exc
+        aliases = set()
+        for alias in data.get("alias", ()):
+            validate_module_name(alias)
+            if alias == data["name"]:
+                raise DependencyError(
+                    f"Duplicate module name: module alias {alias!r} "
+                    f"duplicates the module name in {path}"
+                )
+            if alias in aliases:
+                raise DependencyError(f"Duplicate module alias: {alias!r} in {path}")
+            aliases.add(alias)
         spec = ModuleSpec(directory=directory, **data)
         if use_cache:
             self._modules[prefix] = spec

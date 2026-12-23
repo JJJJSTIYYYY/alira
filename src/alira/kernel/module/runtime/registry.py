@@ -73,12 +73,18 @@ class ModuleRegistry:
         """
         if self.discovered and not incremental:
             return self.modules
+        catalog = ModuleCatalog(self.directory, locations)
         selected = locations.keys() if names is None else names
+        if names is not None:
+            try:
+                resolved = catalog.resolve_names(names, registered=self.modules)
+            except DependencyError as exc:
+                raise ModuleLoadError(str(exc)) from exc
+            selected = tuple(resolved[name] for name in names)
         unknown = set(selected) - locations.keys() - self.modules.keys()
         if unknown:
             name = min(unknown)
             raise ModuleLoadError(f"Unknown module: {name}", module=name)
-        catalog = ModuleCatalog(self.directory, locations)
         try:
             specs = catalog.select(selected, registered=self.modules)
         except DependencyError as exc:
@@ -144,6 +150,12 @@ class ModuleRegistry:
             Unselected modules outside the closure are not validated. No lifecycle
             hooks, dependency resolution or package installation are performed.
         """
+        aliases = {
+            alias: name
+            for name, module in self.modules.items()
+            for alias in module.alias
+        }
+        names = tuple(dict.fromkeys(aliases.get(name, name) for name in names))
 
         def get_module(name):
             if name not in self.modules:

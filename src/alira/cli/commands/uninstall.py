@@ -7,7 +7,7 @@ from alira.kernel.module import module_manager
 
 
 def configure(parser: ArgumentParser) -> None:
-    parser.add_argument("names", nargs="+", help="Module names to uninstall")
+    parser.add_argument("names", nargs="+", help="Module names or aliases to uninstall")
     parser.add_argument(
         "--repair",
         action="store_true",

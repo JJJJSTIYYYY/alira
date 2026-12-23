@@ -81,6 +81,56 @@ async def test_cli_loads_only_requested_modules_and_prerequisites_after_kernel_s
     ] == ["modules load success: base -> child"]
 
 
+async def test_cli_run_starts_module_through_alias(application):
+    manager, calls, _ = application
+    ready = asyncio.Event()
+
+    class Aliased(BaseModule):
+        async def startup(self):
+            calls.append(f"start:{self.name}")
+            ready.set()
+
+        async def shutdown(self):
+            calls.append(f"stop:{self.name}")
+
+    manager.register(Aliased("aliased", "1", alias=["short"]))
+    task = asyncio.create_task(cli.run(["run", "short", "--no-sync"]))
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        assert manager.loaded == {"aliased"}
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert "start:aliased" in calls
+    assert "stop:aliased" in calls
+
+
+async def test_cli_remove_command_accepts_module_alias(
+    tmp_path, monkeypatch, module_manager_factory, bind_cli_manager,
+):
+    package = f"alias_{uuid4().hex}"
+    root = tmp_path / package
+    root.mkdir()
+    (root / "__init__.py").touch()
+    directory = root / "hotreload"
+    directory.mkdir()
+    (directory / "module.yaml").write_text(
+        "name: hotreload\nversion: '1'\nalias: [reload]\n"
+    )
+    (directory / "main.py").write_text(
+        "from alira.kernel.module import BaseModule\n"
+        "class Module(BaseModule): pass\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    manager = module_manager_factory(root, package=package)
+    bind_cli_manager(manager)
+    await cli.run(["add", "hotreload", "--no-sync"])
+    assert manager.list() == {"hotreload": "1"}
+    await cli.run(["remove", "reload", "--no-sync"])
+    assert manager.list() == {}
+
+
 async def test_cli_keeps_prerequisites_and_independent_modules_running_after_failure(
     application, capsys, monkeypatch
 ):

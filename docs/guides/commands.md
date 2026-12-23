@@ -24,9 +24,11 @@
 | `alira sync` | 必要时重新生成模块依赖锁，按模块依赖锁安装并清理多余包 |
 | `alira tree` | 必要时生成模块依赖锁，显示模块及模块依赖锁中的 Python 包依赖 |
 | `alira remove <module> ...` | 删除模块安装声明并释放不再被保留模块需要的包，保留源码 |
+| `alira remove <alias> ...` | 删除别名对应模块的安装声明，行为与使用规范模块名相同 |
 | `alira remove <module> ... --no-sync` | 更新模块安装声明和模块依赖锁，包留待后续同步 |
 | `alira remove <module> ... --purge` | 同时移除选定模块源码 |
 | `alira uninstall <module> ...` | 与 `remove --purge` 相同 |
+| `alira uninstall <alias> ...` | 与 `remove --purge` 相同，可使用别名选择模块 |
 | `alira migrate` | 将全局依赖状态文件迁入当前 Alira 安装根对应的状态目录，不安装包 |
 
 `install <source>` 是 `add` 的源码安装入口；源码安装清单可用 `install --manifest <file>`、`--package <file>` 或 `-r <file>`。
@@ -38,6 +40,7 @@
 | --- | --- |
 | `alira run` | 由 application 启动内核，检查并按需同步模块安装声明要求的环境，不加载业务模块 |
 | `alira run <module> ...` | 启动选定模块及其前置模块 |
+| `alira run <alias> ...` | 通过 `module.yaml` 中 `alias` 声明的别名启动对应模块，与使用规范模块名等价 |
 | `alira run ... --protect-running` | 开启已启动模块保护；默认关闭，对已有进程增量启动使用 Python 接口 |
 | `alira run 'module_a --foo value' 'module_b --bar value'` | 按引号组分别向各模块的 `module_entry` 传递启动参数；模块名和参数需替换为实际模块契约 |
 | `alira run ... --sync` | 显式执行业务模块启动前同步，保留无关 Python 包 |
@@ -59,6 +62,12 @@
 `--` 结束模块关键词参数解析，后续内容全部作为位置参数。
 Alira 运行选项写在引号组外；组内同名选项仍传给模块。无参数的 `alira run module_a module_b` 继续可用。
 同一模块只启动一次，只能在一个引号组中提供参数；带参数但未定义 `module_entry` 的模块会在模块启动前报错。
+别名与模块名共用同一命名空间：别名不能等于本模块名、其他模块名或任何其他别名，同一模块的别名列表也不能重复。
+例如 `hotreload` 声明 `alias: [reload]` 后，`alira run reload` 与 `alira run hotreload` 等价，
+带参数的引号组也可以用别名或规范名称开头；`required_modules` 仍只声明规范模块名。
+`alira remove` 和 `alira uninstall` 只在当前已声明的模块中解析别名到规范模块名。
+`alira add` 和 `alira install` 不解析别名：它们按规范模块名或路径、ZIP、GitHub URL 等来源处理，不会扫描模块声明来猜别名。
+`list`、`lock`、`sync`、`tree` 和 `migrate` 不接收模块名。
 
 启动会检查模块的版本约束、内核版本要求、缺失依赖及循环依赖。前置模块就绪后，依赖方才能启动。
 每个模块 `startup()` 成功后执行可选的 `module_entry`，完成后再启动其依赖方。
@@ -229,10 +238,11 @@ CLI 与 Python 调用通过同一 `manager.run()` 执行模块启动流程。CLI
 
 `manager.run()` 按以下顺序执行：
 
-1. 调用 `prepare_run(*names, no_sync=..., locked=..., frozen=..., force_sync=...)`。默认按需同步部署环境；显式 sync 强制准备，使用 `background=True, prune=False, repair=True`。no_sync 跳过这整个依赖准备阶段。
-2. 有模块选择时调用 `discover(names=names, frozen=..., incremental=protect_running)`，检查未知或不可用模块。元数据和依赖图通过后才导入入口，实例尚未启动。默认复用首次发现结果，保护启动允许发现新增模块及其前置模块。
-3. 选择非空时调用 `load(*names, verify_dependencies=False, protect_running=..., module_args=..., module_kwargs=...)`。依赖准备已经完成，因此不重复执行 Python 包验证；模块依赖图及入口参数仍会验证。
-4. 按依赖图执行模块 startup 和可选入口，前置完成后才启动依赖方，独立分支可并行；模块加载完成后返回 `None`。
+1. 按当前发现使用的来源解析所选别名，入口参数字典中的别名键也归一到规范名称。规范名称不触发其他模块的元数据扫描；出现未知名称时才读取全部可用声明查找别名并校验别名命名空间。
+2. 以规范名称调用 `prepare_run(*names, no_sync=..., locked=..., frozen=..., force_sync=...)`。默认按需同步部署环境；显式 sync 强制准备，使用 `background=True, prune=False, repair=True`。no_sync 跳过这整个依赖准备阶段。
+3. 有模块选择时调用 `discover(names=names, frozen=..., incremental=protect_running)`，检查未知或不可用模块。元数据和依赖图通过后才导入入口，实例尚未启动。默认复用首次发现结果，保护启动允许发现新增模块及其前置模块。
+4. 选择非空时调用 `load(*names, verify_dependencies=False, protect_running=..., module_args=..., module_kwargs=...)`。依赖准备已经完成，因此不重复执行 Python 包验证；模块依赖图及入口参数仍会验证。
+5. 按依赖图执行模块 startup 和可选入口，前置完成后才启动依赖方，独立分支可并行；模块加载完成后返回 `None`。
 
 刻意设计点：`manager.run()` 只管理模块相关流程，不检查、登记、启动或关闭内核服务。CLI 的 application 先启动内核，然后调用这条模块路径；模块依赖预检和发现仍在任何业务模块的 startup 之前完成，部署文件锁在依赖准备结束时释放。入口参数字典按纯模块名索引；Python 调用方无需构造 shell 参数，直接调用同一 `run` 接口。
 直接调用 `manager.load()` 默认会校验非空 Python requirements 的锁定版本，但不安装包，也不自动启动内核服务；统一 `run` 路径只在完成依赖预检后使用 `verify_dependencies=False`。

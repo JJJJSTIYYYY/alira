@@ -52,6 +52,7 @@ async def module_entry(
 _MANIFEST_TEMPLATE = '''name: "{name}"
 version: "0.1.0"
 description: ""
+alias: []
 required_modules: []
 required_kernel: ">=3.0.0"
 requirements: []

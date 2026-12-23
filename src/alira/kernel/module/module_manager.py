@@ -244,7 +244,11 @@ class ModuleManager:
             print(statuses["web"]["health"])
         """
         async with self._lock:
-            selected = dict.fromkeys(names or self._registry.modules)
+            aliases = self._registered_aliases()
+            selected = dict.fromkeys(
+                aliases.get(name, name)
+                for name in (names or self._registry.modules)
+            )
             unknown = selected.keys() - self._registry.modules.keys()
             if unknown:
                 raise ModuleLoadError(f"Unknown modules: {', '.join(sorted(unknown))}")
@@ -732,7 +736,18 @@ class ModuleManager:
             async with ledger.transaction("remove", repair=repair):
                 declaration = ledger.read()
                 locations = self._locations(declaration["modules"])
-                selected = set(names)
+                declared_locations = {
+                    name: locations[name] for name in declaration["modules"]
+                }
+                resolved = self._resolve_aliases(
+                    names,
+                    locations=declared_locations,
+                    include_registered=False,
+                )
+                selected_names = tuple(
+                    dict.fromkeys(resolved[name] for name in names)
+                )
+                selected = set(selected_names)
                 unknown = selected - declaration["modules"].keys()
                 if unknown:
                     raise DependencyError(
@@ -765,7 +780,8 @@ class ModuleManager:
                 previous = ledger.read_lock()
                 with (
                     uninstall_sources(
-                        [locations[name] for name in names], confirm_delete=confirm_delete,
+                        [locations[name] for name in selected_names],
+                        confirm_delete=confirm_delete,
                     )
                     if purge
                     else nullcontext()
@@ -1047,6 +1063,16 @@ class ModuleManager:
             RuntimeError: A repeated unprotected load or any load after stop.
             asyncio.CancelledError: Preparation or startup was cancelled.
         """
+        argument_names = tuple(
+            dict.fromkeys((*(module_args or ()), *(module_kwargs or ())))
+        )
+        resolved = (
+            self._resolve_runtime_names((*names, *argument_names), frozen=frozen)
+            if names else {}
+        )
+        names = tuple(dict.fromkeys(resolved[name] for name in names))
+        module_args = self._resolve_arguments(module_args, resolved)
+        module_kwargs = self._resolve_arguments(module_kwargs, resolved)
         await self.prepare_run(
             *names, no_sync=no_sync, locked=locked, frozen=frozen, force_sync=force_sync,
         )
@@ -1065,6 +1091,74 @@ class ModuleManager:
                 module_args=module_args, module_kwargs=module_kwargs,
                 frozen=frozen,
             )
+
+    def _registered_aliases(self) -> dict[str, str]:
+        """Return alias-to-canonical names for currently registered modules."""
+        return {
+            alias: name
+            for name, module in self._registry.modules.items()
+            for alias in module.alias
+        }
+
+    def _resolve_aliases(
+        self,
+        names: Collection[str],
+        *,
+        locations: Mapping[str, Path],
+        include_registered: bool = True,
+    ) -> dict[str, str]:
+        """Resolve aliases against explicit source locations."""
+        if not names:
+            return {}
+        return ModuleCatalog(self.modules_dir, locations).resolve_names(
+            names,
+            registered=self.modules if include_registered else None,
+        )
+
+    def _resolve_selection(
+        self, names: Sequence[str], *, frozen: bool
+    ) -> dict[str, str]:
+        """Resolve aliases through the locations used by runtime discovery."""
+        if not names:
+            return {}
+        if frozen:
+            lock = self._dependencies.ledger.read_lock()
+            if lock is None:
+                return {name: name for name in names}
+            locations = self._locations(lock["modules"])
+        else:
+            locations = self._locations()
+        return self._resolve_aliases(names, locations=locations)
+
+    def _resolve_runtime_names(
+        self, names: Collection[str], *, frozen: bool
+    ) -> dict[str, str]:
+        """Resolve registered aliases before reading source locations."""
+        if not names:
+            return {}
+        aliases = self._registered_aliases()
+        if all(
+            name in self._registry.modules or name in aliases for name in names
+        ):
+            return {name: aliases.get(name, name) for name in names}
+        return self._resolve_selection(names, frozen=frozen)
+
+    @staticmethod
+    def _resolve_arguments(
+        arguments: Mapping[str, Sequence[str] | Mapping[str, str | bool]] | None,
+        resolved: Mapping[str, str],
+    ) -> dict[str, Sequence[str] | Mapping[str, str | bool]]:
+        """Key module entry arguments by canonical names after alias resolution."""
+        normalized = {}
+        for name, value in (arguments or {}).items():
+            canonical = resolved.get(name, name)
+            if canonical in normalized and (normalized[canonical] or value):
+                raise ModuleLoadError(
+                    "Arguments supplied more than once for module", module=canonical
+                )
+            if value or canonical not in normalized:
+                normalized[canonical] = value
+        return normalized
 
     async def load(
         self,
@@ -1122,6 +1216,18 @@ class ModuleManager:
             lifecycle services on its own.
         """
         async with self._lock:
+            if names:
+                argument_names = tuple(
+                    dict.fromkeys(
+                        (*(module_args or ()), *(module_kwargs or ()))
+                    )
+                )
+                resolved = self._resolve_runtime_names(
+                    (*names, *argument_names), frozen=frozen
+                )
+                names = tuple(dict.fromkeys(resolved[name] for name in names))
+                module_args = self._resolve_arguments(module_args, resolved)
+                module_kwargs = self._resolve_arguments(module_kwargs, resolved)
             if (protect_running or not self._registry.discovered) and (
                 not self.modules or any(name not in self.modules for name in names)
             ):
