@@ -193,6 +193,19 @@ AgentModule 与 DatabaseModule 按此顺序管理各自的 Host。
 | `deployments` | 模块安装声明中的模块名，不保证当前包已安装或模块已启动 |
 | `dependencies` | 模块依赖锁中的 Python 包版本及所属模块，不是实时安装校验结果 |
 
+`module_manager.module_changed()` 返回相对于模块元数据缓存发生变化的模块名列表，按名称排序。
+它只比较当前 `module.yaml` 与缓存快照，不刷新缓存、导入入口或改变运行中的模块。
+当前声明缺失或无效时抛 `DependencyError`。
+
+`module_manager.pypkg_changed()` 检查缓存模块的 Python 依赖声明变化是否需要依赖准备。
+管理器在首次 `start()` 或首次 `discover()` 导入模块入口前，保存解释器实际安装的 Python 包启动版本快照。
+它把变化的 `requirements` 中每条适用直接版本约束与该启动版本快照比较，
+存在缺失版本或不满足约束的版本时返回 `True`；后续依赖锁或安装环境的变化不改变比较基准。
+新增 extras 或新增、更换直接下载 URL 时，启动版本快照不足以确认兼容性，也保守返回 `True`。
+没有依赖声明变化、直接版本约束仍兼容或环境标记不适用时返回 `False`；保留已有 extras/URL 或移除 extras 本身不触发变化。
+该接口只读取声明和启动版本快照，不刷新缓存、解析完整传递依赖图或安装包，也不改变运行中的模块。
+当前声明缺失或无效时抛 `DependencyError`；已有缓存声明发生依赖变化、但尚未调用 `start()` 或 `discover()` 建立启动版本快照时抛 `RuntimeError`。
+
 实现依据：[BaseModule](../../src/alira/kernel/module/base_module.py)、
 [ModuleManager](../../src/alira/kernel/module/module_manager.py)、
 [声明解析](../../src/alira/kernel/module/discovery/catalog.py)、
@@ -209,4 +222,6 @@ AgentModule 与 DatabaseModule 按此顺序管理各自的 Host。
 | 模块关键词参数 | 模块引号组中的 `--name` 选项；以归一化后的参数名传给启动主函数的关键词参数。 |
 | 前置模块 | 在 `required_modules` 中声明的 Alira 模块；依赖方须等待这些模块成功启动后再启动。 |
 | 模块发现 | 校验所选模块及其前置模块的元数据，挂接 Python 导入路径、导入模块入口并创建模块实例；不执行启动钩子。 |
+| 启动版本快照 | 管理器首次 `start()` 或 `discover()` 时读取的实际已安装 Python 包版本，后续不替换；不是模块依赖锁中的期望版本。 |
+| extras | Python 发行包的可选依赖集合，例如 `demo-pkg[feature]` 请求的 `feature`。 |
 | application | 持有内核服务生命周期的应用外层；模块通过其中的 `run` 调用启动，应用退出时统一关闭内核服务。 |

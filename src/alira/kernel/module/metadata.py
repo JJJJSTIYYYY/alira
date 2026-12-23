@@ -227,10 +227,32 @@ class ModuleMetadataManager:
         if cached is None:
             raise DependencyError(f"Module metadata is not cached: {directory}")
         current = self.read(directory, use_cache=False)
+        return self._differs(current, cached)
+
+    @staticmethod
+    def _differs(current: ModuleMetadata, cached: ModuleMetadata) -> bool:
+        """Compare every metadata field by value, ignoring the source directory."""
         return any(
             getattr(current, item.name) != getattr(cached, item.name)
             for item in fields(ModuleMetadata)
         )
+
+    def changes(self) -> list[tuple[ModuleSpec, ModuleSpec]]:
+        """Return cached/current pairs for modules whose declaration changed.
+
+        Reads every cached module declaration from disk without replacing or
+        mutating its cached snapshot. Pairs are sorted by the cached module name.
+
+        Raises:
+            DependencyError: A cached module's current module.yaml is missing,
+                unreadable or invalid, as described by read().
+        """
+        changed = []
+        for cached in self._modules.values():
+            current = self.read(cached.directory, use_cache=False)
+            if self._differs(current, cached):
+                changed.append((cached, current))
+        return sorted(changed, key=lambda pair: pair[0].name)
 
     def find(self, source: Path | str) -> ModuleSpec:
         """Return the metadata owning a source filename without loading a module.

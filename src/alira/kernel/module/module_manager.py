@@ -1,5 +1,7 @@
 """Public module manager: serialize source, dependency and runtime operations."""
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import json
@@ -11,6 +13,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Self
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from alira._version import __version__
 from alira.kernel.module.base_module import BaseModule, ModuleStatus
@@ -75,6 +80,7 @@ class ModuleManager:
         self._registry = ModuleRegistry(root, "alira.modules")
         self._dependencies = ModuleDependencies(config.deployment_state_directory())
         self._runtime = ModuleRuntime(self._registry)
+        self._startup_package_versions: dict[str, str] | None = None
         self._lock = asyncio.Lock()
         self._initialized = True
 
@@ -182,7 +188,9 @@ class ModuleManager:
         Returns:
             The live, read-only registry. Subsequent calls reuse the initial
             selection unless incremental=True. Entries without a lifecycle class
-            appear in unavailable.
+            appear in unavailable. If start() has not captured installed package
+            versions yet, capture them before the first entry import for
+            pypkg_changed(); later discoveries do not replace this snapshot.
 
         Raises:
             ModuleLoadError: Invalid manifest, dependency graph or ambiguous entry.
@@ -202,14 +210,23 @@ class ModuleManager:
             locations = self._locations(lock["modules"])
         else:
             locations = self._locations()
+        self._capture_package_versions()
         self._registry.discover(locations, names, incremental=incremental)
         return self.modules
 
     async def start(self) -> None:
-        """Enter the kernel lifecycle without importing unselected modules.
+        """Capture installed package versions on first kernel startup.
 
-        Discovery runs explicitly during CLI preflight or on first load.
+        A prior discovery may already have captured the snapshot. Later starts,
+        dependency installation and lock updates never replace it. No module
+        declarations or Python entries are read here.
         """
+        self._capture_package_versions()
+
+    def _capture_package_versions(self) -> None:
+        """Keep one installed-version baseline before runtime module imports."""
+        if self._startup_package_versions is None:
+            self._startup_package_versions = self._dependencies.installed()
 
     async def check_health(self, *names: str) -> dict[str, ModuleStatus]:
         """Collect health reports from selected registered modules.
@@ -282,6 +299,100 @@ class ModuleManager:
         """
         records = self._dependencies.ledger.read()["modules"]
         return {name: record["version"] for name, record in sorted(records.items())}
+
+    def module_changed(self) -> list[str]:
+        """Return sorted module names whose current metadata differs from the cache.
+
+        Compares every cached module declaration with the current module.yaml.
+        Does not refresh the metadata cache, import entries or change running
+        modules. Returns an empty list when no cached module changed.
+
+        Raises:
+            DependencyError: A cached module's current module.yaml is missing,
+                unreadable or invalid.
+        """
+        return sorted({cached.name for cached, _ in module_metadata_manager.changes()})
+
+    def pypkg_changed(self) -> bool:
+        """Report changed Python requirements needing dependency preparation.
+
+        Returns:
+            True when a cached module's requirements list changed and at least one
+            applicable new requirement is not satisfied by the Python distribution
+            version installed at the first start() or discover(). Also returns True
+            for newly requested extras or direct URLs, whose compatibility cannot
+            be established from versions alone. Unchanged requirements, compatible
+            version changes and requirements with false markers return False.
+
+        Raises:
+            DependencyError: A cached module's current module.yaml is missing,
+                unreadable or invalid.
+            RuntimeError: Requirements changed before start() or discover()
+                captured the installed-version baseline.
+
+        Notes:
+            Reads only module declarations and the fixed version snapshot; never
+            resolves or installs packages, refreshes metadata or changes running modules.
+            Lock updates and later environment changes do not affect the baseline.
+            New extras and changed direct URLs conservatively require preparation;
+            unchanged extras/URLs and removal of extras do not alone trigger True.
+        """
+        changed_requirements = [
+            (cached.requirements, current.requirements)
+            for cached, current in module_metadata_manager.changes()
+            if current.requirements != cached.requirements
+        ]
+        if not changed_requirements:
+            return False
+        versions = self._startup_package_versions
+        if versions is None:
+            raise RuntimeError(
+                "Call start() or discover() before checking Python dependency changes"
+            )
+        return any(
+            not self._requirements_compatible(cached, current, versions)
+            for cached, current in changed_requirements
+        )
+
+    @staticmethod
+    def _requirements_compatible(
+        cached: Sequence[str], current: Sequence[str], versions: Mapping[str, str]
+    ) -> bool:
+        """Check versions and identify new source/extra requirements without resolving."""
+        declared: dict[str, tuple[set[str], set[str | None]]] = {}
+        for value in cached:
+            requirement = Requirement(value)
+            if requirement.marker is not None and not requirement.marker.evaluate():
+                continue
+            extras, urls = declared.setdefault(
+                canonicalize_name(requirement.name), (set(), set())
+            )
+            extras.update(canonicalize_name(extra) for extra in requirement.extras)
+            urls.add(requirement.url)
+        for value in current:
+            requirement = Requirement(value)
+            if requirement.marker is not None and not requirement.marker.evaluate():
+                continue
+            name = canonicalize_name(requirement.name)
+            version = versions.get(name)
+            if version is None or not requirement.specifier.contains(
+                version, prereleases=True
+            ):
+                return False
+            previous = declared.get(name)
+            if requirement.extras and (
+                previous is None
+                or any(
+                    canonicalize_name(extra) not in previous[0]
+                    for extra in requirement.extras
+                )
+            ):
+                return False
+            if requirement.url is not None and (
+                previous is None or requirement.url not in previous[1]
+            ):
+                return False
+        return True
 
     @staticmethod
     def _absolute_path(path: Path | str) -> Path:
