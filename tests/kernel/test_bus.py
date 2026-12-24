@@ -539,3 +539,106 @@ def publish():
 def test_object_subscription_group_is_automatic():
     with pytest.raises(TypeError, match="group"):
         bus.handles("ready", module="publisher", group="manual")
+
+
+@pytest.mark.parametrize("publication", ["post_event", "post_and_wait"])
+async def test_important_retry_preserves_payload_and_waits_for_acceptance(sources, publication):
+    from alira.kernel.comlink import EventType
+
+    _, load = sources
+    attempts = []
+    callbacks = []
+    once = AsyncMock()
+    blocked = AsyncMock()
+
+    async def retry(event):
+        attempts.append(event)
+        event.context.request["attempts"] += 1
+        if len(attempts) == 2:
+            event.accept()
+
+    async def accepted(event):
+        await asyncio.sleep(0)
+        callbacks.append(event)
+
+    load("consumer", """
+bus.subscribe('retry', module='publisher', idempotent='depends_on')(retry)
+bus.subscribe('retry', module='publisher', name='once', priority=2)(once)
+bus.subscribe('retry', module='publisher', depends_on='missing')(blocked)
+bus.subscribe('retry', module='publisher', depends_on='consumer.retry',
+              idempotent='depends_on', on_accepted=accepted)(observer)
+""", retry=retry, accepted=accepted, observer=AsyncMock(), once=once, blocked=blocked)
+    producer = load("publisher", """
+def publish(payload):
+    return getattr(bus, publication)(event_name='retry', context=payload,
+        event_type={EventType.IMPORTANT, EventType.TRANSIENT})
+""", publication=publication, EventType=EventType)
+    payload = ReqRespDTO(request={"attempts": 0})
+    async with bus.expect_event("retry", module="publisher", point="processed", time_out=1) as waiter:
+        result = await producer["publish"](payload)
+        completed = await waiter.wait()
+    assert len(attempts) == 2
+    assert attempts[0] is attempts[1] is completed
+    assert completed.context is payload
+    assert payload.request == {"attempts": 2}
+    assert completed.accepted
+    assert completed.is_type(EventType.IMPORTANT)
+    assert completed.is_type(EventType.TRANSIENT)
+    assert callbacks == [completed]
+    once.assert_awaited_once()
+    blocked.assert_not_awaited()
+    if publication == "post_and_wait":
+        assert result is completed
+
+
+@pytest.mark.parametrize("declaration", ["subscribe", "handles"])
+@pytest.mark.parametrize("reference", ["name", "method"])
+@pytest.mark.parametrize("predecessor_module", ["consumer", "other"])
+async def test_depends_on_preserves_full_names_and_cross_module_method_references(
+    sources, declaration, reference, predecessor_module,
+):
+    _, load = sources
+    observed = []
+    predecessor = load(predecessor_module, """
+@bus.subscriber
+class Predecessor:
+    @bus.handles('dependency', module='publisher', priority=2)
+    async def prepare(self, event):
+        observed.append('prepare')
+predecessor = Predecessor()
+async def prepare(event):
+    observed.append('prepare')
+if reference == 'name':
+    bus.subscribe('dependency', module='publisher', name='prepare', priority=2)(prepare)
+else:
+    bus.handle(predecessor)
+""", observed=observed, reference=reference)["predecessor"]
+    dependency = f"{predecessor_module}.prepare" if reference == "name" else predecessor.prepare
+    namespace = load("consumer", """
+if declaration == 'subscribe':
+    @bus.subscribe('dependency', module='publisher', depends_on=dependency, idempotent='depends_on')
+    async def consume(event):
+        observed.append('consume')
+else:
+    @bus.subscriber
+    class Consumer:
+        @bus.handles('dependency', module='publisher', depends_on=dependency, idempotent='depends_on')
+        async def consume(self, event):
+            observed.append('consume')
+    consumer = Consumer()
+    bus.handle(consumer)
+""", observed=observed, dependency=dependency, declaration=declaration)
+    producer = load("publisher", """
+def publish():
+    return bus.post_and_wait(event_name='dependency', context=NotificationDTO(), time_out=1)
+""")
+    event = await producer["publish"]()
+    assert not event.has_error
+    assert observed == ["prepare", "consume"]
+    target = "consume" if declaration == "subscribe" else namespace["consumer"].consume
+    meta = bus.get_handler_meta(target, module="consumer") if isinstance(target, str) else bus.get_handler_meta(target)
+    assert meta["idempotent"] == "depends_on"
+    if reference == "name":
+        assert meta["depends_on"] == dependency
+    else:
+        assert meta["depends_on"] == bus.get_handler_meta(predecessor.prepare)["name"]

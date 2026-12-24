@@ -7,7 +7,7 @@
 模块统一从 `alira.kernel.comlink` 导入 `bus`、`ApixEvent`、`EventType` 以及公开 Apixis 能力。
 `ComlinkBus` 为发布事件添加调用模块前缀，为订阅添加事件来源模块前缀和调用模块的订阅组；
 队列、调度、事件关联和等待器清理由 Apixis 提供。`bus` 是内核使用的实例。
-项目要求 Apixis >=3.1.1，支持声明对象订阅及异步注销等待。
+项目要求 Apixis >=3.2.0，支持声明对象订阅、异步注销等待及 IMPORTANT 事件。
 
 内核在模块启动前创建并启动共享 Apixis 事件核心，模块在 `startup()` 注册处理器或编译事件执行图，
 在 `shutdown()` 注销订阅、停止并等待自己的任务。构造另一个 `ComlinkBus` 不会获得独立总线。
@@ -90,7 +90,7 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 可通过关键字参数 `error_message`、`cancelled_message` 设置执行失败和取消的报错正文；
 事件可用时仍附带上述诊断信息。
 `seen` 记录主处理函数已经开始执行的事件处理器；等待前台事件处理完成后，可据此判断是否有处理器执行。
-`accepted` 用于阻断后续事件处理器的主处理函数，不用于判断成功或失败。
+`accepted` 用于阻断后续事件处理器的主处理函数，并使 IMPORTANT 事件在当前前台处理链结束后停止重试；不用于判断成功或失败。
 `ReqRespDTO` 不限制 request 的修改。处理器和插件可以通过 `get_request` 就地修改字段及嵌套对象，
 也可以通过 `set_request` 替换整个请求对象。数据保持共享引用，不复制或冻结；
 后续处理器读取当前请求，持有原对象引用的调用者和插件也能看到就地修改。
@@ -127,7 +127,11 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 | `filter_event` | 模块内排除模式，同样添加 `module` 前缀 |
 | `background` | 为真时不等待处理器结束就继续后续派发 |
 | `stop_when_error` | 控制已有错误时是否跳过当前事件处理器的主处理函数，不等于阻止全部错误通知 |
+| `idempotent` | 默认 `"all"` 检查前置处理器及自身的 `event.seen` 记录；`"self"` 只检查自身，`"depends_on"` 只检查前置处理器。选中的检查不满足时跳过主函数和普通通知回调，取消清理仍独立执行 |
+| `depends_on` | 前置处理器的完整注册名，例如 `database.prepare`，或已登记对象的绑定方法；原样交给 Apixis，支持跨模块引用，同模块也需完整名称。只检查 `event.seen`，不改变执行顺序 |
 | `time_out` | 每个实际调用的主处理函数或事件通知回调的执行超时；非正值或 `None` 不限制 |
+
+`event.seen` 记录主函数开始执行，即使该次执行失败也保留记录。需要在 IMPORTANT 重试中再次执行的处理器应显式使用 `idempotent="depends_on"`；不配置 `depends_on` 时无前置处理器限制。
 
 处理器接收 `ApixEvent`；业务事件载荷位于 `event.context`。
 `on_accepted`、`on_has_error`、`on_error`、`on_cancelled` 是可选异步通知回调，
@@ -179,8 +183,9 @@ class ContextListener:
 `@bus.handles` 执行时立即解析源码归属；源码所属的模块元数据清单缺失或无效时抛出 `ModuleLoadError`，无需先执行模块发现。
 以后从其他模块登记同一类或对象不会改变声明处的源码归属。继承的方法保留其订阅声明所属模块的订阅组。
 
-`between_handlers` 的字符串按订阅声明所属模块补齐处理器名称；同类的未绑定方法与其他对象的绑定方法
-直接交给 Apixis 解析。处理器名称由 Apixis 按对象生成，不需要维护本地名称列表。
+`between_handlers` 的字符串按订阅声明所属模块补齐处理器名称；`depends_on` 的字符串使用完整注册名，
+例如 `depends_on="database.prepare"`，不会添加当前模块前缀。两者的方法引用均直接交给 Apixis 解析，
+支持同类的未绑定方法与其他对象的绑定方法。处理器名称由 Apixis 按对象生成，不需要维护本地名称列表。
 `bus.is_registered(listener.handle_load)` / `bus.get_handler_meta(listener.handle_load)`
 直接按绑定方法查询，此时不传 `module`；传字符串时仍使用模块内局部名称。
 
@@ -230,8 +235,16 @@ handler 是接收 `ApixEvent` 的普通异步函数或绑定方法，显式读�
 | `bus.get_handler_meta(name, module=...)` / `bus.is_registered(name, module=...)` | 查询指定模块的局部注册名，不创建 Apixis 事件核心；省略 module 使用调用模块 |
 | `bus.get_event_runtime_status()` | 在所属循环读取不可变运行时状态，不启动或创建 Apixis 事件核心 |
 
-事件类别默认 `EventType.DEFAULT`；还可使用 `TRANSIENT`、`WORKFLOW`、`LIFECYCLE`、`INFO`、`WARNING`、`ERROR`。
+事件类别默认 `EventType.DEFAULT`；还可使用 `IMPORTANT`、`TRANSIENT`、`WORKFLOW`、`LIFECYCLE`、`INFO`、`WARNING`、`ERROR`。
+`event_type` 支持单个 `EventType` 或非空类别集合，例如 `{EventType.IMPORTANT, EventType.TRANSIENT}`。
+Apixis 将类别集合保存为 `frozenset`；通过 `event.is_type(EventType.IMPORTANT)` 查询类别，兼容单个类别与类别集合。
 类别不能替代明确的业务事件名称、事件载荷约定和完成协议。
+
+IMPORTANT 事件在前台处理链结束后若仍未接受且未取消，会携带同一事件 ID、载荷、`seen` 和错误记录重新排到队尾；
+每次出队重新匹配处理器。消费方在业务所需的确认点显式调用 `event.accept()`，写入 `result` 不会自动接受事件。
+`post_event` 仍只等待入队；`post_and_wait` 和 `point="processed"` 等待器等待事件被接受且该次剩余前台回调结束，
+`point="received"` 等待器可以观察尚未接受的事件。IMPORTANT 不提供持久化或业务恰好执行一次保证。
+没有接受方时事件会持续重试，调用方超时或取消也不会停止已入队事件的重试。
 
 `post_and_wait` 返回 `ApixEvent | None`。拿到 event 后应检查 `event.has_error` 和 `event.error_stack`，
 普通处理器异常会记录在事件上，不能仅以调用正常返回作为业务成功依据。

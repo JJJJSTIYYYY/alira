@@ -1,7 +1,7 @@
 """Module-scoped communication over the kernel-owned Apixis runtime."""
 
 import sys
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Literal
 
@@ -66,6 +66,8 @@ class ComlinkBus:
         between_handlers: tuple[HandlerReference | None, HandlerReference | None] | None = None,
         filter_event: list[str] | None = None,
         stop_when_error: bool | None = None,
+        idempotent: Literal["depends_on", "self", "all"] | None = None,
+        depends_on: HandlerReference | None = None,
         time_out: float | None = None,
         background: bool | None = None,
         on_accepted: apixis.EventHandlerFunc | None = None,
@@ -88,6 +90,14 @@ class ComlinkBus:
                 None preserves an open boundary.
             filter_event: Local exclusion patterns, qualified with module.
             stop_when_error: Upstream preceding-error dispatch policy.
+            idempotent: "depends_on" checks only the predecessor in event.seen;
+                "self" skips this handler if already seen; "all" checks both
+                (the upstream default). Seen records core entry, even on failure.
+                Selected checks skip normal execution and notifications.
+            depends_on: Fully qualified predecessor name, e.g. "database.prepare",
+                or automatic method reference. Passed unchanged to Apixis,
+                including across modules. Checks seen without reordering.
+                None means no dependency. Cancellation cleanup is independent.
             time_out: Per-handler/callback execution timeout, not an event TTL.
             background: Do not await this handler during foreground completion.
             on_accepted: Callback for an already accepted event.
@@ -127,7 +137,8 @@ class ComlinkBus:
                 exist_ok=exist_ok, priority=priority,
                 between_handlers=qualified_boundaries,
                 filter_event=qualified_filters,
-                stop_when_error=stop_when_error, time_out=time_out,
+                stop_when_error=stop_when_error, idempotent=idempotent,
+                depends_on=depends_on, time_out=time_out,
                 background=background, group=owner, on_accepted=on_accepted,
                 on_has_error=on_has_error, on_error=on_error, on_cancelled=on_cancelled,
             )(handler)
@@ -142,6 +153,8 @@ class ComlinkBus:
         between_handlers: tuple[HandlerReference | None, HandlerReference | None] | None = None,
         filter_event: list[str] | None = None,
         stop_when_error: bool | None = None,
+        idempotent: Literal["depends_on", "self", "all"] | None = None,
+        depends_on: HandlerReference | None = None,
         time_out: float | None = None,
         background: bool | None = None,
         on_accepted: Callable[..., Awaitable[None]] | None = None,
@@ -160,6 +173,14 @@ class ComlinkBus:
                 Method references retain Apixis binding and dependency rules.
             filter_event: Local exclusion patterns, captured at declaration.
             stop_when_error: Skip the core function after preceding errors.
+            idempotent: "depends_on" checks only the predecessor in event.seen;
+                "self" skips this handler if already seen; "all" checks both
+                (the upstream default). Seen records core entry, even on failure.
+                Selected checks skip normal execution and notifications.
+            depends_on: Fully qualified predecessor name, e.g. "database.prepare",
+                or automatic method reference. Passed unchanged to Apixis,
+                including across modules. Checks seen without reordering.
+                None means no dependency. Cancellation cleanup is independent.
             time_out: Per-callback execution timeout; None means unlimited.
             background: Run without waiting during foreground completion.
             on_accepted: Async callback for accepted events.
@@ -186,7 +207,8 @@ class ComlinkBus:
                 [f"{module}.{name}" for name in filter_event]
                 if filter_event is not None else None
             ),
-            stop_when_error=stop_when_error, time_out=time_out, background=background,
+            stop_when_error=stop_when_error, idempotent=idempotent,
+            depends_on=depends_on, time_out=time_out, background=background,
             on_accepted=on_accepted, on_has_error=on_has_error,
             on_error=on_error, on_cancelled=on_cancelled,
         )
@@ -241,13 +263,16 @@ class ComlinkBus:
         return apixis.aunsubscribe(_handler_name(owner, handler_name), missing_ok=missing_ok)
 
     def post_event(
-        self, *, event_type: apixis.EventType = apixis.EventType.DEFAULT,
+        self, *,
+        event_type: apixis.EventType | Collection[apixis.EventType] = apixis.EventType.DEFAULT,
         event_name: str, context: EventDTO,
     ) -> Coroutine[Any, Any, None]:
         """Publish caller_module.event_name, awaiting queue admission only.
 
         Args:
-            event_type: Apixis event category.
+            event_type: Apixis category or non-empty collection of categories.
+                IMPORTANT retries at the queue tail until accepted; use
+                event.is_type(...) to query single or combined categories.
             event_name: Local name without the publishing module prefix.
             context: Explicit ReqRespDTO (shared) or NotificationDTO (deep-copied
                 at this call, before the returned coroutine is awaited).
@@ -255,7 +280,7 @@ class ComlinkBus:
         Ownership is resolved at this call, before the returned coroutine runs.
         A source without module.yaml raises ModuleLoadError synchronously. Awaiting does
         not confirm processing/persistence. Admission and cancellation errors
-        propagate without automatic retries. Notification deepcopy errors
+        propagate. IMPORTANT retries are managed by Apixis. Notification deepcopy errors
         propagate synchronously before an upstream coroutine is constructed.
         """
         owner = module_metadata_manager.find(sys._getframe(1).f_code.co_filename).name
@@ -265,13 +290,16 @@ class ComlinkBus:
         )
 
     def post_and_wait(
-        self, *, event_type: apixis.EventType = apixis.EventType.DEFAULT,
+        self, *,
+        event_type: apixis.EventType | Collection[apixis.EventType] = apixis.EventType.DEFAULT,
         event_name: str, context: EventDTO, time_out: float | None = None,
     ) -> Coroutine[Any, Any, apixis.ApixEvent | None]:
         """Publish caller_module.event_name and await its foreground handlers.
 
         Args:
-            event_type: Apixis event category.
+            event_type: Apixis category or non-empty collection of categories.
+                IMPORTANT retries at the queue tail until accepted; use
+                event.is_type(...) to query single or combined categories.
             event_name: Local name, automatically prefixed at this call site.
             context: Explicit ReqRespDTO or NotificationDTO. Either model may
                 wait for foreground completion; a notification has no result.
@@ -280,6 +308,8 @@ class ComlinkBus:
             time_out: Admission/foreground processing deadline; None waits
                 indefinitely. Expiry raises TimeoutError.
 
+        IMPORTANT completes only after acceptance and the remaining foreground
+        callbacks. Timeout/cancellation does not stop its admitted retries.
         The result retains its fully qualified name and error_stack; inspect
         has_error rather than treating completion as business success. Returns
         None for cancelled admitted work/core closure. Background handlers and
@@ -296,7 +326,7 @@ class ComlinkBus:
 
     @staticmethod
     def _post_and_wait(
-        *, event_type: apixis.EventType, event_name: str,
+        *, event_type: apixis.EventType | Collection[apixis.EventType], event_name: str,
         context: EventDTO, time_out: float | None,
     ) -> Coroutine[Any, Any, apixis.ApixEvent | None]:
         """Prepare a DTO for publication after binding event ownership."""
@@ -320,6 +350,8 @@ class ComlinkBus:
             module: Source module name/glob, also applied to filter patterns.
             point: Observe before handlers (received) or after foreground
                 processing (processed), without waiting for background work.
+                IMPORTANT processed listeners wait for an accepted foreground
+                chain; received listeners can observe an unaccepted attempt.
             filter: Local exclusion pattern or list of exclusion patterns.
             predicate: Synchronous filter receiving fully qualified events.
             time_out: Deadline from context entry, including work before wait().
