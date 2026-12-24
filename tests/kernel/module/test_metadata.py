@@ -271,7 +271,7 @@ def test_registry_and_comlink_share_the_same_complete_snapshot(
     comlink = ComlinkBus()
     spec = metadata.read(root)
     monkeypatch.setattr(Path, "read_text", Mock(side_effect=AssertionError("metadata reloaded")))
-    modules = manager._registry.discover({"example": root})
+    modules = manager._runtime.discover({"example": root})
     assert modules["example"].name == spec.name
     assert modules["example"].version == spec.version
     assert module_metadata_manager.find(root / "worker.py") is spec

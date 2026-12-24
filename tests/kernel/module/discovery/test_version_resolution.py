@@ -43,7 +43,7 @@ async def test_version_requirements_resolve_to_plain_module_names(
         ],
     )
     assert list(catalog.select(["web"])) == ["agent", "web"]
-    assert manager._registry.graph(["web"]) == {"web": {"agent"}, "agent": set()}
+    assert manager._runtime.graph(["web"]) == {"web": {"agent"}, "agent": set()}
     await manager.load("web")
     assert manager.loaded == {"agent", "web"}
     await manager.stop()

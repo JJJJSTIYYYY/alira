@@ -31,7 +31,6 @@ from alira.kernel.module.discovery.catalog import ModuleCatalog
 from alira.kernel.module.discovery.resolution import parse_module_requirement
 from alira.kernel.module.metadata import module_metadata_manager
 from alira.kernel.module.runtime.lifecycle import ModuleRuntime
-from alira.kernel.module.runtime.registry import ModuleRegistry
 from alira.kernel.module.sources.archive import (
     install_source,
     uninstall_sources,
@@ -77,9 +76,8 @@ class ModuleManager:
             return
         root = config.deployment_directory() / "modules"
         self._home = Path(config.ALIRA_HOME)
-        self._registry = ModuleRegistry(root, "alira.modules")
         self._dependencies = ModuleDependencies(config.deployment_state_directory())
-        self._runtime = ModuleRuntime(self._registry)
+        self._runtime = ModuleRuntime(root, "alira.modules")
         self._startup_package_versions: dict[str, str] | None = None
         self._lock = asyncio.Lock()
         self._initialized = True
@@ -97,23 +95,23 @@ class ModuleManager:
 
         Changing this root does not clear existing registry or loaded-module state.
         """
-        return self._registry.directory
+        return self._runtime.directory
 
     @modules_dir.setter
     def modules_dir(self, directory: Path) -> None:
         """Set discovery sources without changing deployment state or runtime state."""
         root = Path(directory).expanduser().resolve()
-        self._registry.directory = root
+        self._runtime.directory = root
 
     @property
     def package(self) -> str:
         """Return the Python package prefix used to import module main entries."""
-        return self._registry.package
+        return self._runtime.package
 
     @package.setter
     def package(self, package: str) -> None:
         """Set the discovery import prefix without importing or clearing existing entries."""
-        self._registry.package = package
+        self._runtime.package = package
 
     @property
     def modules(self) -> Mapping[str, BaseModule]:
@@ -122,12 +120,12 @@ class ModuleManager:
         The mapping prevents key mutation; contained module instances remain mutable.
         Reading it does not discover additional modules.
         """
-        return MappingProxyType(self._registry.modules)
+        return MappingProxyType(self._runtime.modules)
 
     @property
     def unavailable(self) -> frozenset[str]:
         """Return discovered entries without a local lifecycle class."""
-        return frozenset(self._registry.unavailable)
+        return frozenset(self._runtime.unavailable)
 
     @property
     def loaded(self) -> frozenset[str]:
@@ -170,7 +168,7 @@ class ModuleManager:
             ModuleLoadError: The instance is invalid or a different instance already
                 owns its name. Registering the identical object again is a no-op.
         """
-        self._registry.register(module)
+        self._runtime.register(module)
 
     def discover(
         self, *, names: Collection[str] | None = None, frozen: bool = False,
@@ -201,7 +199,7 @@ class ModuleManager:
         constructs each module with the fields from its manifest. Business
         resources are acquired by load().
         """
-        if self._registry.discovered and not incremental:
+        if self._runtime.discovered and not incremental:
             return self.modules
         if frozen:
             lock = self._dependencies.ledger.read_lock()
@@ -211,7 +209,7 @@ class ModuleManager:
         else:
             locations = self._locations()
         self._capture_package_versions()
-        self._registry.discover(locations, names, incremental=incremental)
+        self._runtime.discover(locations, names, incremental=incremental)
         return self.modules
 
     async def start(self) -> None:
@@ -264,15 +262,15 @@ class ModuleManager:
             aliases = self._registered_aliases()
             selected = dict.fromkeys(
                 aliases.get(name, name)
-                for name in (names or self._registry.modules)
+                for name in (names or self._runtime.modules)
             )
-            unknown = selected.keys() - self._registry.modules.keys()
+            unknown = selected.keys() - self._runtime.modules.keys()
             if unknown:
                 raise ModuleLoadError(f"Unknown modules: {', '.join(sorted(unknown))}")
             statuses: dict[str, ModuleStatus] = {}
             for name in selected:
                 try:
-                    statuses[name] = await self._registry.modules[name].health()
+                    statuses[name] = await self._runtime.modules[name].health()
                 except Exception as exc:  # noqa: BLE001 - isolate module health failures
                     statuses[name] = {
                         "health": False,
@@ -1207,7 +1205,7 @@ class ModuleManager:
         """Return alias-to-canonical names for currently registered modules."""
         return {
             alias: name
-            for name, module in self._registry.modules.items()
+            for name, module in self._runtime.modules.items()
             for alias in module.alias
         }
 
@@ -1249,7 +1247,7 @@ class ModuleManager:
             return {}
         aliases = self._registered_aliases()
         if all(
-            name in self._registry.modules or name in aliases for name in names
+            name in self._runtime.modules or name in aliases for name in names
         ):
             return {name: aliases.get(name, name) for name in names}
         return self._resolve_selection(names, frozen=frozen)
@@ -1339,13 +1337,13 @@ class ModuleManager:
                 names = tuple(dict.fromkeys(resolved[name] for name in names))
                 module_args = self._resolve_arguments(module_args, resolved)
                 module_kwargs = self._resolve_arguments(module_kwargs, resolved)
-            if (protect_running or not self._registry.discovered) and (
+            if (protect_running or not self._runtime.discovered) and (
                 not self.modules or any(name not in self.modules for name in names)
             ):
                 self.discover(
                     names=names or None, frozen=frozen, incremental=protect_running,
                 )
-            graph = self._registry.graph(names or self._registry.modules.keys())
+            graph = self._runtime.graph(names or self._runtime.modules.keys())
             arguments = module_args or {}
             keywords = module_kwargs or {}
             for name in arguments.keys() | keywords.keys():
@@ -1355,14 +1353,14 @@ class ModuleManager:
                     )
                 if (
                     arguments.get(name) or keywords.get(name)
-                ) and name not in self._registry.entries:
+                ) and name not in self._runtime.entries:
                     raise ModuleLoadError(
                         "Arguments require module_entry in main.py", module=name
                     )
             if verify_dependencies:
                 requirements = {
-                    name: self._registry.modules[name].requirements
-                    for name in graph if self._registry.modules[name].requirements
+                    name: self._runtime.modules[name].requirements
+                    for name in graph if self._runtime.modules[name].requirements
                     and not (protect_running and name in self._runtime.loaded)
                 }
                 if requirements:

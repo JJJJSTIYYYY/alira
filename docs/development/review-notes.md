@@ -12,7 +12,7 @@
 | --- | --- |
 | 当前目录含同名目录时，按名称 `add` 被误判为相对路径；同一目录由内置来源改为绝对路径登记时被误判为冲突 | 名称解析与当前目录无关，来源按规范化安装位置比较，见 [外部模块回归](../../tests/kernel/module/test_external_modules.py) |
 | 管理源码父目录整体丢失时 `sync --locked` 无法恢复；内置根不存在时 uv 子进程无法启动 | 恢复先创建发布父目录，uv 使用内置根最近的现存祖先保留项目配置上下文，见 [管理回归](../../tests/kernel/module/test_management.py) 和 [依赖集成](../../tests/kernel/module/dependencies/test_uv.py) |
-| 入口导入失败后重试累积查找器；同名已导入对象不是包时出现 AttributeError | 失败释放本次导入钩子，非包对象报告模块冲突，见 [运行注册表](../../src/alira/kernel/module/runtime/registry.py) 和 [导入查找器](../../src/alira/kernel/module/runtime/imports.py) |
+| 入口导入失败后重试累积查找器；同名已导入对象不是包时出现 AttributeError | 失败释放本次导入钩子，非包对象报告模块冲突，见 [模块运行时](../../src/alira/kernel/module/runtime/lifecycle.py) 和 [导入查找器](../../src/alira/kernel/module/runtime/imports.py) |
 | `--no-sync --frozen` 从当前模块安装声明而非模块依赖锁中选择仓库位置 | 跳过包准备仍保留模块依赖锁指定的源码位置选择，见 [外部模块回归](../../tests/kernel/module/test_external_modules.py) |
 | 模块依赖锁的模块源码路径与模块安装声明不同，`lock --check` 仍误判为最新 | 依赖输入一致性检查同时比较模块依赖锁与模块安装声明的源码位置记录；`sync --locked` 在恢复源码和安装包之前拒绝不一致的模块依赖锁，见 [管理回归](../../tests/kernel/module/test_management.py) |
 | `init` 跟随悬空目标链接创建了另一个目录，或继承 GIT_DIR 后未创建独立仓库 | 保留末级路径交给创建边界校验，Git 子进程剔除仓库路径覆盖变量，见 [骨架回归](../../tests/kernel/module/sources/test_scaffold.py) |

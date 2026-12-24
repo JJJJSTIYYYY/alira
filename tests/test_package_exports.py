@@ -15,7 +15,7 @@ import pytest
     "alira.kernel.comlink", "alira.kernel.comlink.bus", "alira.kernel.comlink.event",
     "alira.kernel.module.discovery.catalog", "alira.kernel.module.discovery.resolution",
     "alira.kernel.module.metadata",
-    "alira.kernel.module.runtime.registry", "alira.kernel.module.runtime.lifecycle",
+    "alira.kernel.module.runtime.lifecycle",
     "alira.kernel.module.sources.archive", "alira.kernel.module.sources.package",
     "alira.kernel.module.sources.scaffold", "alira.kernel.module.dependencies.deployment",
     "alira.cli", "alira.cli.commands.init",

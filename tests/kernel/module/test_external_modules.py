@@ -140,7 +140,7 @@ issue: https://example.org/issues
 requirements: ['httpx>=0.28']
 required_kernel: '>=3'
 """)
-    module = manager._registry.discover({"example": root})["example"]
+    module = manager._runtime.discover({"example": root})["example"]
     assert module.version == "1.2"
     assert module.description == "demo"
     assert module.author == "Alex"
@@ -307,7 +307,7 @@ async def test_existing_builtin_can_be_readded_by_its_absolute_location(
     await manager.add(str(root), no_sync=True)
 
     assert manager.list() == {"example": "1.0"}
-    assert manager._registry.discover({"example": root})["example"].name == "example"
+    assert manager._runtime.discover({"example": root})["example"].name == "example"
 
 
 def test_failed_discovery_retries_release_import_hooks(external_manager, tmp_path):
@@ -316,7 +316,7 @@ def test_failed_discovery_retries_release_import_hooks(external_manager, tmp_pat
     before = list(sys.meta_path)
     for _ in range(3):
         with pytest.raises(RuntimeError, match="entry failed"):
-            external_manager._registry.discover({"example": root})
+            external_manager._runtime.discover({"example": root})
         assert sys.meta_path == before
 
 
@@ -328,7 +328,7 @@ def test_existing_nonpackage_import_is_reported_as_a_module_conflict(
     monkeypatch.setitem(sys.modules, fullname, ModuleType(fullname))
 
     with pytest.raises(DependencyError, match="already imported"):
-        external_manager._registry.discover({"example": root})
+        external_manager._runtime.discover({"example": root})
 
 
 @pytest.mark.parametrize("no_sync", [False, True])

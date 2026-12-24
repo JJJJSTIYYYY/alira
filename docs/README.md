@@ -18,6 +18,7 @@
 - 跨仓库复用公共类型：[独立仓库间导入 shared](modules/conventions.md#独立仓库间导入-shared)。
 - 接入已有模块：[agent](modules/agent/README.md)、[database](modules/database/README.md)。
 - 修改内核：[架构](development/architecture.md)、[模块管理](development/module-management.md)、[内核运行](development/kernel-runtime.md)。
+- 评估模块在线变更：[hotreload 就绪度评审](development/hotreload-readiness.md)。
 - 验证修改：[测试命令](development/testing.md)；已确认问题与设计取舍见[审查记录](development/review-notes.md)。
 
 ## 文档归属

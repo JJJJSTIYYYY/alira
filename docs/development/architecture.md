@@ -18,9 +18,9 @@
 
 ## 入口和启动边界
 
-[`src/alira/main.py`](../../src/alira/main.py) 转入 [`cli/entrypoint.py`](../../src/alira/cli/entrypoint.py)。CLI 先解析参数；管理命令直接调用对应 handler，应用启动才进入 `prepare_run → discover → run_application`。
+[`src/alira/main.py`](../../src/alira/main.py) 转入 [`cli/entrypoint.py`](../../src/alira/cli/entrypoint.py)。CLI 先解析参数；管理命令直接调用对应 handler，应用启动由 `run_application` 启动内核，再调用 `manager.run` 执行 `prepare_run → discover → load`。
 
-管理命令不启动内核生命周期或注册进程信号处理器。构造 ModuleManager 单例只建立模块实例注册表、依赖管理器、运行时和 asyncio 锁，不扫描模块或启动服务。
+管理命令不启动内核生命周期或注册进程信号处理器。构造 ModuleManager 单例只建立依赖管理器、统一模块运行时和 asyncio 锁，不扫描模块或启动服务。
 
 | 组件 | 源码 | 负责的事情 |
 | --- | --- | --- |
@@ -28,9 +28,8 @@
 | ModuleMetadataManager / ModuleSpec | [metadata.py](../../src/alira/kernel/module/metadata.py) | 统一定位、读取、校验并持有完整模块元数据 |
 | ModuleCatalog | [discovery/catalog.py](../../src/alira/kernel/module/discovery/catalog.py) | 使用管理中心提供的模块元数据，选择模块依赖闭包并排序 |
 | resolve_module_graph | [discovery/resolution.py](../../src/alira/kernel/module/discovery/resolution.py) | 迭代收集选中模块依赖闭包，验证版本、缺失依赖和环 |
-| ModuleRegistry | [runtime/registry.py](../../src/alira/kernel/module/runtime/registry.py) | 校验选中模块元数据清单，导入模块入口并构造 BaseModule 子类 |
 | ModuleDependencies / DependencyLedger | [dependencies/](../../src/alira/kernel/module/dependencies/) | Python 依赖、模块安装声明与模块依赖锁、事务恢复 |
-| ModuleRuntime | [runtime/lifecycle.py](../../src/alira/kernel/module/runtime/lifecycle.py) | 已校验模块依赖图的启动与逆序清理 |
+| ModuleRuntime | [runtime/lifecycle.py](../../src/alira/kernel/module/runtime/lifecycle.py) | 模块发现、实例与入口注册、运行依赖图、启动状态和逆序清理，共同持有一份模块运行状态 |
 | sources | [sources/](../../src/alira/kernel/module/sources/) | 模块源码准备、校验、模块源码原子发布、脚手架和源码移除 |
 
 ## 实现专题

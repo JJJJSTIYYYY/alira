@@ -6,6 +6,7 @@
 | --- | --- |
 | [架构与职责](architecture.md) | 层级方向、组件职责、入口分派和配置读取 |
 | [模块管理实现](module-management.md) | 元数据与发现、依赖解析、模块依赖锁、恢复事务和模块依赖图调度 |
+| [hotreload 就绪度评审](hotreload-readiness.md) | 端口控制方案、增量启动边界、定向卸载与 Python 依赖准入缺口 |
 | [内核运行与退出](kernel-runtime.md) | 内核服务顺序、信号与周期清理 |
 | [通信实现与所有权](communication.md) | ComlinkBus、Apixis 核心、源码归属与方法扩展 |
 | [计算进程实现](computer.md) | 执行器池、排队、进程回收和内核生命周期 |

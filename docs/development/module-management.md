@@ -9,7 +9,7 @@
 ### 元数据所有权
 
 [`ModuleMetadataManager`](../../src/alira/kernel/module/metadata.py) 是模块基础设施的元数据管理中心，统一定位、读取、校验和持有 `module.yaml` 中的完整模块元数据。
-它不依赖 `BaseModule`、`ModuleManager`、`ModuleRegistry`、`ComlinkBus` 或依赖图解析器。
+它不依赖 `BaseModule`、`ModuleManager`、`ModuleRuntime`、`ComlinkBus` 或依赖图解析器。
 元数据读取不导入 Python 入口，不创建业务实例，不启动服务，不解析模块的全部传递前置依赖或安装 Python 包。
 
 `ModuleMetadata` 定义模块元数据清单字段，`ModuleSpec` 在这些字段之外携带模块元数据清单所在的规范化绝对目录。两者独立于生命周期类，`BaseModule` 继承字段定义。
@@ -18,7 +18,7 @@
 | --- | --- |
 | `ComlinkBus`、`method_comlink` | 确定源码所属模块，为事件、处理器和订阅组添加模块命名空间 |
 | `ModuleCatalog` | 读取模块元数据清单，调用 `resolve_module_graph` 选择全部传递前置模块并排序 |
-| `ModuleRegistry` | 使用选中元数据导入入口，用模块元数据清单字段构造 `BaseModule` 子类 |
+| `ModuleRuntime` | 使用选中元数据导入入口和构造实例，并持有实例、入口、加载状态与关闭顺序 |
 | `ModuleManager` | 查找内置来源、校验管理操作的输入，协调来源、依赖和生命周期 |
 | 模块源码准备 | 验证解压或下载后的模块元数据清单 |
 | 测试依赖脚本 | 经由同一目录选择流程收集内置模块的 Python 依赖 |
@@ -143,13 +143,28 @@ CLI 的 `entrypoint.run` 只解析和分发命令，所有命令适配器直接�
 
 `protect_running` 默认关闭；开启后允许增量发现与加载，复用已注册实例，调度器直接完成已 loaded 的节点，不再次执行 startup 或入口。新增模块仍经过原有依赖图校验，保护参数不提供已有实例与最新声明的版本一致性保证。模块管理操作锁串行化加载请求；取消新增模块启动仅清理本次未完成节点，既有内核和已经成功启动的模块保留到全局 stop。退出时按注册逆序停止内核服务，先关闭模块，再依次关闭 ResourceCleaner、ComlinkBus、Computer 和 Logger；stop 后禁止再次加载。
 
-[ModuleRuntime](../../src/alira/kernel/module/runtime/lifecycle.py)只消费预先校验的模块依赖图，不负责安装依赖。TopologicalSorter 决定可启动节点；为当前依赖已满足的模块节点创建并发任务，有依赖关系的模块须等所有前置模块成功加入 `loaded`。
+[ModuleRuntime](../../src/alira/kernel/module/runtime/lifecycle.py)统一拥有发现、实例注册、运行依赖图和生命周期状态。发现阶段先校验声明再导入并构造实例；加载阶段消费校验后的运行依赖图，不负责安装 Python 依赖。TopologicalSorter 决定可启动节点；为当前依赖已满足的模块节点创建并发任务，有依赖关系的模块须等所有前置模块成功加入 `loaded`。
 
 `startup()` 的普通异常立即日志化。失败模块清理部分资源，只跳过后继依赖方，其他分支继续；失败不自动使 CLI 退出。导入依赖错误会补充同步提示，但模块入口导入错误发生在 runtime 之外。`ModuleManager.load()` 在模块管理操作锁内执行，hook 不应重新进入需要该模块管理操作锁的管理方法。
 
 启动顺序在启动任务开始时记录。退出按逆序逐个调用 `shutdown()`；由于依赖方仅在前置方成功之后启动，逆序满足依赖关闭顺序。失败启动不留待全局 stop 重复清理。单个模块关闭用独立任务和 shield 完成，普通清理失败即时记录；当前没有热加载、单独卸载或失败清理重试。
 
 展示计划不参与调度：汇合分支显示为 `(A -> B, C) -> D`；多次引用的非叶子子图独立展开一次，其余位置引用模块名。生成过程迭代执行，展示存储规模为 `O(V + E)`，避免长链递归或菱形路径枚举。失败显示红色 `name[x]`，未启动显示灰色。
+
+### 类型与状态的归属
+
+模块实例、入口、发现标记、loaded 集合、启动尝试标记、关闭标记和关闭顺序统一由 `ModuleRuntime` 持有，`ModuleManager` 只保存一个 `_runtime`。发现、构造、启动和清理使用同一份实例映射，不再通过另一个运行注册对象转交状态。合并不改变首次加载限制、增量保护、错误隔离、取消清理或全局 stop 后禁止加载的行为。
+
+以下小类型仍有独立职责，保留它们不会引入第二份模块生命周期状态：
+
+| 类型或组件 | 保留边界的原因 |
+| --- | --- |
+| `ModuleMetadata` / `ModuleSpec` / `BaseModule` | 分别表示声明字段、带来源目录的静态声明和可执行生命周期实例；通信归属与部署管理需要在未导入业务入口时读取静态声明。 |
+| `ModuleMetadataManager` / `ModuleCatalog` | 前者维护多个消费者共用的元数据快照，后者按本次选择计算依赖闭包；部署管理与运行发现都复用目录选择，不归属于单次运行状态。 |
+| `ModuleDependencies` / `DependencyLedger` | 前者负责求解与安装 Python 包，后者负责部署文件格式、进程锁与恢复事务；持久部署状态不能与进程运行状态合并。 |
+| `ModuleFinder` | 实现 Python 导入查找器协议；其安装与失败释放独立于模块 startup/shutdown。 |
+| `_LoadPlan` | 仅保存并渲染依赖展示表达式；不驱动调度，也不保存独立的模块运行状态。 |
+| `PackageSource` / `ModuleRequirements` | 分别是来源清单项与依赖求解结果的数据契约，生命周期不同，字段含义也不同。 |
 
 ## 术语说明
 

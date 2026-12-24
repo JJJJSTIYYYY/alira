@@ -1,1 +1,1 @@
-"""Runtime declaration registry and module lifecycle execution."""
+"""Unified module discovery and lifecycle state, with source import support."""

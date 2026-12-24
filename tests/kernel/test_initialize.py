@@ -51,7 +51,7 @@ def test_repeated_manager_construction_preserves_running_state(tmp_path, monkeyp
     module = BaseModule("example", "1")
     manager = module_manager
     monkeypatch.setattr(manager, "modules_dir", tmp_path)
-    monkeypatch.setattr(manager._registry, "modules", {"example": module})
+    monkeypatch.setattr(manager._runtime, "modules", {"example": module})
     monkeypatch.setattr(manager._runtime, "loaded", {"example"})
     assert ModuleManager() is manager
     assert manager.modules_dir == tmp_path
@@ -65,6 +65,6 @@ def test_module_manager_factory_preserves_process_singleton(module_manager_facto
     assert first is not second
     assert first is not module_manager
     assert second is not module_manager
-    assert first._registry.modules is not second._registry.modules
+    assert first._runtime.modules is not second._runtime.modules
     assert first._dependencies.claims is not second._dependencies.claims
     assert ModuleManager() is module_manager
