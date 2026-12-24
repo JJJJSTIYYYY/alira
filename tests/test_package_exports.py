@@ -35,7 +35,7 @@ lifespan = import_module("alira.kernel.lifespan")
 comlink = import_module("alira.kernel.comlink")
 modules = import_module("alira.kernel.module")
 dependencies = import_module("alira.kernel.module.dependencies")
-for name in ("run_uv", "resolve_requirements", "ModuleRequirements"):
+for name in ("run_uv", "resolve_requirements"):
     assert name not in dependencies.__all__
     assert not hasattr(dependencies, name)
 cli = import_module("alira.cli")

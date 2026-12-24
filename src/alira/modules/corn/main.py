@@ -4,7 +4,7 @@ from alira.kernel.module import BaseModule, ModuleStatus
 
 
 class Module(BaseModule):
-    async def startup(self) -> None:
+    async def startup(self, *args: str, **kwargs: str | bool) -> str | None:
         """Import business code and acquire module resources here."""
 
     async def shutdown(self) -> None:

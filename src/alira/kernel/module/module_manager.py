@@ -1146,14 +1146,14 @@ class ModuleManager:
         Args:
             *names: Selected module names and their transitive prerequisites. Empty
                 selection starts no business modules, matching CLI run without names.
-            protect_running: Allow incremental startup, skipping startup and entry
+            protect_running: Allow incremental startup, skipping startup
                 hooks of already loaded names. False retains one-load behavior.
             no_sync: Skip dependency preflight, as in prepare_run().
             locked: Require the existing dependency lock to be current.
             frozen: Prepare from existing locked source locations and packages.
             force_sync: Force package synchronization, matching CLI run --sync.
-            module_args: Per-module entry positional arguments, as in load().
-            module_kwargs: Per-module entry keyword arguments, as in load().
+            module_args: Per-module startup positional arguments, as in load().
+            module_kwargs: Per-module startup keyword arguments, as in load().
 
         Notes:
             This is the shared CLI and runtime startup path. Dependency preflight
@@ -1163,12 +1163,12 @@ class ModuleManager:
             module loading without process signals, exit waits or application logs.
             It never stops, replaces or restarts existing modules. Protection adds
             no compatibility guarantee for their versions; existing dependency
-            resolution rules remain in force. Arguments for skipped entries are
+            resolution rules remain in force. Arguments for skipped startups are
             not executed. Failed modules may be retried with protection enabled.
 
         Raises:
             DependencyError: Dependency preflight fails.
-            ModuleLoadError: Discovery, graph or entry arguments are invalid.
+            ModuleLoadError: Discovery, graph or startup arguments are invalid.
             RuntimeError: A repeated unprotected load or any load after stop.
             asyncio.CancelledError: Preparation or startup was cancelled.
         """
@@ -1194,7 +1194,6 @@ class ModuleManager:
                 if unknown:
                     name = min(unknown)
                     raise ModuleLoadError("Unknown or unavailable module", module=name)
-        if names:
             await self.load(
                 *names, verify_dependencies=False, protect_running=protect_running,
                 module_args=module_args, module_kwargs=module_kwargs,
@@ -1224,21 +1223,6 @@ class ModuleManager:
             registered=self.modules if include_registered else None,
         )
 
-    def _resolve_selection(
-        self, names: Sequence[str], *, frozen: bool
-    ) -> dict[str, str]:
-        """Resolve aliases through the locations used by runtime discovery."""
-        if not names:
-            return {}
-        if frozen:
-            lock = self._dependencies.ledger.read_lock()
-            if lock is None:
-                return {name: name for name in names}
-            locations = self._locations(lock["modules"])
-        else:
-            locations = self._locations()
-        return self._resolve_aliases(names, locations=locations)
-
     def _resolve_runtime_names(
         self, names: Collection[str], *, frozen: bool
     ) -> dict[str, str]:
@@ -1250,14 +1234,21 @@ class ModuleManager:
             name in self._runtime.modules or name in aliases for name in names
         ):
             return {name: aliases.get(name, name) for name in names}
-        return self._resolve_selection(names, frozen=frozen)
+        if frozen:
+            lock = self._dependencies.ledger.read_lock()
+            if lock is None:
+                return {name: name for name in names}
+            locations = self._locations(lock["modules"])
+        else:
+            locations = self._locations()
+        return self._resolve_aliases(names, locations=locations)
 
     @staticmethod
     def _resolve_arguments(
         arguments: Mapping[str, Sequence[str] | Mapping[str, str | bool]] | None,
         resolved: Mapping[str, str],
     ) -> dict[str, Sequence[str] | Mapping[str, str | bool]]:
-        """Key module entry arguments by canonical names after alias resolution."""
+        """Key module startup arguments by canonical names after alias resolution."""
         normalized = {}
         for name, value in (arguments or {}).items():
             canonical = resolved.get(name, name)
@@ -1285,20 +1276,19 @@ class ModuleManager:
             verify_dependencies: Check deployed requirements and installed versions.
                 CLI launch already performs this preflight before business imports.
             protect_running: Permit incremental discovery and startup; already loaded
-                modules keep their instances and do not execute startup or entry again.
+                modules keep their instances and do not execute startup again.
             frozen: Use lock source locations when discovering additional modules.
             module_args: Positional string arguments keyed by selected or prerequisite
-                module name. After startup, main.py's optional module_entry receives the
-                initialized instance first, followed by these arguments. Omitted
-                modules receive no arguments. Entries may be synchronous or async
-                and return str or None. Arguments require a declared module_entry.
+                module name. The instance's async startup receives these arguments
+                directly. Omitted modules receive no arguments. Startup may return
+                str for deferred output or None for no output.
             module_kwargs: Keyword arguments keyed by selected or prerequisite module
                 name, forwarded as **kwargs. CLI option values are strings; options
                 without a value are True. Python callers supply already parsed keys.
 
         Raises:
             ModuleLoadError: A module or prerequisite is unknown, the graph cycles,
-                or arguments target an unselected module or one without module_entry.
+                or arguments target an unselected module.
             DependencyError: Recorded requirements changed, a package version is wrong
                 or missing, or explicit dependency installation fails.
             RuntimeError: Runtime modules have already been started in this process.
@@ -1310,14 +1300,14 @@ class ModuleManager:
             load additional modules until stop; calls after stop are rejected.
             Independent startups run concurrently and dependents
             wait for readiness.
-            An optional module_entry must also finish before dependents start;
-            entry failure or cancellation follows the startup cleanup policy.
+            Startup must finish before dependents start; argument errors follow
+            the same failure cleanup policy as other startup exceptions.
             Startup failure skips dependent modules while independent branches finish.
             Each startup exception is logged immediately by the kernel and does not
             propagate to the application. Successful modules remain running.
             Dependency paths and their results are printed together after startup tasks
             finish; these display plans do not control scheduling.
-            Entry return strings print after the plans in graph traversal order,
+            Startup return strings print after the plans in graph traversal order,
             independently of task completion order; None produces no output.
             Failed startup attempts are cleaned up immediately; successful modules
             are closed by stop at application exit. Cleanup errors are logged
@@ -1350,12 +1340,6 @@ class ModuleManager:
                 if name not in graph:
                     raise ModuleLoadError(
                         "Arguments target an unselected module", module=name
-                    )
-                if (
-                    arguments.get(name) or keywords.get(name)
-                ) and name not in self._runtime.entries:
-                    raise ModuleLoadError(
-                        "Arguments require module_entry in main.py", module=name
                     )
             if verify_dependencies:
                 requirements = {

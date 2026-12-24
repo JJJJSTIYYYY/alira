@@ -433,7 +433,7 @@ class ModuleDependencies:
                 declaration,
                 specifications,
                 resolved,
-                {name: plan.packages for name, plan in plans.items()},
+                plans,
                 protected,
             )
         except (DependencyError, OSError) as exc:

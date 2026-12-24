@@ -18,7 +18,7 @@
 | --- | --- |
 | `ComlinkBus`、`method_comlink` | 确定源码所属模块，为事件、处理器和订阅组添加模块命名空间 |
 | `ModuleCatalog` | 读取模块元数据清单，调用 `resolve_module_graph` 选择全部传递前置模块并排序 |
-| `ModuleRuntime` | 使用选中元数据导入入口和构造实例，并持有实例、入口、加载状态与关闭顺序 |
+| `ModuleRuntime` | 使用选中元数据导入入口和构造实例，并持有实例、加载状态与关闭顺序 |
 | `ModuleManager` | 查找内置来源、校验管理操作的输入，协调来源、依赖和生命周期 |
 | 模块源码准备 | 验证解压或下载后的模块元数据清单 |
 | 测试依赖脚本 | 经由同一目录选择流程收集内置模块的 Python 依赖 |
@@ -68,7 +68,7 @@
 
 `manager.run()` 不带模块名时只执行模块部署预检，不发现或加载业务模块；CLI 的内核启动由 application 独立负责。有选择时，`discover(names=...)` 先校验所选模块及其全部传递前置模块的模块元数据清单，外部仓库通过 ModuleFinder 挂接，模块入口按前置顺序导入。`ComlinkBus` 通过元数据管理中心查询源码归属。源码归属解析与模块发现、实例化和启动相互独立。Apixis 负责事件订阅声明收集、对象注册和注销。
 
-需要别名选择的入口（启动、发现、加载，以及移除和卸载）显式调用 `ModuleCatalog.resolve_names` 把别名映射回规范模块名；该方法只在请求名称不是已知规范名称时读取相关可用声明来查找别名。别名表的构建同时检查别名不与其他模块名冲突、不在模块间重复。静态的 `ModuleCatalog.select` 只接受规范名称，登记、锁定、同步、依赖树和迁移等内部选择不会隐式解析别名。导入路径、模块实例、依赖图和入口参数始终以规范名称标识模块。
+需要别名选择的入口（启动、发现、加载，以及移除和卸载）显式调用 `ModuleCatalog.resolve_names` 把别名映射回规范模块名；该方法只在请求名称不是已知规范名称时读取相关可用声明来查找别名。别名表的构建同时检查别名不与其他模块名冲突、不在模块间重复。静态的 `ModuleCatalog.select` 只接受规范名称，登记、锁定、同步、依赖树和迁移等内部选择不会隐式解析别名。导入路径、模块实例、依赖图和启动参数始终以规范名称标识模块。
 
 `add`、`install` 只接受规范模块名或显式来源，不解析别名；`remove`、`uninstall` 只在当前已声明模块的元数据清单中解析别名。已注册模块的别名可直接用于增量加载和健康检查，别名与规范名称指向同一实例和同一条安装声明。
 
@@ -105,7 +105,7 @@ Alira 部署身份是实际加载的包目录，源码安装为 `src/alira/`，w
 
 [requirements.py](../../src/alira/kernel/module/dependencies/requirements.py) 对模块元数据清单中按行拼接的 Python 依赖计算 SHA-256，空列表不产生指纹。源码摘要单独覆盖整个模块元数据清单。
 
-[ModuleDependencies.resolve](../../src/alira/kernel/module/dependencies/deployment.py) 固定已安装的内核运行依赖版本，将各模块的非空依赖列表写入临时工作目录，交给 uv 联合求解。随后以联合版本为约束，并发计算各模块所需 Python 包的全部传递依赖及其所属模块。只有一个模块声明 Python 依赖时直接复用联合结果。临时文件随工作目录清理。
+[ModuleDependencies.resolve](../../src/alira/kernel/module/dependencies/deployment.py) 固定已安装的内核运行依赖版本，将各模块的非空依赖列表写入临时工作目录，交给 uv 联合求解。随后以联合版本为约束，并发计算各模块所需 Python 包的全部传递依赖及其所属模块。求解结果直接使用模块名到包版本字典的映射，不再另存临时锁路径；完整包信息从本次临时目录的联合锁读取。只有一个模块声明 Python 依赖时直接复用联合结果。临时文件随工作目录清理。
 
 上一次模块依赖锁用于优先保留可用版本，不是不可变约束。模块安装声明、源码摘要、requirements、解析器策略版本、Alira 版本和 Python 完整版本共同影响模块依赖锁的输入一致性。无需解析时复用已有模块依赖锁，不自动追逐仓库的新发行版本。
 
@@ -115,7 +115,7 @@ uv 输出的 PEP 751 数据转换成唯一持久的 JSON 格式的模块依赖�
 
 [`run_uv`](../../src/alira/kernel/module/dependencies/uv.py)使用独立 argv 启动 `uv pip`，显式传入当前解释器。前台依赖操作继承终端输出；后台依赖准备捕获输出并在失败时报告。两者都等待子进程完成。调用取消会杀死并回收 uv 子进程，已发生的包变更可能部分保留。
 
-`run_uv`、`resolve_requirements` 和求解结果类型 `ModuleRequirements` 属于内部实现，不从依赖包入口公开导出。CLI 与运行时集成通过 `ModuleManager` 的公共管理方法执行同一条部署流程；直接在 Alira 外执行 `pip` 或 `uv pip` 属于外部环境操作，不是另一条 Alira 管理入口。
+`run_uv` 和 `resolve_requirements` 属于内部实现，不从依赖包入口公开导出。CLI 与运行时集成通过 `ModuleManager` 的公共管理方法执行同一条部署流程；直接在 Alira 外执行 `pip` 或 `uv pip` 属于外部环境操作，不是另一条 Alira 管理入口。
 
 内核发行包 `alira-harness` 的适用运行时直接及传递依赖受保护；同解释器中安装的 uv 也受保护。模块包解析不得改动这些版本，内核包不写入受管 Python 包集合。卸载其他发行包前，还会解除其 RECORD 中对内核文件的重叠声明，避免删除仍由内核拥有的文件。
 
@@ -141,7 +141,7 @@ ModuleManager 的 asyncio 锁串行化同实例操作，DependencyLedger 的并�
 
 CLI 的 `entrypoint.run` 只解析和分发命令，所有命令适配器直接使用全局单例，不接受管理器实例。`commands.run` 适配器完成引号组解析和 CLI 用法错误转换，再调用 `run_application`；application 打印应用输出、安装信号处理器并登记和启动内核后，将全部模块选项转发给全局 `module_manager.run`，并负责退出等待和最终关闭。因此 CLI 的模块依赖预检、模块发现发生在内核服务启动之后，但在业务模块 startup 之前。application 的 finally 在 `auto_init.active` 为真时调用统一 stop，继续清理中断后剩余的服务；模块接口本身不执行内核关闭。显式 Python 应用先调用 `initialize()`，再以 `await auto_init.start()` 和 `finally` 中的 `await auto_init.stop()` 包围 `manager.run()`，或由自己的 application 以同样职责管理内核。
 
-`protect_running` 默认关闭；开启后允许增量发现与加载，复用已注册实例，调度器直接完成已 loaded 的节点，不再次执行 startup 或入口。新增模块仍经过原有依赖图校验，保护参数不提供已有实例与最新声明的版本一致性保证。模块管理操作锁串行化加载请求；取消新增模块启动仅清理本次未完成节点，既有内核和已经成功启动的模块保留到全局 stop。退出时按注册逆序停止内核服务，先关闭模块，再依次关闭 ResourceCleaner、ComlinkBus、Computer 和 Logger；stop 后禁止再次加载。
+`protect_running` 默认关闭；开启后允许增量发现与加载，复用已注册实例，调度器直接完成已 loaded 的节点，不再次执行 startup。新增模块仍经过原有依赖图校验，保护参数不提供已有实例与最新声明的版本一致性保证。模块管理操作锁串行化加载请求；取消新增模块启动仅清理本次未完成节点，既有内核和已经成功启动的模块保留到全局 stop。退出时按注册逆序停止内核服务，先关闭模块，再依次关闭 ResourceCleaner、ComlinkBus、Computer 和 Logger；stop 后禁止再次加载。
 
 [ModuleRuntime](../../src/alira/kernel/module/runtime/lifecycle.py)统一拥有发现、实例注册、运行依赖图和生命周期状态。发现阶段先校验声明再导入并构造实例；加载阶段消费校验后的运行依赖图，不负责安装 Python 依赖。TopologicalSorter 决定可启动节点；为当前依赖已满足的模块节点创建并发任务，有依赖关系的模块须等所有前置模块成功加入 `loaded`。
 
@@ -153,7 +153,7 @@ CLI 的 `entrypoint.run` 只解析和分发命令，所有命令适配器直接�
 
 ### 类型与状态的归属
 
-模块实例、入口、发现标记、loaded 集合、启动尝试标记、关闭标记和关闭顺序统一由 `ModuleRuntime` 持有，`ModuleManager` 只保存一个 `_runtime`。发现、构造、启动和清理使用同一份实例映射，不再通过另一个运行注册对象转交状态。合并不改变首次加载限制、增量保护、错误隔离、取消清理或全局 stop 后禁止加载的行为。
+模块实例、发现标记、loaded 集合、启动尝试标记、关闭标记和关闭顺序统一由 `ModuleRuntime` 持有，`ModuleManager` 只保存一个 `_runtime`。发现、构造、启动和清理使用同一份实例映射，不再通过另一个运行注册对象转交状态。合并不改变首次加载限制、增量保护、错误隔离、取消清理或全局 stop 后禁止加载的行为。
 
 以下小类型仍有独立职责，保留它们不会引入第二份模块生命周期状态：
 
@@ -164,7 +164,7 @@ CLI 的 `entrypoint.run` 只解析和分发命令，所有命令适配器直接�
 | `ModuleDependencies` / `DependencyLedger` | 前者负责求解与安装 Python 包，后者负责部署文件格式、进程锁与恢复事务；持久部署状态不能与进程运行状态合并。 |
 | `ModuleFinder` | 实现 Python 导入查找器协议；其安装与失败释放独立于模块 startup/shutdown。 |
 | `_LoadPlan` | 仅保存并渲染依赖展示表达式；不驱动调度，也不保存独立的模块运行状态。 |
-| `PackageSource` / `ModuleRequirements` | 分别是来源清单项与依赖求解结果的数据契约，生命周期不同，字段含义也不同。 |
+| `PackageSource` | 不可变的源码清单项，记录来源与版本引用，不携带模块运行状态。 |
 
 ## 术语说明
 

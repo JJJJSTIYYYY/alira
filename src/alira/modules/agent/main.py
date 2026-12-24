@@ -7,7 +7,7 @@ from alira.kernel.module.base_module import BaseModule
 class AgentModule(BaseModule):
     _runtime = None
 
-    async def startup(self) -> None:
+    async def startup(self, *args: str, **kwargs: str | bool) -> str | None:
         """Register generation requests after database context listeners are ready."""
         if self._runtime is not None and self._runtime.is_running:
             return

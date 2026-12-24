@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from packaging.utils import canonicalize_name
 
-from alira.kernel.module.dependencies.types import DependencyError, ModuleRequirements
+from alira.kernel.module.dependencies.types import DependencyError
 
 EMPTY_LOCK = b'lock-version = "1.0"\ncreated-by = "alira"\nrequires-python = ">=3.12"\npackages = []\n'
 RESOLVER_VERSION = "uv-pep751-v1"
@@ -151,10 +151,10 @@ async def run_uv(*arguments: str, cwd: Path, capture: bool = True) -> None:
 
 async def _compile(
     sources: list[Path], constraints: Path, directory: Path, cwd: Path
-) -> ModuleRequirements:
+) -> dict[str, str]:
     """Compile requirement sources under pins into a new workspace's PEP 751 lock.
 
-    Returns a ModuleRequirements closure with canonical names and exact versions.
+    Returns canonical package names mapped to exact versions.
     Non-versioned lock entries raise DependencyError; caller owns workspace lifetime.
     """
     directory.mkdir(exist_ok=True)
@@ -194,7 +194,7 @@ async def _compile(
                 f"Dependency {package['name']} has no locked version; use a versioned distribution"
             )
         packages[canonicalize_name(package["name"])] = package["version"]
-    return ModuleRequirements(lockfile, packages)
+    return packages
 
 
 async def resolve_requirements(
@@ -204,7 +204,7 @@ async def resolve_requirements(
     cwd: Path,
     *,
     previous_lock: dict | None = None,
-) -> dict[str, ModuleRequirements]:
+) -> dict[str, dict[str, str]]:
     """Jointly solve module requirements, then compute each exact pinned closure.
 
     Args:
@@ -214,9 +214,10 @@ async def resolve_requirements(
         cwd: Working directory for the joint and individual resolutions.
 
     Returns:
-        Module-name-to-ModuleRequirements mapping. Modules without requirements get
-        empty packages and no individual lock. The complete combined pylock.toml
-        is written under directory/combined, even when no sources exist.
+        Module names mapped to their resolved package/version dictionaries. Modules
+        without requirements get empty dictionaries and no individual lock. The
+        complete combined pylock.toml is written under directory/combined, even
+        when no sources exist.
 
     Raises:
         DependencyError: uv solving failed, a lock lacks exact versions or individual
@@ -232,7 +233,7 @@ async def resolve_requirements(
     files = {}
     for name, requirements in sources.items():
         if not requirements:
-            plans[name] = ModuleRequirements(None, {})
+            plans[name] = {}
             continue
         path = directory / f"requirements-{len(files)}.txt"
         path.write_text("\n".join(requirements), encoding="utf-8")
@@ -253,7 +254,7 @@ async def resolve_requirements(
     constraints.write_text(
         "".join(
             f"{name}=={version}\n"
-            for name, version in sorted((pins | combined.packages).items())
+            for name, version in sorted((pins | combined).items())
         )
     )
     if len(files) == 1:

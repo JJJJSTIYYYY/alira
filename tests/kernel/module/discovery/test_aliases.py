@@ -95,10 +95,8 @@ def module_directory(root, name, alias):
     (directory / "main.py").write_text(
         "from alira.kernel.module import BaseModule\n"
         "class Module(BaseModule):\n"
-        "    async def startup(self): self.entries = []\n"
+        "    async def startup(self, *args, **kwargs): self.startup_arguments = (args, kwargs)\n"
         "    async def shutdown(self): pass\n"
-        "def module_entry(module, *args, **kwargs):\n"
-        "    module.entries.append((args, kwargs))\n"
     )
     return directory
 
@@ -123,7 +121,7 @@ async def test_run_starts_module_by_alias_and_canonical_name(
             module_kwargs={selection: {"flag": True}},
         )
         assert manager.loaded == {"hotreload"}
-        assert manager.modules["hotreload"].entries == [(("value",), {"flag": True})]
+        assert manager.modules["hotreload"].startup_arguments == (("value",), {"flag": True})
     finally:
         await manager.stop()
 
@@ -146,7 +144,7 @@ async def test_alias_argument_keys_are_resolved_for_canonical_selection(
             module_args={"reload": ["value"]},
             module_kwargs={"reload": {"flag": True}},
         )
-        assert manager.modules["hotreload"].entries == [(("value",), {"flag": True})]
+        assert manager.modules["hotreload"].startup_arguments == (("value",), {"flag": True})
     finally:
         await manager.stop()
 
@@ -178,7 +176,7 @@ async def test_alias_and_canonical_selection_share_canonical_arguments(
             module_args={"reload": ["only"]},
         )
         assert manager.loaded == {"hotreload"}
-        assert manager.modules["hotreload"].entries == [(("only",), {})]
+        assert manager.modules["hotreload"].startup_arguments == (("only",), {})
     finally:
         await manager.stop()
 
@@ -202,7 +200,7 @@ async def test_load_and_health_accept_registered_module_aliases(
 ):
     manager = module_manager_factory(tmp_path)
     module = BaseModule("hotreload", "1", alias=["reload"])
-    module.startup = AsyncMock()
+    module.startup = AsyncMock(return_value=None)
     module.shutdown = AsyncMock()
     module.health = AsyncMock(return_value={"health": True, "message": "ready"})
     manager.register(module)

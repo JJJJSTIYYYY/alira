@@ -13,7 +13,6 @@ import pytest
 
 from alira.kernel.module import BaseModule
 from alira.kernel.module.dependencies import DependencyError
-from alira.kernel.module.dependencies.types import ModuleRequirements
 from alira.kernel.module.dependencies.uv import resolve_requirements, run_uv
 from alira.kernel.module.metadata import module_metadata_manager
 
@@ -501,7 +500,7 @@ async def test_per_module_resolution_failure_preserves_uv_error_details(
     work.mkdir()
     async def compile(files, constraints, directory, cwd):
         if directory.name == "combined":
-            return ModuleRequirements(None, {})
+            return {}
         raise DependencyError(f"detailed uv error for {files[0].name}")
 
     monkeypatch.setattr(uv_code, "_compile", compile)

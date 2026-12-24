@@ -37,13 +37,13 @@ def parse_module_arguments(
         if tokens:
             if name in arguments:
                 parser.error(f"Arguments supplied more than once for module: {name}")
-            args, kwargs = _parse_entry_arguments(parser, name, tokens)
+            args, kwargs = _parse_startup_arguments(parser, name, tokens)
             arguments[name] = args
             keywords[name] = kwargs
     return names, arguments, keywords
 
 
-def _parse_entry_arguments(
+def _parse_startup_arguments(
     parser: ArgumentParser, module: str, tokens: Sequence[str]
 ) -> tuple[list[str], dict[str, str | bool]]:
     """Parse one module's tokens without importing its entry or inferring types."""
@@ -111,7 +111,7 @@ def configure(parser: ArgumentParser) -> None:
 
 
 async def run(arguments: Namespace) -> None:
-    """Parse module entry groups and delegate startup and CLI lifetime ownership."""
+    """Parse module startup groups and delegate startup and CLI lifetime ownership."""
     modules, module_args, module_kwargs = parse_module_arguments(
         arguments.command_parser, arguments.modules,
     )

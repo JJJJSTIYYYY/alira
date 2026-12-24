@@ -1,7 +1,6 @@
 """Public dependency contracts and actionable module errors."""
 
 from dataclasses import dataclass
-from pathlib import Path
 
 
 class DependencyError(RuntimeError):
@@ -94,21 +93,6 @@ class DependencyInfo:
     def ref_count(self) -> int:
         """Return the number of distinct module owners, excluding kernel protection."""
         return len(self.modules)
-
-
-@dataclass(frozen=True)
-class ModuleRequirements:
-    """One module's resolved Python package closure.
-
-    Attributes:
-        lockfile: Generated PEP 751 file, or None for a module without requirements.
-            Resolver-generated paths belong to its caller-owned working directory.
-        packages: Mapping of canonical distribution names to exact versions.
-            The dataclass is frozen; this contained dictionary is not deep-frozen.
-    """
-
-    lockfile: Path | None
-    packages: dict[str, str]
 
 
 def sync_hint() -> str:

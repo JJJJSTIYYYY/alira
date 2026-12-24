@@ -25,8 +25,8 @@
             └── __init__.py
 ```
 
-`module.yaml` 声明模块元数据和依赖，`main.py` 定义生命周期类及可选的 `module_entry(module, *args, **kwargs)` 启动主函数。
-生成的异步启动主函数默认返回 `None`，可按[启动参数契约](declaration-lifecycle.md#模块启动主函数与参数)补充参数分发与返回文本。
+`module.yaml` 声明模块元数据和依赖，`main.py` 定义生命周期类，异步 `startup(*args, **kwargs)` 负责资源初始化和启动参数处理。
+生成的异步启动钩子默认返回 `None`，可按[启动参数契约](declaration-lifecycle.md#模块启动钩子与参数)补充参数分发与返回文本。
 业务实现按模块自身职责组织到 `src`，骨架不强制为每个模块建立无用服务层。
 `src/shared/events.py` 定义模块拥有的公开事件名称和 payload 契约，`src/shared/model` 放可复用的公共模型。
 生成的 `src/shared/__init__.py` 只重导出事件定义；新增公共模型时由作者明确决定导出面。
@@ -186,7 +186,7 @@ from alira.modules.module_A.src.shared import SharedItem
 
 ## 提交前检查
 
-- 模块入口定义生命周期类及可选的 `module_entry`；业务导入、订阅和资源创建在 `startup()`，启动参数分发在 `module_entry`。
+- 模块入口定义生命周期类；业务导入、订阅、资源创建和启动参数分发统一在异步 `startup()` 中完成。
 - 名称、版本、Python 包依赖和模块前置依赖分别声明，管理命令能读取 `module.yaml`。
 - `shutdown()` 能清理部分初始化状态，注销处理器并等待模块自己的任务和连接结束。
 - 公共模型和事件接口约定归属于提供方模块，运行时业务数据通过事件传递。
@@ -202,5 +202,5 @@ from alira.modules.module_A.src.shared import SharedItem
 | 术语 | 本文含义 |
 | --- | --- |
 | 模块元数据清单 | `module.yaml`；由模块作者维护，描述模块名称、版本、依赖及作者等信息。 |
-| 启动主函数 | `main.py` 中的 `module_entry`；在模块 `startup()` 成功后处理启动参数。 |
+| 启动钩子 | 模块类的异步 `startup`；获取资源并直接处理启动参数。 |
 | 模块发现 | 校验所选模块及其前置模块的元数据，挂接 Python 导入路径、导入模块入口并创建模块实例；不执行启动钩子。 |

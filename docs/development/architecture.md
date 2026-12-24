@@ -29,7 +29,7 @@
 | ModuleCatalog | [discovery/catalog.py](../../src/alira/kernel/module/discovery/catalog.py) | 使用管理中心提供的模块元数据，选择模块依赖闭包并排序 |
 | resolve_module_graph | [discovery/resolution.py](../../src/alira/kernel/module/discovery/resolution.py) | 迭代收集选中模块依赖闭包，验证版本、缺失依赖和环 |
 | ModuleDependencies / DependencyLedger | [dependencies/](../../src/alira/kernel/module/dependencies/) | Python 依赖、模块安装声明与模块依赖锁、事务恢复 |
-| ModuleRuntime | [runtime/lifecycle.py](../../src/alira/kernel/module/runtime/lifecycle.py) | 模块发现、实例与入口注册、运行依赖图、启动状态和逆序清理，共同持有一份模块运行状态 |
+| ModuleRuntime | [runtime/lifecycle.py](../../src/alira/kernel/module/runtime/lifecycle.py) | 模块发现、实例注册、运行依赖图、启动状态和逆序清理，共同持有一份模块运行状态 |
 | sources | [sources/](../../src/alira/kernel/module/sources/) | 模块源码准备、校验、模块源码原子发布、脚手架和源码移除 |
 
 ## 实现专题

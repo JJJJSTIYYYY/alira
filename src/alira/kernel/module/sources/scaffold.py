@@ -8,14 +8,21 @@ from tempfile import TemporaryDirectory
 from alira.kernel.module.dependencies.types import DependencyError
 from alira.kernel.module.discovery.catalog import module_directory
 
-_MAIN_TEMPLATE = '''"""Module lifecycle hooks and startup argument entry."""
+_MAIN_TEMPLATE = '''"""Module lifecycle and startup arguments."""
 
 from alira.kernel.module import BaseModule, ModuleStatus
 
 
 class Module(BaseModule):
-    async def startup(self) -> None:
-        """Import business code and acquire module resources here."""
+    async def startup(self, *args: str, **kwargs: str | bool) -> str | None:
+        """Acquire resources and handle positional and keyword startup arguments.
+
+        CLI values remain strings; options without values are True. Convert values
+        and dispatch commands here. Return optional text for output after startup
+        plans. Dependents wait until this hook returns. Start background services
+        in owned tasks and release them in shutdown, including after partial startup.
+        """
+        return None
 
     async def shutdown(self) -> None:
         """Release resources, including those acquired during partial startup."""
@@ -23,30 +30,6 @@ class Module(BaseModule):
     async def health(self) -> ModuleStatus:
         """Inspect owned resources and report the module's current health here."""
         return await super().health()
-
-
-async def module_entry(
-    module: Module, *args: str, **kwargs: str | bool
-) -> str | None:
-    """Handle startup arguments after this module's startup succeeds.
-
-    Args:
-        module: The initialized instance supplied by the kernel.
-        *args: Positional CLI values, e.g. 'describe' in
-            alira run 'demo describe --label "hello world"'.
-        **kwargs: Named CLI values, e.g. label="hello world". Values are strings;
-            options without values are True. Hyphens in names become underscores.
-            Convert values and dispatch commands according to the module's contract.
-
-    Returns:
-        Text to print after all modules finish starting and load plans are printed,
-        or None for no output. Dependents wait until this function returns.
-
-    Raises:
-        Exception: The kernel logs entry failures and calls shutdown; dependent
-            modules are skipped, while independent branches continue starting.
-    """
-    return None
 '''
 
 _MANIFEST_TEMPLATE = '''name: "{name}"
@@ -76,9 +59,8 @@ def initialize_module(modules_dir: Path, name: str) -> Path:
         markers throughout. The shared package re-exports event definitions.
         Includes .gitignore and an initialized Git repository without commits.
         Lifecycle hooks are editable no-ops; the health hook delegates to the
-        base implementation until customized. The asynchronous module_entry receives
-        the instance, positional and keyword CLI arguments after startup and returns
-        no text until customized.
+        base implementation until customized. Async startup receives positional and
+        keyword CLI arguments directly and returns no text until customized.
 
     Raises:
         DependencyError: The name is invalid, the destination is a symlink or escapes

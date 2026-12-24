@@ -97,7 +97,7 @@ async def test_management_updates_deployment_without_changing_running_modules(
     declare(managed.modules_dir, "another")
     await managed.add("demo", no_sync=True)
     module = BaseModule("demo", "1")
-    module.startup = AsyncMock()
+    module.startup = AsyncMock(return_value=None)
     module.shutdown = AsyncMock()
     managed.register(module)
     await managed.load("demo", verify_dependencies=False)
@@ -298,7 +298,7 @@ async def test_migration_reuses_old_artifacts_without_resolving(
     )
     old = {path: path.read_bytes() for path in home.iterdir()}
     module = BaseModule("demo", "1")
-    module.startup = AsyncMock()
+    module.startup = AsyncMock(return_value=None)
     module.shutdown = AsyncMock()
     manager.register(module)
     await manager.load("demo", verify_dependencies=False)

@@ -23,7 +23,7 @@ def declarations(tmp_path, module_manager_factory, definitions):
         module = BaseModule(
             name, version, required_modules=required, required_kernel=kernel
         )
-        module.startup = AsyncMock()
+        module.startup = AsyncMock(return_value=None)
         manager.register(module)
     return manager, ModuleCatalog(tmp_path)
 

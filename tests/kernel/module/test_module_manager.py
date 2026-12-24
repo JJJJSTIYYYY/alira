@@ -225,7 +225,10 @@ async def test_dependent_starts_as_soon_as_its_prerequisite_is_ready(manager):
     slow = Service("slow", [])
     fast = Service("fast", [])
     child = Service("child", [], required_modules=["fast"])
-    slow.startup.side_effect = child_started.wait
+    async def wait_for_child():
+        await child_started.wait()
+
+    slow.startup.side_effect = wait_for_child
     child.startup.side_effect = child_started.set
     for module in (slow, fast, child):
         manager.register(module)
@@ -281,7 +284,10 @@ async def test_failed_startup_cleans_before_independent_startup_finishes(manager
     broken.startup.side_effect = RuntimeError("startup failed")
     broken.shutdown.side_effect = cleaned.set
     independent = Service("independent", [])
-    independent.startup.side_effect = cleaned.wait
+    async def wait_for_cleanup():
+        await cleaned.wait()
+
+    independent.startup.side_effect = wait_for_cleanup
     manager.register(broken)
     manager.register(independent)
     await asyncio.wait_for(manager.load(), 2)
@@ -412,7 +418,7 @@ async def test_load_is_once_per_application(manager, selection, after_stop):
     await manager.stop()
 
 
-async def test_protected_run_discovers_new_modules_and_preserves_started_entries(
+async def test_protected_run_discovers_new_modules_and_preserves_started_arguments(
     tmp_path, monkeypatch, module_manager_factory,
 ):
     package = f"incremental_{uuid4().hex}"
@@ -429,13 +435,11 @@ async def test_protected_run_discovers_new_modules_and_preserves_started_entries
         (directory / "main.py").write_text(
             "from alira.kernel.module import BaseModule\n"
             "class Module(BaseModule):\n"
-            "    async def startup(self):\n"
+            "    async def startup(self, *args, **kwargs):\n"
             "        self.starts = getattr(self, 'starts', 0) + 1\n"
-            "        self.entries = []\n"
+            "        self.startup_arguments = (args, kwargs)\n"
             "        self.stops = 0\n"
             "    async def shutdown(self): self.stops += 1\n"
-            "def module_entry(module, *args, **kwargs):\n"
-            "    module.entries.append((args, kwargs))\n"
         )
     manager = module_manager_factory(root, package=package)
     await manager.add("base", no_sync=True)
@@ -454,9 +458,9 @@ async def test_protected_run_discovers_new_modules_and_preserves_started_entries
         assert manager.loaded == {"base", "child", "extra"}
         assert manager.modules["base"] is base
         assert base.starts == child.starts == extra.starts == 1
-        assert base.entries == [(("initial",), {})]
-        assert child.entries == [(("new",), {"flag": True})]
-        assert extra.entries == [((), {})]
+        assert base.startup_arguments == (("initial",), {})
+        assert child.startup_arguments == (("new",), {"flag": True})
+        assert extra.startup_arguments == ((), {})
         assert base.stops == child.stops == extra.stops == 0
     finally:
         await manager.stop()

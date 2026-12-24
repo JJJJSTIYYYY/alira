@@ -85,7 +85,7 @@ async def test_scaffold_shared_reexports_events_from_the_configured_package(mana
     assert shared.EVENT_NAME == events.EVENT_NAME == "demo_received"
 
 
-async def test_scaffold_entry_accepts_initialized_module_and_startup_arguments(
+async def test_scaffold_startup_accepts_arguments(
     manager, capsys
 ):
     await manager.init(manager.modules_dir / "demo")
@@ -95,7 +95,7 @@ async def test_scaffold_entry_accepts_initialized_module_and_startup_arguments(
         module_kwargs={"demo": {"mode": "serve", "verbose": True}},
     )
     entry = import_module(f"{manager.package}.demo.main")
-    assert get_type_hints(entry.module_entry)["module"] is type(manager.modules["demo"])
+    assert get_type_hints(entry.Module.startup)["args"] is str
     assert manager.loaded == {"demo"}
     assert capsys.readouterr().out == "modules load success: demo\n"
     await manager.stop()

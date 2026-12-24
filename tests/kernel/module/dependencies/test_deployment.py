@@ -20,7 +20,6 @@ from alira.kernel.module.dependencies.types import (
     DependencyError,
     DependencyInstallError,
     DependencyResolutionError,
-    ModuleRequirements,
 )
 from alira.kernel.module.dependencies.uv import installation_lock
 from alira.kernel.module.discovery.catalog import ModuleCatalog
@@ -109,10 +108,7 @@ def deployment(tmp_path, monkeypatch):
             installation_lock({"packages": packages})
         )
         return {
-            name: ModuleRequirements(
-                None,
-                {f"{name}-pkg": "1.0", "shared-pkg": "1.0", "kernel-runtime": "1.0"},
-            )
+            name: {f"{name}-pkg": "1.0", "shared-pkg": "1.0", "kernel-runtime": "1.0"}
             for name in sources
         }
 

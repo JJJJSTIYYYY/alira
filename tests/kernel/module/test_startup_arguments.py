@@ -1,6 +1,7 @@
-"""Module entries receive initialized instances and participate in startup."""
+"""Startup receives CLI arguments, returns output and owns partial resources."""
 
 import asyncio
+import textwrap
 from importlib import import_module
 from uuid import uuid4
 
@@ -12,14 +13,20 @@ from alira.kernel.module import ModuleLoadError
 
 @pytest.fixture
 def sources(tmp_path, monkeypatch, module_manager_factory):
-    package = f"entry_modules_{uuid4().hex}"
+    package = f"startup_modules_{uuid4().hex}"
     root = tmp_path / package
     root.mkdir()
     (root / "__init__.py").touch()
     monkeypatch.syspath_prepend(str(tmp_path))
     manager = module_manager_factory(root, package=package)
 
-    def create(name, entry="", *, requires=()):
+    def create(
+        name,
+        startup="async def startup(self, *args, **kwargs): self.calls = ['startup']\n",
+        *,
+        requires=(),
+        globals_code="",
+    ):
         folder = root / name
         folder.mkdir()
         (folder / "__init__.py").touch()
@@ -28,10 +35,9 @@ def sources(tmp_path, monkeypatch, module_manager_factory):
         )
         (folder / "main.py").write_text(
             "import asyncio\n"
-            "from alira.kernel.module import BaseModule\n"
-            "class Module(BaseModule):\n"
-            "    async def startup(self): self.calls = ['startup']\n"
-            "    async def shutdown(self): self.calls.append('shutdown')\n" + entry
+            "from alira.kernel.module import BaseModule\n" + globals_code +
+            "class Module(BaseModule):\n" + textwrap.indent(startup, "    ") +
+            "    async def shutdown(self): self.calls = getattr(self, 'calls', []) + ['shutdown']\n"
         )
 
     return manager, create
@@ -43,20 +49,19 @@ async def test_cli_routes_quoted_arguments_and_prints_returns_after_all_plans(
     manager, create = sources
     create(
         "base",
-        "def module_entry(module, command, *, count):\n"
-        "    assert module.calls == ['startup']\n"
-        "    module.args = (command,)\n"
-        "    module.kwargs = {'count': count}\n"
-        "    module.calls.append('entry')\n"
+        "async def startup(self, command, *, count):\n"
+        "    self.calls = ['startup']\n"
+        "    self.args = (command,)\n"
+        "    self.kwargs = {'count': count}\n"
         "    return f'base: {command}, count={count}'\n",
     )
     create(
         "child",
-        "async def module_entry(module, command, *, title, no_sync=False):\n"
+        "async def startup(self, command, *, title, no_sync=False):\n"
+        "    self.calls = ['startup']\n"
         "    await asyncio.sleep(0)\n"
-        "    module.args = (command,)\n"
-        "    module.kwargs = {'title': title, 'no_sync': no_sync}\n"
-        "    module.calls.append('entry')\n"
+        "    self.args = (command,)\n"
+        "    self.kwargs = {'title': title, 'no_sync': no_sync}\n"
         "    return f'child: {command}, title={title}, no_sync={no_sync}'\n",
         requires=("base",),
     )
@@ -96,7 +101,7 @@ async def test_cli_routes_quoted_arguments_and_prints_returns_after_all_plans(
         }
         assert manager.modules["base"].args == ("describe",)
         assert manager.modules["base"].kwargs == {"count": "-2"}
-        assert manager.modules["child"].calls == ["startup", "entry"]
+        assert manager.modules["child"].calls == ["startup"]
         lines = capsys.readouterr().out.splitlines()
         assert lines == [
             "modules load success: base -> child",
@@ -108,34 +113,37 @@ async def test_cli_routes_quoted_arguments_and_prints_returns_after_all_plans(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert manager.modules["child"].calls == ["startup", "entry", "shutdown"]
+    assert manager.modules["child"].calls == ["startup", "shutdown"]
 
 
-async def test_entry_finishes_before_dependents_and_output_waits_for_all_modules(
+async def test_startup_finishes_before_dependents_and_output_waits_for_all_modules(
     sources, capsys
 ):
     manager, create = sources
     create(
         "base",
-        "entered = asyncio.Event()\n"
-        "release = asyncio.Event()\n"
-        "async def module_entry(module, *args):\n"
+        "async def startup(self, *args):\n"
+        "    self.calls = ['startup']\n"
         "    entered.set()\n"
         "    await release.wait()\n"
         "    return 'base ready'\n",
+        globals_code="entered = asyncio.Event()\nrelease = asyncio.Event()\n",
     )
     create(
         "child",
-        "def module_entry(module, *args): return 'child ready'\n",
+        "async def startup(self, *args):\n"
+        "    self.calls = ['startup']\n"
+        "    return 'child ready'\n",
         requires=("base",),
     )
-    create("fast", "def module_entry(module, *args): return 'fast ready'\n")
+    create("fast", "async def startup(self, *args): return 'fast ready'\n")
     manager.discover()
     base = import_module(f"{manager.package}.base.main")
     task = asyncio.create_task(manager.load("child", "fast"))
     try:
         await asyncio.wait_for(base.entered.wait(), 2)
         assert not hasattr(manager.modules["child"], "calls")
+        assert "child" not in manager.loaded
         assert capsys.readouterr().out == ""
         base.release.set()
         await task
@@ -152,14 +160,19 @@ async def test_entry_finishes_before_dependents_and_output_waits_for_all_modules
         await manager.stop()
 
 
-@pytest.mark.parametrize("failure", ["raise ValueError('entry failed')", "return 42"])
-async def test_entry_failure_cleans_resources_and_skips_dependents(
+@pytest.mark.parametrize("failure", ["raise ValueError('startup failed')", "return 42"])
+async def test_startup_failure_cleans_resources_and_skips_dependents(
     sources, capsys, failure
 ):
     manager, create = sources
-    create("broken", f"def module_entry(module, *args): {failure}\n")
+    create(
+        "broken",
+        "async def startup(self, *args):\n"
+        "    self.calls = ['startup']\n"
+        f"    {failure}\n",
+    )
     create("child", requires=("broken",))
-    create("independent", "def module_entry(module, *args): return 'still running'\n")
+    create("independent", "async def startup(self, *args): return 'still running'\n")
     await manager.load("child", "independent")
     assert manager.loaded == {"independent"}
     assert manager.modules["broken"].calls == ["startup", "shutdown"]
@@ -170,14 +183,15 @@ async def test_entry_failure_cleans_resources_and_skips_dependents(
     await manager.stop()
 
 
-async def test_cancellation_during_entry_cleans_module_once(sources):
+async def test_cancellation_during_startup_cleans_module_once(sources):
     manager, create = sources
     create(
         "base",
-        "entered = asyncio.Event()\n"
-        "async def module_entry(module, *args):\n"
+        "async def startup(self, *args):\n"
+        "    self.calls = ['startup']\n"
         "    entered.set()\n"
         "    await asyncio.Event().wait()\n",
+        globals_code="entered = asyncio.Event()\n",
     )
     create("child", requires=("base",))
     manager.discover()
@@ -196,9 +210,7 @@ async def test_cancellation_during_entry_cleans_module_once(sources):
 @pytest.mark.parametrize(
     "options",
     [
-        {"module_args": {"legacy": ["serve"]}},
         {"module_args": {"missing": []}},
-        {"module_kwargs": {"legacy": {"mode": "serve"}}},
         {"module_kwargs": {"missing": {"mode": "serve"}}},
     ],
 )
@@ -211,17 +223,17 @@ async def test_invalid_argument_targets_fail_before_startup(sources, options):
 
 
 @pytest.mark.parametrize(
-    "entry, expected",
+    "startup, expected",
     [
-        ("def module_entry(module, *args): return None\n", []),
-        ("def module_entry(module, *args): return ''\n", [""]),
+        ("async def startup(self, *args): return None\n", []),
+        ("async def startup(self, *args): return ''\n", [""]),
     ],
 )
-async def test_entry_without_cli_arguments_and_optional_output(
-    sources, capsys, entry, expected
+async def test_startup_without_cli_arguments_and_optional_output(
+    sources, capsys, startup, expected
 ):
     manager, create = sources
-    create("demo", entry)
+    create("demo", startup)
     await manager.load("demo")
     assert capsys.readouterr().out.splitlines() == [
         "modules load success: demo",
@@ -230,25 +242,11 @@ async def test_entry_without_cli_arguments_and_optional_output(
     await manager.stop()
 
 
-async def test_non_callable_entry_does_not_publish_discovery(sources):
+async def test_startup_signature_failure_is_isolated_and_cleans_resources(sources):
     manager, create = sources
-    create("valid", "def module_entry(module, *args): return 'ready'\n")
-    create("invalid", "module_entry = 42\n")
-    with pytest.raises(ModuleLoadError, match="module_entry must be callable"):
-        manager.discover()
-    assert not manager.modules
-
-
-async def test_failed_startup_never_calls_entry(sources):
-    manager, create = sources
-    create("demo", "def module_entry(module, *args): module.entry_called = True\n")
-    manager.discover()
-
-    async def fail():
-        manager.modules["demo"].calls = ["startup"]
-        raise RuntimeError("startup failed")
-
-    manager.modules["demo"].startup = fail
-    await manager.load("demo")
-    assert not hasattr(manager.modules["demo"], "entry_called")
-    assert manager.modules["demo"].calls == ["startup", "shutdown"]
+    create("strict", "async def startup(self): return None\n")
+    create("independent")
+    await manager.load("strict", "independent", module_args={"strict": ["unexpected"]})
+    assert manager.loaded == {"independent"}
+    assert manager.modules["strict"].calls == ["shutdown"]
+    await manager.stop()

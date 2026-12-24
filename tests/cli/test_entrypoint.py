@@ -220,7 +220,7 @@ async def test_runtime_incremental_run_does_not_manage_application_kernel(
     try:
         await asyncio.wait_for(manager.modules["child"].ready.wait(), 2)
         extra = BaseModule("extra", "1", required_modules=["child"])
-        extra.startup = AsyncMock()
+        extra.startup = AsyncMock(return_value=None)
         extra.shutdown = AsyncMock()
         manager.register(extra)
         with monkeypatch.context() as patch:

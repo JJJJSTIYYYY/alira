@@ -6,7 +6,7 @@ from alira.kernel.module.base_module import BaseModule
 class WebModule(BaseModule):
     _runtime = None
 
-    async def startup(self) -> None:
+    async def startup(self, *args: str, **kwargs: str | bool) -> str | None:
         from alira.modules.web.src.runtime import WebRuntime
 
         self._runtime = WebRuntime()

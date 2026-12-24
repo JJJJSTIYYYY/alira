@@ -2,8 +2,7 @@
 
 import asyncio
 import importlib
-import inspect
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, fields
 from graphlib import TopologicalSorter
 from pathlib import Path
@@ -93,9 +92,8 @@ class ModuleRuntime:
         directory: Root used for runtime manifest and entry lookup.
         package: Python import prefix corresponding to the source root.
         modules: Registered names mapped to initialized BaseModule objects.
-        entries: Optional module_entry callbacks from discovered main.py files.
         unavailable: Discovered entries without a lifecycle class.
-        loaded: Names whose startup and entry succeeded and are not yet closed.
+        loaded: Names whose startup succeeded and are not yet closed.
 
     ModuleManager serializes operations and prepares Python dependencies. Discovery
     validates module declarations before imports; load consumes the validated graph.
@@ -112,7 +110,6 @@ class ModuleRuntime:
         self.directory = directory
         self.package = package
         self.modules: dict[str, BaseModule] = {}
-        self.entries: dict[str, Callable[..., str | None | Awaitable[str | None]]] = {}
         self.unavailable: set[str] = set()
         self.discovered = False
         self.loaded: set[str] = set()
@@ -143,9 +140,8 @@ class ModuleRuntime:
         None selects every source, an empty selection imports nothing. All
         manifests are read before the first import. Decorators resolve their
         ownership independently from module.yaml.
-        Entry modules define a single local BaseModule subclass and may define
-        module_entry(module, *args, **kwargs), returning text or None, synchronously or
-        asynchronously. Discovery stores this function without calling it.
+        Entry modules define a single local BaseModule subclass. Discovery
+        constructs its instance without invoking startup.
         An entry without a lifecycle class is unavailable. Import or construction
         failure rolls back pending instances and releases the finder so discovery
         can be retried.
@@ -174,7 +170,6 @@ class ModuleRuntime:
             finder = ModuleFinder(self.package, locations)
             finder.install()
             instances = {}
-            entries = {}
             unavailable = set()
             try:
                 importlib.invalidate_caches()
@@ -184,13 +179,6 @@ class ModuleRuntime:
                     if module_type is None:
                         unavailable.add(name)
                         continue
-                    callback = getattr(entry, "module_entry", None)
-                    if callback is not None:
-                        if not callable(callback):
-                            raise ModuleLoadError(
-                                "module_entry must be callable", module=name
-                            )
-                        entries[name] = callback
                     instances[name] = module_type(**{
                         item.name: getattr(spec, item.name) for item in fields(ModuleMetadata)
                     })
@@ -198,7 +186,6 @@ class ModuleRuntime:
                 finder.uninstall()
                 raise
             self.modules.update(instances)
-            self.entries.update(entries)
             self.unavailable.update(unavailable)
         self.discovered = True
         return self.modules
@@ -258,8 +245,8 @@ class ModuleRuntime:
     async def load(
         self,
         graph: dict[str, set[str]],
-        module_args: Mapping[str, Sequence[str]] | None = None,
-        module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
+        module_args: Mapping[str, Sequence[str]],
+        module_kwargs: Mapping[str, Mapping[str, str | bool]],
         *,
         protect_running: bool = False,
     ) -> None:
@@ -267,21 +254,21 @@ class ModuleRuntime:
 
         Args:
             graph: Acyclic mapping of registered names to known prerequisites.
-            module_args: Positional arguments for each module_entry; omitted modules
-                receive no arguments. The initialized instance is passed first.
-            module_kwargs: Keyword arguments for each module_entry; omitted modules
+            module_args: Manager-normalized positional arguments; omitted modules
+                receive no arguments. The instance receives arguments directly.
+            module_kwargs: Manager-normalized keyword arguments; omitted modules
                 receive no keyword arguments.
-            protect_running: Permit incremental loads and skip both startup and
-                module_entry for names already loaded. Defaults to one startup call.
+            protect_running: Permit incremental loads and skip startup for names
+                already loaded. Defaults to one startup call.
 
         Raises:
             RuntimeError: Loading after stop, or repeating a load without protection.
             asyncio.CancelledError: The operation was cancelled; cleanup is attempted.
 
         Notes:
-            After startup, an optional module_entry runs before dependents start.
-            Entry strings print in graph order after all dependency plans; None
-            produces no output. Entry errors use the startup failure policy.
+            Startup receives module arguments and finishes before dependents start.
+            Returned strings print in graph order after all dependency plans; None
+            produces no output.
             A failed startup skips its dependents without cancelling other branches.
             Startup exceptions are logged immediately and contained in this runtime;
             they do not terminate the application or stop successful prerequisites.
@@ -300,8 +287,6 @@ class ModuleRuntime:
         plans = _load_plans(graph)
         failed: set[str] = set()
         messages: dict[str, str] = {}
-        arguments = module_args or {}
-        keywords = module_kwargs or {}
 
         sorter = TopologicalSorter({name: graph[name] for name in sorted(graph)})
         sorter.prepare()
@@ -320,8 +305,8 @@ class ModuleRuntime:
                             self._start_one(
                                 name,
                                 failed,
-                                arguments.get(name, ()),
-                                keywords.get(name, {}),
+                                module_args.get(name, ()),
+                                module_kwargs.get(name, {}),
                                 messages,
                             ),
                             name=f"module:{name}",
@@ -359,16 +344,11 @@ class ModuleRuntime:
         self._shutdown_order.append(name)
         try:
             try:
-                await self.modules[name].startup()
-                entry = self.entries.get(name)
-                if entry is not None:
-                    message = entry(self.modules[name], *args, **kwargs)
-                    if inspect.isawaitable(message):
-                        message = await message
-                    if message is not None:
-                        if not isinstance(message, str):
-                            raise TypeError("module_entry must return str or None")
-                        messages[name] = message
+                message = await self.modules[name].startup(*args, **kwargs)
+                if message is not None:
+                    if not isinstance(message, str):
+                        raise TypeError("startup must return str or None")
+                    messages[name] = message
             except ImportError as exc:
                 raise ModuleLoadError(
                     f"missing or incompatible startup dependency {exc.name or '(unknown)'}: {exc}",

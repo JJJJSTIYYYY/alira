@@ -16,8 +16,8 @@ from alira.kernel.module.metadata import (
 
 def _validate_aliases(
     specs: Mapping[str, ModuleMetadata], known_names: Collection[str]
-) -> None:
-    """Reject aliases that shadow a module name or repeat within the namespace."""
+) -> dict[str, str]:
+    """Validate aliases and return their canonical owners in one traversal."""
     owners = {}
     for owner, spec in specs.items():
         for alias in spec.alias:
@@ -31,6 +31,7 @@ def _validate_aliases(
                     f"Duplicate module alias: {alias} for {owners[alias]!r} and {owner!r}"
                 )
             owners[alias] = owner
+    return owners
 
 
 def module_directory(root: Path, name: str) -> Path:
@@ -130,10 +131,7 @@ class ModuleCatalog:
         aliases = {}
         if any(name not in known for name in names):
             candidates = self._alias_candidates(prepared, registered, use_cache)
-            _validate_aliases(candidates, known)
-            for canonical, spec in candidates.items():
-                for alias in spec.alias:
-                    aliases[alias] = canonical
+            aliases = _validate_aliases(candidates, known)
         return {name: aliases.get(name, name) for name in names}
 
     def select(

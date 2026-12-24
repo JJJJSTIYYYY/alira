@@ -9,7 +9,7 @@ class DatabaseModule(BaseModule):
 
     _runtime = None
 
-    async def startup(self) -> None:
+    async def startup(self, *args: str, **kwargs: str | bool) -> str | None:
         """Start storage and register foreground database event handlers.
 
         Business imports and resource allocation begin here. Startup errors and

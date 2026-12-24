@@ -12,7 +12,7 @@
 alira run 'hotreload module_name1 module_name2'
 ```
 
-CLI 已支持这种引号参数组：只选择 `hotreload` 及其声明的前置模块，两个目标名称作为 `module_entry` 的位置参数，不参与外层 CLI 的模块选择。[参数解析实现](../../src/alira/cli/commands/run.py#L11)与[入口参数测试](../../tests/kernel/module/test_module_entry.py#L40)可直接复用。去掉引号的 `alira run hotreload module_name1 module_name2` 则选择三个模块，含义不同。
+CLI 已支持这种引号参数组：只选择 `hotreload` 及其声明的前置模块，两个目标名称作为 `startup` 的位置参数，不参与外层 CLI 的模块选择。[参数解析实现](../../src/alira/cli/commands/run.py#L11)与[启动参数测试](../../tests/kernel/module/test_startup_arguments.py#L46)可直接复用。去掉引号的 `alira run hotreload module_name1 module_name2` 则选择三个模块，含义不同。
 
 建议保持以下分工，与当前 `run` 接口的边界一致：
 
@@ -33,7 +33,7 @@ hotreload 可以直接调用内核公开管理接口；无需经过 argparse 或
 | --- | --- | --- |
 | 运行时更新部署文件和 Python 包 | 已支持 | 管理命令不因已有运行模块而拒绝；不刷新运行实例。[管理行为测试](../../tests/kernel/module/test_management.py#L93) |
 | 安装未登记模块及其前置模块 | 已支持 | `add` 读取最新声明并联合求解；普通 `run` 对未登记目标会提示先 add，不会代为登记。[add](../../src/alira/kernel/module/module_manager.py#L654)、[启动预检](../../src/alira/kernel/module/module_manager.py#L980) |
-| 新模块增量发现和启动 | 已支持 | `run(..., protect_running=True)` 发现前置模块，跳过已 loaded 模块的 startup 和入口。[增量启动测试](../../tests/kernel/module/test_module_manager.py#L413) |
+| 新模块增量发现和启动 | 已支持 | `run(..., protect_running=True)` 发现前置模块，跳过已 loaded 模块的 startup。[增量启动测试](../../tests/kernel/module/test_module_manager.py#L421) |
 | 判断已缓存模块的元数据变化 | 已支持 | `module_changed()` 比较 `ModuleMetadata`，不比较源码；不覆盖缓存。[变化检测](../../src/alira/kernel/module/module_manager.py#L301) |
 | 判断部分 Python 依赖声明变化 | 部分支持 | `pypkg_changed()` 使用固定启动版本快照，但不覆盖新模块和完整包计划，见后文。 |
 | 停止、注销并重启指定运行模块 | 未支持 | 只有全局 `stop()`；没有公开的单模块运行实例卸载或同名注册替换。 |
@@ -46,7 +46,7 @@ hotreload 可以直接调用内核公开管理接口；无需经过 argparse 或
 
 ### 部署移除与运行停止相互独立
 
-[`remove`](../../src/alira/kernel/module/module_manager.py#L821)移除模块安装声明，并按选项移除独占 Python 包或源码。它不调用运行模块的 `shutdown`，不从 `loaded` 删除名称，也不从运行注册表删除实例。`uninstall` 是 `remove(purge=True)` 的封装，同样不具备运行实例卸载语义。
+[`remove`](../../src/alira/kernel/module/module_manager.py#L821)移除模块安装声明，并按选项移除独占 Python 包或源码。它不调用运行模块的 `shutdown`，不从 `loaded` 删除名称，也不从运行注册中删除实例。`uninstall` 是 `remove(purge=True)` 的封装，同样不具备运行实例卸载语义。
 
 例如 `demo` 已启动时，即使成功执行：
 
@@ -62,7 +62,7 @@ await manager.run("demo", protect_running=True, no_sync=True)
 
 ### 全局 stop 与直接调用 shutdown 均不能补足
 
-[`manager.stop()`](../../src/alira/kernel/module/module_manager.py#L1375)没有名称参数，会关闭全部运行模块，包含 hotreload 自身。[运行调度器](../../src/alira/kernel/module/runtime/lifecycle.py#L411)将 `_closed` 置为真，此后即使开启 `protect_running`，load 仍报 `Modules cannot be loaded after application stop`。它是 application 退出的一部分，不能用作局部重载步骤。
+[`manager.stop()`](../../src/alira/kernel/module/module_manager.py#L1359)没有名称参数，会关闭全部运行模块，包含 hotreload 自身。[运行调度器](../../src/alira/kernel/module/runtime/lifecycle.py#L391)将 `_closed` 置为真，此后即使开启 `protect_running`，load 仍报 `Modules cannot be loaded after application stop`。它是 application 退出的一部分，不能用作局部重载步骤。
 
 直接执行 `await manager.modules["demo"].shutdown()` 也不等价：管理器仍认为 `demo` 已 loaded，增量启动仍会跳过它，最终全局 stop 还会再次调用 shutdown。清理失败时，运行状态也无法由这种调用可靠维护。
 
@@ -83,10 +83,10 @@ await manager.run("demo", protect_running=True, no_sync=True)
 | 状态 | 当前更新方式 | 对重载的影响 |
 | --- | --- | --- |
 | 磁盘模块声明和部署文件 | 管理命令无缓存读取并更新部署文件 | 可以为下次进程启动完成准备。 |
-| 运行元数据与运行注册 | 元数据缓存保留，已注册实例复用；无公开刷新或注销接口 | add 不会让已注册实例采用新的版本、前置模块或入口。 |
+| 运行元数据与运行注册 | 元数据缓存保留，已注册实例复用；无公开刷新或注销接口 | add 不会让已注册实例采用新的版本或前置模块。 |
 | Python 导入缓存 | 发现调用 `importlib.import_module`；不清理或重新执行已导入模块 | 新实例即使将来可构造，也仍可能使用原来的类和函数。 |
 
-依据：[元数据读取](../../src/alira/kernel/module/metadata.py#L106)、[运行实例构造](../../src/alira/kernel/module/runtime/lifecycle.py#L137)、[导入来源检查](../../src/alira/kernel/module/runtime/imports.py#L34)。`importlib.invalidate_caches()` 不会让当前发现流程重新执行已有 Python 模块；把同名模块换到另一个目录还会被来源检查拒绝。
+依据：[元数据读取](../../src/alira/kernel/module/metadata.py#L106)、[运行实例构造](../../src/alira/kernel/module/runtime/lifecycle.py#L134)、[导入来源检查](../../src/alira/kernel/module/runtime/imports.py#L34)。`importlib.invalidate_caches()` 不会让当前发现流程重新执行已有 Python 模块；把同名模块换到另一个目录还会被来源检查拒绝。
 
 因此，沿用当前导入流程，可承诺的是新增未导入模块，或未来补足接口后重建旧实现的运行资源。**不能承诺修改过的已导入模块源码在线生效；提高 module.yaml 版本号本身也不会替换类和函数。** 当前路径下这类变更仍需进程重启。“不手工修改 sys.modules”与是否重新执行源码是两个设计问题；框架目前没有重新执行已导入源码的公共能力。
 
@@ -157,7 +157,7 @@ if not manager.pypkg_changed():
 
 ## 请求不能在生命周期钩子中重入管理器
 
-[`manager.load`](../../src/alira/kernel/module/module_manager.py#L1272)持有模块管理操作锁，并一直等待所有 startup 与 module_entry 完成。hotreload 在自己的 startup 或 module_entry 中直接等待 `manager.add/remove/run/stop`，会等待同一把锁，导致无法完成启动。
+[`manager.load`](../../src/alira/kernel/module/module_manager.py#L1263)持有模块管理操作锁，并一直等待所有 startup 完成。hotreload 在自己的 startup 中直接等待 `manager.add/remove/run/stop`，会等待同一把锁，导致无法完成启动。
 
 建议的执行关系如下；这是后续实现约束：
 
@@ -180,26 +180,26 @@ flowchart TD
 
 ## 客户端退出与结果需要独立契约
 
-[`run_application`](../../src/alira/cli/application.py#L45)在 `manager.run` 返回后继续等待退出信号。module_entry 返回字符串或 `None` 都不会自动退出进程。
+[`run_application`](../../src/alira/cli/application.py#L45)在 `manager.run` 返回后继续等待退出信号。startup 返回字符串或 `None` 都不会自动退出进程。
 
 在当前 POSIX CLI 下，客户端收到结果后可向**本进程**发送 SIGTERM，再正常返回入口；application 的现有信号处理会在模块加载结束后执行统一清理，主进程不受影响。因此，“成功后正常退出”已有可用路径，无需为了它修改 manager.run。若希望模块通过 Python 公共接口请求退出并传递成功或失败退出码，则需要 application 提供相应能力；不能将应用退出所有权放进模块运行接口。
 
 结果还有两项容易误判的现有行为：
 
-- `manager.run` 返回 `None`，普通 startup 或 module_entry 异常会被日志化并隔离，成功分支保留，依赖方跳过。无异常返回不能等同于全部目标成功；hotreload 至少要检查请求目标及所需前置模块是否进入 `loaded`，需要业务健康保证时再使用模块自定义 health。基础 health 默认返回未实现，不是自动成功检查。[启动失败处理](../../src/alira/kernel/module/runtime/lifecycle.py#L345)
-- 客户端在 module_entry 抛普通异常也走上述隔离路径，不会自动让 CLI 返回非零退出码；SIGTERM 正常清理路径本身也不携带 RPC 的失败退出码。因此需定义成功、部分失败、需重启、请求拒绝和状态未知如何返回给用户及映射进程退出码。
+- `manager.run` 返回 `None`，普通 startup 异常会被日志化并隔离，成功分支保留，依赖方跳过。无异常返回不能等同于全部目标成功；hotreload 至少要检查请求目标及所需前置模块是否进入 `loaded`，需要业务健康保证时再使用模块自定义 health。基础 health 默认返回未实现，不是自动成功检查。[启动失败处理](../../src/alira/kernel/module/runtime/lifecycle.py#L330)
+- 客户端在 startup 抛普通异常也走上述隔离路径，不会自动让 CLI 返回非零退出码；SIGTERM 正常清理路径本身也不携带 RPC 的失败退出码。因此需定义成功、部分失败、需重启、请求拒绝和状态未知如何返回给用户及映射进程退出码。
 
 客户端断连或等待超时，不证明主进程操作没有执行。主进程应区分接收请求和完成操作，明确请求编号及查询、重试语义；如果不实现去重或状态查询，就应将断连后的结果标记为未知，不能让客户端盲目重发 remove/add。关闭主服务时也需要规定停止接收新请求和处理已接收请求的顺序。
 
 ## 清理安全依赖模块本身，不能靠停止全局事件核心
 
-当前 [`BaseModule.shutdown`](../../src/alira/kernel/module/base_module.py#L57)要求模块自行释放资源。框架没有统一的业务入口暂停、业务任务排空、数据提交或任意模块可重复启动保证。
+当前 [`BaseModule.shutdown`](../../src/alira/kernel/module/base_module.py#L63)要求模块自行释放资源。框架没有统一的业务入口暂停、业务任务排空、数据提交或任意模块可重复启动保证。
 
 现有 [`bus.aunsubscribe()`](../../src/alira/kernel/comlink/bus.py#L242)与 `aunhandle()` 可以在注销订阅后等待捕获到的在途事件工作；例如 [database 的 shutdown](../../src/alira/modules/database/main.py#L27)先等待事件处理退出，再关闭存储。它们不能等待所有独立业务任务，也不能证明跨模块事务或数据已持久化。`aunsubscribe()` 根据**调用位置**确定所属模块，hotreload 自己调用它会操作 hotreload 的分组，因此应由目标模块的 shutdown 清理自身订阅。
 
 当前使用的 Apixis 3.2.0 中，`stop_core()` 只暂停队列消费，已调度处理仍可能继续，队列事件被保留；`close_core()` 会丢弃排队工作并取消在途工作。Alira 的 [`bus.stop()`](../../src/alira/kernel/comlink/bus.py#L444)组合调用两者，属于全局退出路径。它们都不是局部重载的无损屏障；先暂停消费，再等待依赖后续事件的业务结束，还可能让清理无法完成。
 
-另外，[当前 shutdown 调度](../../src/alira/kernel/module/runtime/lifecycle.py#L393)会记录普通清理异常后仍移除 loaded 标记，没有超时或清理失败重试。一个不返回的 shutdown 会长期占用管理操作锁。这个策略适用于尽量继续全局退出，不能直接据此宣布“旧模块已安全清理，可以重启”。未来定向运行实例卸载必须明确失败状态：清理失败时禁止报告成功，不应无条件启动新实例；超时或取消后也不能承诺回到原状态。
+另外，[当前 shutdown 调度](../../src/alira/kernel/module/runtime/lifecycle.py#L373)会记录普通清理异常后仍移除 loaded 标记，没有超时或清理失败重试。一个不返回的 shutdown 会长期占用管理操作锁。这个策略适用于尽量继续全局退出，不能直接据此宣布“旧模块已安全清理，可以重启”。未来定向运行实例卸载必须明确失败状态：清理失败时禁止报告成功，不应无条件启动新实例；超时或取消后也不能承诺回到原状态。
 
 ## 最小补足范围与可交付边界
 
@@ -213,7 +213,7 @@ flowchart TD
 
 因此可以先实现一个边界明确的 hotreload 控制模块：完成请求路由、部署准备和符合约束的新增模块启动；对旧运行实例替换、需要不同 Python 运行环境或已导入源码更新的请求返回“需重启”。若要达到题述的过期模块停止、清理与增量重启目标，还需先补足上述内核公共能力，不能仅靠现在的 add/remove/run 完成，也不应由 hotreload 绕过内核状态所有权。
 
-现有测试分别确认了[运行时部署不改变运行实例](../../tests/kernel/module/test_management.py#L93)、[增量启动保留原实例和入口](../../tests/kernel/module/test_module_manager.py#L413)、[元数据缓存不被管理读取覆盖](../../tests/kernel/module/test_metadata.py#L107)、[依赖变化基于固定启动快照](../../tests/kernel/module/test_change_detection.py#L142)以及[入口失败的隔离行为](../../tests/kernel/module/test_module_entry.py#L156)。这些证据覆盖可复用部分，不能当作完整 hotreload 链路已实现的证明。
+现有测试分别确认了[运行时部署不改变运行实例](../../tests/kernel/module/test_management.py#L93)、[增量启动保留原实例与启动参数](../../tests/kernel/module/test_module_manager.py#L421)、[元数据缓存不被管理读取覆盖](../../tests/kernel/module/test_metadata.py#L107)、[依赖变化基于固定启动快照](../../tests/kernel/module/test_change_detection.py#L142)以及[启动失败的隔离行为](../../tests/kernel/module/test_startup_arguments.py#L164)。这些证据覆盖可复用部分，不能当作完整 hotreload 链路已实现的证明。
 
 ## 术语说明
 
@@ -223,7 +223,7 @@ flowchart TD
 | 主进程 / 客户端进程 | 前者持续提供 hotreload 控制服务，后者提交请求并等待结果后退出；不指 Computer 的计算工作进程。 |
 | 部署身份 | 当前 Alira 安装包规范路径对应的状态命名空间；与当前工作目录、某个业务模块目录不同。 |
 | 部署文件 | 模块安装声明 `modules.json` 与模块依赖锁 `modules.lock.json`；描述部署期望，不代表运行实例已更新。 |
-| 运行注册 / loaded | 运行注册保存模块实例及入口；loaded 表示 startup 和入口成功且尚未由调度器关闭，二者不等同。 |
+| 运行注册 / loaded | 运行注册保存模块实例；loaded 表示 startup 成功且尚未由调度器关闭，二者不等同。 |
 | 增量启动 | 保留已有运行实例，发现并启动此前尚未成功启动的模块。 |
 | 定向运行实例卸载 | 停止选定实例并维护内核运行状态；不同于 remove/uninstall 的部署移除。 |
 | 反向依赖 | 直接或传递依赖被替换模块的其他模块；重启前置模块时可能需一并停止。 |

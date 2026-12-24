@@ -31,7 +31,7 @@ class BaseModule(ModuleMetadata):
     Override shutdown to release them and health to report readiness.
     """
 
-    async def startup(self) -> None:
+    async def startup(self, *args: str, **kwargs: str | bool) -> str | None:
         """Acquire runtime resources and return once the module is ready.
 
         The manager calls this hook after prerequisite modules are ready and Python
@@ -39,10 +39,16 @@ class BaseModule(ModuleMetadata):
         The default implementation does nothing. Override it to import business code,
         register event handlers and start services.
 
+        Args:
+            *args: Module positional startup arguments. CLI values remain strings.
+            **kwargs: Module keyword arguments. CLI values are strings or True for
+                options without values. Callers own conversion and dispatch.
+
         Returns:
-            None. The kernel then calls main.py's optional module_entry with this
-            instance and CLI arguments. The module is marked loaded after both
-            complete successfully, before its dependents can start.
+            Optional text printed after all startup tasks and dependency plans,
+            in graph order. None produces no output; an empty string prints a blank
+            line. The module becomes loaded after this hook completes successfully,
+            before dependents start. Overrides must be async and return str or None.
 
         Raises:
             Exception: A startup failure, caught and logged immediately by the kernel.
@@ -51,7 +57,7 @@ class BaseModule(ModuleMetadata):
 
         Notes:
             Record acquired resources incrementally: shutdown may be called after
-            this hook or module_entry fails or is cancelled before completion.
+            this hook fails or is cancelled before completion.
         """
 
     async def shutdown(self) -> None:
