@@ -72,13 +72,13 @@ async def test_cli_routes_quoted_arguments_and_prints_returns_after_all_plans(
     monkeypatch.setattr(application.logger, "info", lambda message: None)
     monkeypatch.setattr(application.logger, "debug", lambda message: None)
     loaded = asyncio.Event()
-    load = manager.load
+    load = manager._start_modules
 
     async def loading(*names, **kwargs):
         await load(*names, **kwargs)
         loaded.set()
 
-    monkeypatch.setattr(manager, "load", loading)
+    monkeypatch.setattr(manager, "_start_modules", loading)
     # Each grouped string is one shell positional; inner quotes preserve spaces.
     task = asyncio.create_task(
         entrypoint.run(
@@ -139,7 +139,7 @@ async def test_startup_finishes_before_dependents_and_output_waits_for_all_modul
     create("fast", "async def startup(self, *args): return 'fast ready'\n")
     manager.discover()
     base = import_module(f"{manager.package}.base.main")
-    task = asyncio.create_task(manager.load("child", "fast"))
+    task = asyncio.create_task(manager._start_modules("child", "fast"))
     try:
         await asyncio.wait_for(base.entered.wait(), 2)
         assert not hasattr(manager.modules["child"], "calls")
@@ -173,7 +173,7 @@ async def test_startup_failure_cleans_resources_and_skips_dependents(
     )
     create("child", requires=("broken",))
     create("independent", "async def startup(self, *args): return 'still running'\n")
-    await manager.load("child", "independent")
+    await manager._start_modules("child", "independent")
     assert manager.loaded == {"independent"}
     assert manager.modules["broken"].calls == ["startup", "shutdown"]
     assert not hasattr(manager.modules["child"], "calls")
@@ -196,7 +196,7 @@ async def test_cancellation_during_startup_cleans_module_once(sources):
     create("child", requires=("base",))
     manager.discover()
     base = import_module(f"{manager.package}.base.main")
-    task = asyncio.create_task(manager.load("child"))
+    task = asyncio.create_task(manager._start_modules("child"))
     await asyncio.wait_for(base.entered.wait(), 2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -218,7 +218,7 @@ async def test_invalid_argument_targets_fail_before_startup(sources, options):
     manager, create = sources
     create("legacy")
     with pytest.raises(ModuleLoadError):
-        await manager.load("legacy", **options)
+        await manager._start_modules("legacy", **options)
     assert not hasattr(manager.modules["legacy"], "calls")
 
 
@@ -234,7 +234,7 @@ async def test_startup_without_cli_arguments_and_optional_output(
 ):
     manager, create = sources
     create("demo", startup)
-    await manager.load("demo")
+    await manager._start_modules("demo")
     assert capsys.readouterr().out.splitlines() == [
         "modules load success: demo",
         *expected,
@@ -246,7 +246,7 @@ async def test_startup_signature_failure_is_isolated_and_cleans_resources(source
     manager, create = sources
     create("strict", "async def startup(self): return None\n")
     create("independent")
-    await manager.load("strict", "independent", module_args={"strict": ["unexpected"]})
+    await manager._start_modules("strict", "independent", module_args={"strict": ["unexpected"]})
     assert manager.loaded == {"independent"}
     assert manager.modules["strict"].calls == ["shutdown"]
     await manager.stop()

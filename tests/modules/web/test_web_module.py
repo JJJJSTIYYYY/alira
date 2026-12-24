@@ -38,7 +38,7 @@ async def test_web_module_serves_health_and_stops_with_core(
     # installation is exercised against a separate environment in kernel tests.
     async with kernel_lifecycle():
         assert not manager.loaded
-        await manager.load("web", verify_dependencies=False)
+        await manager.run("web", no_sync=True)
         assert manager.loaded == {"web"}
         web = manager.modules["web"]._runtime
         serving = web.task
@@ -64,7 +64,7 @@ async def test_failed_web_bind_does_not_leave_resources_or_package_claims(
         manager = module_manager_factory(tmp_path)
         module = WebModule("web", "1")
         manager.register(module)
-        await manager.load()
+        await manager.run("web", no_sync=True)
         assert "Web server startup failed" in capsys.readouterr().err
         assert module._runtime is None
         assert not manager.loaded

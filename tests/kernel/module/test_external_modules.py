@@ -69,7 +69,7 @@ async def test_separate_repositories_load_relative_and_shared_imports_after_rest
     restarted = module_manager_factory(manager.modules_dir, package=manager.package)
     restarted._dependencies.ledger = manager._dependencies.ledger
     restarted.discover()
-    await restarted.load("consumer", verify_dependencies=False)
+    await restarted._start_modules("consumer", verify_dependencies=False)
     assert restarted.loaded == {"provider", "consumer"}
     worker = importlib.import_module(f"{manager.package}.consumer.src.worker")
     assert worker.EVENT == "provider.changed"
@@ -203,7 +203,7 @@ async def test_comlink_uses_manifest_ownership_during_startup(
         manager.discover()
         assert events == []
         monkeypatch.chdir(tmp_path)
-        await manager.load("consumer", verify_dependencies=False)
+        await manager._start_modules("consumer", verify_dependencies=False)
         assert manager.loaded == {"provider", "consumer"}
         assert manager.modules["provider"].result == 4
         assert manager.modules["consumer"].result == (6, 5)
@@ -351,13 +351,13 @@ async def test_frozen_discovery_uses_locked_repository_locations(
 
     monkeypatch.setattr("alira.cli.application.module_manager", manager)
     loaded = asyncio.Event()
-    load = manager.load
+    load = manager._start_modules
 
     async def loading(*names, **options):
         await load(*names, **options)
         loaded.set()
 
-    monkeypatch.setattr(manager, "load", loading)
+    monkeypatch.setattr(manager, "_start_modules", loading)
     arguments = ["run", "example", "--frozen"]
     if no_sync:
         arguments.append("--no-sync")

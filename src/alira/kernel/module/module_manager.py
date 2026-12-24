@@ -41,7 +41,7 @@ from alira.shared.application import config
 
 
 class ModuleManager:
-    """Own module discovery, dependency management and application lifecycle.
+    """Own module discovery, deployment management and module runtime orchestration.
 
     Built-in sources stay with the installed package. External source locations,
     declarations and the reproducible lock live in a ~/.alira namespace. Mutations
@@ -197,7 +197,7 @@ class ModuleManager:
 
         All selected manifests are checked before importing main.py. The kernel
         constructs each module with the fields from its manifest. Business
-        resources are acquired by load().
+        resources are acquired by module startup.
         """
         if self._runtime.discovered and not incremental:
             return self.modules
@@ -215,6 +215,8 @@ class ModuleManager:
     async def start(self) -> None:
         """Capture installed package versions on first kernel startup.
 
+        This implements LifecycleService.start for application-owned kernel startup;
+        it does not discover or start business modules. Use run() to start modules.
         A prior discovery may already have captured the snapshot. Later starts,
         dependency installation and lock updates never replace it. No module
         declarations or Python entries are read here.
@@ -1152,8 +1154,12 @@ class ModuleManager:
             locked: Require the existing dependency lock to be current.
             frozen: Prepare from existing locked source locations and packages.
             force_sync: Force package synchronization, matching CLI run --sync.
-            module_args: Per-module startup positional arguments, as in load().
-            module_kwargs: Per-module startup keyword arguments, as in load().
+            module_args: Positional strings keyed by selected or prerequisite module
+                name. Forwarded to each instance's async startup. Skipped running
+                modules do not consume new arguments.
+            module_kwargs: Keyword arguments keyed by module name. CLI values remain
+                strings, or True for options without values. Startup may return str
+                for output after dependency plans, or None for no output.
 
         Notes:
             This is the shared CLI and runtime startup path. Dependency preflight
@@ -1194,7 +1200,7 @@ class ModuleManager:
                 if unknown:
                     name = min(unknown)
                     raise ModuleLoadError("Unknown or unavailable module", module=name)
-            await self.load(
+            await self._start_modules(
                 *names, verify_dependencies=False, protect_running=protect_running,
                 module_args=module_args, module_kwargs=module_kwargs,
                 frozen=frozen,
@@ -1260,7 +1266,7 @@ class ModuleManager:
                 normalized[canonical] = value
         return normalized
 
-    async def load(
+    async def _start_modules(
         self,
         *names: str,
         verify_dependencies: bool = True,
@@ -1269,7 +1275,7 @@ class ModuleManager:
         module_args: Mapping[str, Sequence[str]] | None = None,
         module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
     ) -> None:
-        """Verify dependencies and start selected modules, optionally incrementally.
+        """Execute the internal module startup phase under the manager operation lock.
 
         Args:
             *names: Registered module names; no names selects every registered module.
@@ -1352,7 +1358,7 @@ class ModuleManager:
                     installed = self._dependencies.installed()
                     for name in sorted(requirements):
                         self._dependencies.verify(name, requirements[name], installed)
-            await self._runtime.load(
+            await self._runtime.start(
                 graph, arguments, keywords, protect_running=protect_running,
             )
 

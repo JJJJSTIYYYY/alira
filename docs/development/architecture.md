@@ -18,7 +18,7 @@
 
 ## 入口和启动边界
 
-[`src/alira/main.py`](../../src/alira/main.py) 转入 [`cli/entrypoint.py`](../../src/alira/cli/entrypoint.py)。CLI 先解析参数；管理命令直接调用对应 handler，应用启动由 `run_application` 启动内核，再调用 `manager.run` 执行 `prepare_run → discover → load`。
+[`src/alira/main.py`](../../src/alira/main.py) 转入 [`cli/entrypoint.py`](../../src/alira/cli/entrypoint.py)。CLI 先解析参数；管理命令直接调用对应 handler，应用启动由 `run_application` 启动内核，再调用 `manager.run` 执行 `prepare_run → discover → _start_modules → ModuleRuntime.start`。
 
 管理命令不启动内核生命周期或注册进程信号处理器。构造 ModuleManager 单例只建立依赖管理器、统一模块运行时和 asyncio 锁，不扫描模块或启动服务。
 

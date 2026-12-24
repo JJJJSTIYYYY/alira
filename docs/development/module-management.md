@@ -135,7 +135,21 @@ ModuleManager 的 asyncio 锁串行化同实例操作，DependencyLedger 的并�
 
 ## 模块启动和清理
 
-`ModuleManager.run` 是 CLI 与运行时调用共用的模块启动编排入口：先完成 `prepare_run`，再按需发现和检查所选模块，最后调用 `load(verify_dependencies=False)`。空模块选择只执行部署预检，不调用业务模块加载。该接口不读取内核启动状态，不登记或启停内核服务，不打印应用 Logo。依赖解析、版本检查与冻结模块依赖锁模式沿用原规则。
+启动接口按调用层级分工，名称不能互换：
+
+| 接口 | 所属职责 |
+| --- | --- |
+| `initialize()` | application 登记内核服务，不执行启动钩子。 |
+| `auto_init.start()` / `stop()` | application 启停内核服务。 |
+| `ModuleManager.start()` / `stop()` | 实现内核服务协议；start 捕获 Python 包版本快照，stop 在应用退出时关闭所管理的模块。start 不启动业务模块。 |
+| `ModuleManager.run()` | 唯一公开的模块启动编排入口，执行部署预检、发现与首次或增量启动。无模块名时只做部署预检。 |
+| `ModuleManager._start_modules()` | 内部模块启动阶段；持锁处理运行依赖图、启动参数及调度，不作为独立公共启动入口。 |
+| `ModuleRuntime.start()` / `stop()` | 执行已校验的模块依赖图，并按逆启动顺序清理资源；不管理内核服务或安装包。 |
+| `BaseModule.startup()` / `shutdown()` | 单模块实现资源初始化、启动参数分发与清理。 |
+
+内核协议的 start/stop 与业务模块的 startup/shutdown 分属不同层级。模块启动不会隐式启动内核；业务模块也不应直接调用其他模块的生命周期钩子。
+
+`ModuleManager.run` 是 CLI 与运行时调用共用的模块启动编排入口：先完成 `prepare_run`，再按需发现和检查所选模块，最后调用内部 `_start_modules(verify_dependencies=False)`。空模块选择只执行部署预检，不调用业务模块加载。该接口不读取内核启动状态，不登记或启停内核服务，不打印应用 Logo。依赖解析、版本检查与冻结模块依赖锁模式沿用原规则。
 
 内核生命周期由 application 或显式 `initialize()` / `auto_init.start()` 持有。CLI 的 `run_application` 在内核尚未尝试启动时调用 `initialize()`，按 Logger、Computer、ComlinkBus、ResourceCleaner、ModuleManager 的顺序登记全局服务，再执行 `auto_init.start()`；已启动内核由它复用。模块管理器不依赖这条内核组装路径。AutoInit 的 `status` 按 `idle` → `starting` → `running` → `stopping` → `stopped` 转移，并暴露同名布尔属性供状态判断复用，`transition_to()` 拒绝其他转移；`auto_init.started` 表示曾尝试启动，`auto_init.running` 表示全部服务已经就绪，`auto_init.active` 表示仍有待清理的注册服务。`start()` 串行化并发启动检查，返回 `True` 表示本次完成启动、`False` 表示复用已运行服务；负责首次服务启动的调用在失败或取消时清理已登记服务后传播错误，取消等待启动锁的其他调用不会取消实际启动。
 
@@ -145,7 +159,7 @@ CLI 的 `entrypoint.run` 只解析和分发命令，所有命令适配器直接�
 
 [ModuleRuntime](../../src/alira/kernel/module/runtime/lifecycle.py)统一拥有发现、实例注册、运行依赖图和生命周期状态。发现阶段先校验声明再导入并构造实例；加载阶段消费校验后的运行依赖图，不负责安装 Python 依赖。TopologicalSorter 决定可启动节点；为当前依赖已满足的模块节点创建并发任务，有依赖关系的模块须等所有前置模块成功加入 `loaded`。
 
-`startup()` 的普通异常立即日志化。失败模块清理部分资源，只跳过后继依赖方，其他分支继续；失败不自动使 CLI 退出。导入依赖错误会补充同步提示，但模块入口导入错误发生在 runtime 之外。`ModuleManager.load()` 在模块管理操作锁内执行，hook 不应重新进入需要该模块管理操作锁的管理方法。
+`startup()` 的普通异常立即日志化。失败模块清理部分资源，只跳过后继依赖方，其他分支继续；失败不自动使 CLI 退出。导入依赖错误会补充同步提示，但模块入口导入错误发生在 runtime 之外。`ModuleManager._start_modules()` 在模块管理操作锁内执行，hook 不应重新进入需要该模块管理操作锁的管理方法。
 
 启动顺序在启动任务开始时记录。退出按逆序逐个调用 `shutdown()`；由于依赖方仅在前置方成功之后启动，逆序满足依赖关闭顺序。失败启动不留待全局 stop 重复清理。单个模块关闭用独立任务和 shield 完成，普通清理失败即时记录；当前没有热加载、单独卸载或失败清理重试。
 

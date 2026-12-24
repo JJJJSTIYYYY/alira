@@ -23,7 +23,7 @@ async def test_startup_only_module_can_be_stopped(module_manager_factory, tmp_pa
     module = StartupOnly("startup_only", "1.0")
     manager = module_manager_factory(tmp_path)
     manager.register(module)
-    await manager.load("startup_only")
+    await manager._start_modules("startup_only")
     assert module.running
     await manager.stop()
     assert not manager.loaded
@@ -64,7 +64,7 @@ async def test_health_override_reports_owned_resource_state(module_manager_facto
     assert (await module.health())["health"] is False
     assert not manager.loaded
     try:
-        await manager.load("example")
+        await manager._start_modules("example")
         assert await module.health() == {"health": True, "message": ""}
         assert manager.loaded == {"example"}
     finally:

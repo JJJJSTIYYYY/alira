@@ -32,9 +32,9 @@ hotreload 可以直接调用内核公开管理接口；无需经过 argparse 或
 | 所需能力 | 当前支持情况 | 依据与限制 |
 | --- | --- | --- |
 | 运行时更新部署文件和 Python 包 | 已支持 | 管理命令不因已有运行模块而拒绝；不刷新运行实例。[管理行为测试](../../tests/kernel/module/test_management.py#L93) |
-| 安装未登记模块及其前置模块 | 已支持 | `add` 读取最新声明并联合求解；普通 `run` 对未登记目标会提示先 add，不会代为登记。[add](../../src/alira/kernel/module/module_manager.py#L654)、[启动预检](../../src/alira/kernel/module/module_manager.py#L980) |
+| 安装未登记模块及其前置模块 | 已支持 | `add` 读取最新声明并联合求解；普通 `run` 对未登记目标会提示先 add，不会代为登记。[add](../../src/alira/kernel/module/module_manager.py#L656)、[启动预检](../../src/alira/kernel/module/module_manager.py#L982) |
 | 新模块增量发现和启动 | 已支持 | `run(..., protect_running=True)` 发现前置模块，跳过已 loaded 模块的 startup。[增量启动测试](../../tests/kernel/module/test_module_manager.py#L421) |
-| 判断已缓存模块的元数据变化 | 已支持 | `module_changed()` 比较 `ModuleMetadata`，不比较源码；不覆盖缓存。[变化检测](../../src/alira/kernel/module/module_manager.py#L301) |
+| 判断已缓存模块的元数据变化 | 已支持 | `module_changed()` 比较 `ModuleMetadata`，不比较源码；不覆盖缓存。[变化检测](../../src/alira/kernel/module/module_manager.py#L303) |
 | 判断部分 Python 依赖声明变化 | 部分支持 | `pypkg_changed()` 使用固定启动版本快照，但不覆盖新模块和完整包计划，见后文。 |
 | 停止、注销并重启指定运行模块 | 未支持 | 只有全局 `stop()`；没有公开的单模块运行实例卸载或同名注册替换。 |
 | TCP 监听和身份协议 | 需在 hotreload 实现 | 可使用标准库 asyncio，无需修改模块发现流程；现有 hotreload 入口尚为空。 |
@@ -46,7 +46,7 @@ hotreload 可以直接调用内核公开管理接口；无需经过 argparse 或
 
 ### 部署移除与运行停止相互独立
 
-[`remove`](../../src/alira/kernel/module/module_manager.py#L821)移除模块安装声明，并按选项移除独占 Python 包或源码。它不调用运行模块的 `shutdown`，不从 `loaded` 删除名称，也不从运行注册中删除实例。`uninstall` 是 `remove(purge=True)` 的封装，同样不具备运行实例卸载语义。
+[`remove`](../../src/alira/kernel/module/module_manager.py#L823)移除模块安装声明，并按选项移除独占 Python 包或源码。它不调用运行模块的 `shutdown`，不从 `loaded` 删除名称，也不从运行注册中删除实例。`uninstall` 是 `remove(purge=True)` 的封装，同样不具备运行实例卸载语义。
 
 例如 `demo` 已启动时，即使成功执行：
 
@@ -62,7 +62,7 @@ await manager.run("demo", protect_running=True, no_sync=True)
 
 ### 全局 stop 与直接调用 shutdown 均不能补足
 
-[`manager.stop()`](../../src/alira/kernel/module/module_manager.py#L1359)没有名称参数，会关闭全部运行模块，包含 hotreload 自身。[运行调度器](../../src/alira/kernel/module/runtime/lifecycle.py#L391)将 `_closed` 置为真，此后即使开启 `protect_running`，load 仍报 `Modules cannot be loaded after application stop`。它是 application 退出的一部分，不能用作局部重载步骤。
+[`manager.stop()`](../../src/alira/kernel/module/module_manager.py#L1365)没有名称参数，会关闭全部运行模块，包含 hotreload 自身。[运行调度器](../../src/alira/kernel/module/runtime/lifecycle.py#L391)将 `_closed` 置为真，此后即使开启 `protect_running`，模块启动仍报 `Modules cannot be loaded after application stop`。它是 application 退出的一部分，不能用作局部重载步骤。
 
 直接执行 `await manager.modules["demo"].shutdown()` 也不等价：管理器仍认为 `demo` 已 loaded，增量启动仍会跳过它，最终全局 stop 还会再次调用 shutdown。清理失败时，运行状态也无法由这种调用可靠维护。
 
@@ -94,7 +94,7 @@ await manager.run("demo", protect_running=True, no_sync=True)
 
 ## pypkg_changed 不能独自承担兼容性准入
 
-[`pypkg_changed()`](../../src/alira/kernel/module/module_manager.py#L314)的实际含义是：在**已缓存且 requirements 列表发生变化的模块**中，是否存在不能由固定启动版本快照确认满足的新直接依赖要求。
+[`pypkg_changed()`](../../src/alira/kernel/module/module_manager.py#L316)的实际含义是：在**已缓存且 requirements 列表发生变化的模块**中，是否存在不能由固定启动版本快照确认满足的新直接依赖要求。
 
 启动版本快照来自首次 `manager.start()` 或首次发现前读取的实际安装发行包版本，后续 add、sync 和依赖锁变化不会覆盖它。CLI 先启动内核再执行模块预检，所以这个快照还可能早于冷启动自动补装依赖；它不等于“所有成功导入的 Python 模块版本”。[快照实现](../../src/alira/kernel/module/module_manager.py#L215)与[固定快照测试](../../tests/kernel/module/test_change_detection.py#L142)确认了这一契约。
 
@@ -157,7 +157,7 @@ if not manager.pypkg_changed():
 
 ## 请求不能在生命周期钩子中重入管理器
 
-[`manager.load`](../../src/alira/kernel/module/module_manager.py#L1263)持有模块管理操作锁，并一直等待所有 startup 完成。hotreload 在自己的 startup 中直接等待 `manager.add/remove/run/stop`，会等待同一把锁，导致无法完成启动。
+[`manager._start_modules`](../../src/alira/kernel/module/module_manager.py#L1269)持有模块管理操作锁，并一直等待所有 startup 完成。hotreload 在自己的 startup 中直接等待 `manager.add/remove/run/stop`，会等待同一把锁，导致无法完成启动。
 
 建议的执行关系如下；这是后续实现约束：
 

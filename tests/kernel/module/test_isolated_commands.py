@@ -734,13 +734,15 @@ def test_installed_cli_init_creates_a_deployable_module(installation):
     app.run("add", directory)
     app.python_run(
         "import asyncio\n"
-        "from alira.kernel.module import module_manager\n"
+        "from alira.kernel import auto_init, module_manager\n"
+        "from alira.kernel.initialize import initialize\n"
         "async def verify():\n"
-        "    await module_manager.start()\n"
-        "    await module_manager.load('sample_module')\n"
+        "    initialize()\n"
+        "    await auto_init.start()\n"
+        "    await module_manager.run('sample_module', no_sync=True)\n"
         "    assert module_manager.loaded == {'sample_module'}\n"
         "    assert (await module_manager.check_health())['sample_module']['health'] is False\n"
-        "    await module_manager.stop()\n"
+        "    await auto_init.stop()\n"
         "    assert not module_manager.loaded\n"
         "asyncio.run(verify())\n"
     )

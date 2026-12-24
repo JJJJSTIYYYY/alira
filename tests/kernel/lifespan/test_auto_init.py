@@ -404,7 +404,7 @@ async def test_module_manager_uses_the_registry_lifecycle(
     registry.register(manager)
     await registry.start()
     assert not manager.loaded
-    await manager.load("example")
+    await manager._start_modules("example")
     assert manager.loaded == {"example"}
     await registry.stop()
     assert not manager.loaded
@@ -431,7 +431,7 @@ async def test_stopping_core_follows_failed_module_cleanup(
     registry.register(service("core", calls))
     await registry.start()
     try:
-        await manager.load("broken")
+        await manager._start_modules("broken")
         assert calls == ["start:core", "module:start", "module:stop"]
     finally:
         await registry.stop()

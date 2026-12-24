@@ -204,7 +204,7 @@ async def test_load_and_health_accept_registered_module_aliases(
     module.shutdown = AsyncMock()
     module.health = AsyncMock(return_value={"health": True, "message": "ready"})
     manager.register(module)
-    await manager.load("reload")
+    await manager._start_modules("reload")
     assert manager.loaded == {"hotreload"}
     assert await manager.check_health("reload") == {
         "hotreload": {"health": True, "message": "ready"}

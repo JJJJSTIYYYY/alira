@@ -137,13 +137,13 @@ async def test_cli_keeps_prerequisites_and_independent_modules_running_after_fai
     manager, calls, _ = application
     failed = asyncio.Event()
     loaded = asyncio.Event()
-    load = manager.load
+    load = manager._start_modules
 
     async def load_modules(*names, **options):
         await load(*names, **options)
         loaded.set()
 
-    monkeypatch.setattr(manager, "load", load_modules)
+    monkeypatch.setattr(manager, "_start_modules", load_modules)
 
     async def broken_startup():
         calls.append("start:child")
@@ -785,7 +785,7 @@ async def test_list_reads_installed_versions_without_sources_or_dependency_check
     ledger.lockfile.write_text("broken dependency lock")
     before = ledger.snapshot()
     bind_cli_manager(manager)
-    for method in ("start", "stop", "load", "check_health"):
+    for method in ("start", "stop", "_start_modules", "check_health"):
         monkeypatch.setattr(
             manager, method, AsyncMock(side_effect=AssertionError("Lifecycle invoked"))
         )

@@ -142,7 +142,7 @@ async def test_runtime_management_installs_latest_declarations_without_refreshin
         name: module_metadata_manager.read(sources / name) for name in ("base", "demo")
     }
     await manager.add("demo")
-    await manager.load("demo")
+    await manager._start_modules("demo")
     try:
         assert base.running and demo.running
         assert installed(site) == {"leaf-pkg": "1.0", "shared-pkg": "1.0"}
@@ -222,7 +222,7 @@ async def test_shared_transitive_packages_resolve_once_and_uninstall_at_last_ref
     left = add_module(manager, packages, "left", "Left_Pkg>=1\nleft-pkg>=1")
     right = add_module(manager, packages, "right", "right-pkg>=1")
     await manager.add("left", "right")
-    await manager.load()
+    await manager._start_modules()
     assert left.running and right.running
     # A separate solve of left would choose shared 2.0; joint solving must find 1.0.
     assert installed(site) == {
@@ -273,7 +273,7 @@ async def test_inline_extras_markers_and_reference_counts(
     )
     add_module(manager, packages, "leaf", "leaf-pkg")
     await manager.add("extra", "leaf")
-    await manager.load()
+    await manager._start_modules()
     assert installed(site) == {"extra-pkg": "1.0", "leaf-pkg": "1.0"}
     assert manager.dependencies["leaf-pkg"].ref_count == 2
     await manager.stop()
@@ -301,7 +301,7 @@ async def test_kernel_packages_are_pinned_and_never_removed(
     manager = module_manager_factory(root)
     add_module(manager, packages, "a", "left-pkg")
     await manager.add("a")
-    await manager.load()
+    await manager._start_modules()
     assert "shared-pkg" not in manager.dependencies
     await manager.stop()
     add_module(manager, packages, "incompatible", "shared-pkg==2.0")
@@ -401,7 +401,7 @@ async def test_failed_startup_preserves_deployment_until_explicit_removal(
 
     module.startup = fail
     await manager.add("broken")
-    await manager.load()
+    await manager._start_modules()
     assert "business startup failed" in capsys.readouterr().err
     assert installed(site) == {"left-pkg": "1.0", "shared-pkg": "2.0"}
     await manager.stop()
@@ -424,7 +424,7 @@ async def test_discovery_and_unselected_modules_never_install_packages(
     assert not selected.running and not inactive.running
     await manager.add("selected")
     assert manager.list() == {"selected": "1.0"}
-    await manager.load("selected")
+    await manager._start_modules("selected")
     assert selected.running and not inactive.running
     assert installed(site) == {"left-pkg": "1.0", "shared-pkg": "2.0"}
     await manager.stop()
@@ -458,7 +458,7 @@ async def test_real_resolver_upgrades_managed_packages_after_restart(
     )
     await second.add("a")
     assert installed(site) == {"shared-pkg": "2.0"}
-    await second.load("a")
+    await second._start_modules("a")
     assert second.loaded == {"a"}
     await second.stop()
     await second.remove("a")

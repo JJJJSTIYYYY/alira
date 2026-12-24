@@ -127,7 +127,7 @@ async def test_builtin_discovery_load_health_and_kernel_shutdown(
         assert store._state is None
         # Package deployment is covered by kernel tests; use the dependencies
         # already installed for the database integration suite.
-        await manager.load("database", verify_dependencies=False)
+        await manager.run("database", no_sync=True)
         assert manager.loaded == {"database"}
         assert manager.modules["database"]._runtime._store is store
         assert store.is_running
@@ -163,7 +163,7 @@ async def test_failed_startup_cleans_partial_store_and_reports_unhealthy(
     module = DatabaseModule("database", "1")
     manager.register(module)
     try:
-        await manager.load("database", verify_dependencies=False)
+        await manager.run("database", no_sync=True)
         assert not manager.loaded
         assert module._runtime is None
         assert not (await module.health())["health"]
@@ -189,7 +189,7 @@ async def test_loading_agent_starts_database_before_generation_requests(
     comlink_test_sources(Path(__file__).resolve().parent, "caller")
     core_lifecycle.register(manager)
     async with kernel_lifecycle():
-        await manager.load("agent", verify_dependencies=False)
+        await manager.run("agent", no_sync=True)
         assert manager.loaded == {"agent", "database"}
         assert store.is_running
         user = (

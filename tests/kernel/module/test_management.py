@@ -100,7 +100,7 @@ async def test_management_updates_deployment_without_changing_running_modules(
     module.startup = AsyncMock(return_value=None)
     module.shutdown = AsyncMock()
     managed.register(module)
-    await managed.load("demo", verify_dependencies=False)
+    await managed._start_modules("demo", verify_dependencies=False)
     snapshot = managed._dependencies.ledger.snapshot()
     monkeypatch.setattr("send2trash.send2trash", shutil.rmtree)
     try:
@@ -301,7 +301,7 @@ async def test_migration_reuses_old_artifacts_without_resolving(
     module.startup = AsyncMock(return_value=None)
     module.shutdown = AsyncMock()
     manager.register(module)
-    await manager.load("demo", verify_dependencies=False)
+    await manager._start_modules("demo", verify_dependencies=False)
     try:
         await manager.migrate()
         assert manager.deployments == {"demo"}

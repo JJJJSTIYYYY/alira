@@ -96,7 +96,7 @@ class ModuleRuntime:
         loaded: Names whose startup succeeded and are not yet closed.
 
     ModuleManager serializes operations and prepares Python dependencies. Discovery
-    validates module declarations before imports; load consumes the validated graph.
+    validates module declarations before imports; start consumes the validated graph.
     Construction performs no discovery, imports or lifecycle hooks.
     """
 
@@ -242,7 +242,7 @@ class ModuleRuntime:
         """Whether module startup or running resources still need their shutdown hook."""
         return bool(self._shutdown_order)
 
-    async def load(
+    async def start(
         self,
         graph: dict[str, set[str]],
         module_args: Mapping[str, Sequence[str]],

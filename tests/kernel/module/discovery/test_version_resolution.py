@@ -44,7 +44,7 @@ async def test_version_requirements_resolve_to_plain_module_names(
     )
     assert list(catalog.select(["web"])) == ["agent", "web"]
     assert manager._runtime.graph(["web"]) == {"web": {"agent"}, "agent": set()}
-    await manager.load("web")
+    await manager._start_modules("web")
     assert manager.loaded == {"agent", "web"}
     await manager.stop()
 
@@ -67,7 +67,7 @@ async def test_conflicting_consumers_fail_before_any_hook_or_environment_change(
     install = AsyncMock(side_effect=AssertionError("unexpected installation"))
     monkeypatch.setattr(manager._dependencies, "install", install)
     with pytest.raises(DependencyError, match="version conflict"):
-        await manager.load("web", "other")
+        await manager._start_modules("web", "other")
     install.assert_not_awaited()
     for module in manager.modules.values():
         module.startup.assert_not_awaited()
@@ -87,7 +87,7 @@ async def test_kernel_requirement_is_checked_during_resolution(
     with pytest.raises(DependencyError, match="requires kernel"):
         catalog.select(["web"])
     with pytest.raises(DependencyError, match="requires kernel"):
-        await manager.load("web")
+        await manager._start_modules("web")
     manager.modules["web"].startup.assert_not_awaited()
 
 
@@ -106,7 +106,7 @@ async def test_versioned_cycles_terminate_before_startup(
     with pytest.raises(DependencyError, match="cycle"):
         catalog.select(["web"])
     with pytest.raises(DependencyError, match="cycle"):
-        await asyncio.wait_for(manager.load("web"), 1)
+        await asyncio.wait_for(manager._start_modules("web"), 1)
     for module in manager.modules.values():
         module.startup.assert_not_awaited()
 
@@ -127,7 +127,7 @@ async def test_invalid_constraint_syntax_is_rejected(
     with pytest.raises(DependencyError, match="Invalid module requirement"):
         catalog.select(["web"])
     with pytest.raises(DependencyError, match="Invalid module requirement"):
-        await manager.load("web")
+        await manager._start_modules("web")
 
 
 async def test_added_consumer_must_also_satisfy_retained_deployment_constraints(

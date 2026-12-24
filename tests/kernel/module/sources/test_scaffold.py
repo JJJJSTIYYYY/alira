@@ -89,7 +89,7 @@ async def test_scaffold_startup_accepts_arguments(
     manager, capsys
 ):
     await manager.init(manager.modules_dir / "demo")
-    await manager.load(
+    await manager._start_modules(
         "demo",
         module_args={"demo": ["describe"]},
         module_kwargs={"demo": {"mode": "serve", "verbose": True}},

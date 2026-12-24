@@ -105,7 +105,7 @@ async def test_modules_without_requirements_skip_environment_verification(
             method,
             Mock(side_effect=AssertionError("Unnecessary dependency verification")),
         )
-    await manager.load("minimal")
+    await manager._start_modules("minimal")
     assert manager.loaded == {"minimal"}
     module.startup.assert_awaited_once()
     await manager.stop()
@@ -196,7 +196,7 @@ async def test_load_selected_closure_and_close_in_reverse_order(manager):
         ("a", []),
     ]:
         manager.register(Service(name, calls, required_modules=dependencies))
-    await manager.load("c")
+    await manager._start_modules("c")
     assert calls == ["start:a", "start:b", "start:c"]
     await manager.stop()
     assert calls == ["start:a", "start:b", "start:c", "stop:c", "stop:b", "stop:a"]
@@ -215,7 +215,7 @@ async def test_independent_startups_are_parallel(manager):
 
         module.startup.side_effect = startup
         manager.register(module)
-    await asyncio.wait_for(manager.load(), 2)
+    await asyncio.wait_for(manager._start_modules(), 2)
     assert manager.loaded == {"a", "b"}
     await manager.stop()
 
@@ -232,7 +232,7 @@ async def test_dependent_starts_as_soon_as_its_prerequisite_is_ready(manager):
     child.startup.side_effect = child_started.set
     for module in (slow, fast, child):
         manager.register(module)
-    await asyncio.wait_for(manager.load(), 2)
+    await asyncio.wait_for(manager._start_modules(), 2)
     await manager.stop()
 
 
@@ -246,7 +246,7 @@ async def test_invalid_graph_fails_before_install(
     install = AsyncMock()
     monkeypatch.setattr(deployment_module, "run_uv", install)
     with pytest.raises(ModuleLoadError, match=message):
-        await manager.load()
+        await manager._start_modules()
     install.assert_not_awaited()
     manager.modules["a"].startup.assert_not_awaited()
     assert not manager.loaded
@@ -256,7 +256,7 @@ async def test_load_rejects_unknown_module_before_startup(manager):
     module = Service("known", [])
     manager.register(module)
     with pytest.raises(ModuleLoadError, match="Unknown module: missing"):
-        await manager.load("missing")
+        await manager._start_modules("missing")
     module.startup.assert_not_awaited()
     assert not manager.loaded
 
@@ -268,7 +268,7 @@ async def test_startup_failure_stops_partial_resources_and_blocks_dependents(man
     child = Service("child", calls, required_modules=["broken"])
     manager.register(broken)
     manager.register(child)
-    await manager.load()
+    await manager._start_modules()
     broken.shutdown.assert_awaited_once()
     child.startup.assert_not_awaited()
     assert not manager.loaded
@@ -290,7 +290,7 @@ async def test_failed_startup_cleans_before_independent_startup_finishes(manager
     independent.startup.side_effect = wait_for_cleanup
     manager.register(broken)
     manager.register(independent)
-    await asyncio.wait_for(manager.load(), 2)
+    await asyncio.wait_for(manager._start_modules(), 2)
     assert manager.loaded == {"independent"}
     broken.shutdown.assert_awaited_once()
     independent.shutdown.assert_not_awaited()
@@ -327,7 +327,7 @@ async def test_load_reports_shared_dependency_paths_after_all_branches_finish(
         module.startup.side_effect = startup
         manager.register(module)
 
-    await asyncio.wait_for(manager.load("web", "agent", "outer", "web"), 2)
+    await asyncio.wait_for(manager._start_modules("web", "agent", "outer", "web"), 2)
     assert [str(error) for _, error in startup_errors] == (
         [f"{failure} failed"] if failure else []
     )
@@ -377,7 +377,7 @@ async def test_join_waits_for_all_prerequisites_and_skips_after_failure(
         manager.register(module)
     child = Service("child", [], required_modules=["left", "right"])
     manager.register(child)
-    await asyncio.wait_for(manager.load("child"), 2)
+    await asyncio.wait_for(manager._start_modules("child"), 2)
     assert {str(error) for _, error in startup_errors} == set(failed)
     if failed:
         child.startup.assert_not_awaited()
@@ -407,11 +407,11 @@ async def test_load_is_once_per_application(manager, selection, after_stop):
     manager.register(parent)
     manager.register(child)
     manager.register(unrelated)
-    await manager.load("parent")
+    await manager._start_modules("parent")
     if after_stop:
         await manager.stop()
     with pytest.raises(RuntimeError, match="only be loaded once"):
-        await manager.load(selection)
+        await manager._start_modules(selection)
     parent.startup.assert_awaited_once()
     child.startup.assert_not_awaited()
     unrelated.startup.assert_not_awaited()
@@ -476,7 +476,7 @@ async def test_protected_load_serializes_calls_and_retries_failed_modules(manage
     child.startup.side_effect = [RuntimeError("first attempt"), None]
     manager.register(base)
     manager.register(child)
-    await manager.load("child")
+    await manager._start_modules("child")
     assert manager.loaded == {"base"}
     await asyncio.gather(
         manager.run("child", no_sync=True, protect_running=True),
@@ -504,7 +504,7 @@ async def test_protected_startup_cancellation_keeps_running_prerequisites(manage
     child.startup.side_effect = blocked
     manager.register(base)
     manager.register(child)
-    await manager.load("base")
+    await manager._start_modules("base")
     task = asyncio.create_task(manager.run("child", no_sync=True, protect_running=True))
     await asyncio.wait_for(entered.wait(), 2)
     task.cancel()
@@ -548,7 +548,7 @@ async def test_load_reports_results_even_when_failed_startup_cleanup_fails(
     healthy = Service("healthy", [])
     manager.register(broken)
     manager.register(healthy)
-    await manager.load()
+    await manager._start_modules()
     assert [(message, str(error)) for message, error in startup_errors] == [
         ("[module:broken] startup failed", "startup"),
         ("[module:broken] shutdown failed", "cleanup"),
@@ -601,7 +601,7 @@ async def test_startup_errors_are_logged_before_other_prerequisites_finish(
         module.startup.side_effect = startup
         manager.register(module)
 
-    await asyncio.wait_for(manager.load("child", "second", "other"), 2)
+    await asyncio.wait_for(manager._start_modules("child", "second", "other"), 2)
     assert manager.loaded == {"parent", "late", "other"}
     manager.modules["child"].startup.assert_not_awaited()
     for name in manager.loaded:
@@ -624,7 +624,7 @@ async def test_cancellation_cleans_partial_startup(manager):
 
     module.startup.side_effect = startup
     manager.register(module)
-    task = asyncio.create_task(manager.load())
+    task = asyncio.create_task(manager._start_modules())
     await asyncio.wait_for(entered.wait(), 2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -639,7 +639,7 @@ async def test_module_cannot_override_package_operations(manager):
     module.install = AsyncMock(side_effect=AssertionError("module install called"))
     module.uninstall = AsyncMock(side_effect=AssertionError("module uninstall called"))
     manager.register(module)
-    await manager.load()
+    await manager._start_modules()
     await manager.stop()
     module.install.assert_not_awaited()
     module.uninstall.assert_not_awaited()
@@ -648,7 +648,7 @@ async def test_module_cannot_override_package_operations(manager):
 async def test_missing_deployment_is_an_error(manager):
     manager.register(Service("a", [], requirements=["missing-package"]))
     with pytest.raises(DependencyError, match="not deployed"):
-        await manager.load()
+        await manager._start_modules()
 
 
 async def test_shutdown_failure_is_logged_and_remaining_modules_close_once(
@@ -660,7 +660,7 @@ async def test_shutdown_failure_is_logged_and_remaining_modules_close_once(
     child.shutdown.side_effect = RuntimeError("not stopped")
     manager.register(parent)
     manager.register(child)
-    await manager.load()
+    await manager._start_modules()
     await manager.stop()
     assert [(message, str(error)) for message, error in startup_errors] == [
         ("[module:child] shutdown failed", "not stopped")
@@ -697,7 +697,7 @@ async def test_unselected_module_dependencies_do_not_block_loading_or_shutdown(m
         )
     )
     await manager.start()
-    await manager.load("selected")
+    await manager._start_modules("selected")
     assert manager.loaded == {"selected"}
     await manager.stop()
     assert calls == ["start:selected", "stop:selected"]
@@ -711,7 +711,7 @@ async def test_startup_import_error_names_module_dependency_and_repair(
         "No module named 'fastapi'", name="fastapi"
     )
     manager.register(module)
-    await manager.load("plugin")
+    await manager._start_modules("plugin")
     assert len(startup_errors) == 1
     message, error = startup_errors[0]
     assert message == "[module:plugin] startup failed"
@@ -737,7 +737,7 @@ async def test_health_checks_all_registered_modules_without_loading_them(manager
     )
     manager.register(inactive)
     manager.register(active)
-    await manager.load("active")
+    await manager._start_modules("active")
     try:
         assert await manager.check_health() == {
             "inactive": {"health": False, "message": "Not started."},
@@ -812,7 +812,7 @@ async def test_health_cancellation_releases_waiting_application_shutdown(manager
 
     module.health = probe
     manager.register(module)
-    await manager.load("service")
+    await manager._start_modules("service")
     checking = asyncio.create_task(manager.check_health("service"))
     stopping = None
     try:
@@ -854,7 +854,7 @@ async def test_cancellation_waits_for_failed_startup_cleanup_without_repeating_s
     broken.startup.side_effect = startup
     broken.shutdown.side_effect = shutdown
     manager.register(broken)
-    loading = asyncio.create_task(manager.load())
+    loading = asyncio.create_task(manager._start_modules())
     try:
         await asyncio.wait_for(cleanup_started.wait(), 2)
         loading.cancel()
@@ -877,7 +877,7 @@ async def test_cancellation_waits_for_failed_startup_cleanup_without_repeating_s
 async def test_load_groups_converging_dependency_branches(manager, capsys):
     for name, dependencies in [("A", []), ("B", ["A"]), ("C", []), ("D", ["B", "C"])]:
         manager.register(Service(name, [], required_modules=dependencies))
-    await manager.load("D")
+    await manager._start_modules("D")
     assert capsys.readouterr().out.splitlines() == [
         "modules load success: (A -> B, C) -> D"
     ]
@@ -892,7 +892,7 @@ async def test_load_reports_long_dependency_chain_without_recursion(manager, cap
                 name, [], required_modules=names[index - 1 : index] if index else []
             )
         )
-    await manager.load(names[-1])
+    await manager._start_modules(names[-1])
     assert manager.loaded == set(names)
     assert (
         capsys.readouterr().out == "modules load success: " + " -> ".join(names) + "\n"
@@ -912,7 +912,7 @@ async def test_load_reports_shared_subgraph_once(manager, capsys):
         ("E", ["C", "D"]),
     ]:
         manager.register(Service(name, [], required_modules=dependencies))
-    await manager.load("E")
+    await manager._start_modules("E")
     assert capsys.readouterr().out.splitlines() == [
         "modules load success: (B -> C, B -> D) -> E",
         "modules load success: A -> B",
@@ -930,7 +930,7 @@ async def test_load_keeps_repeated_diamonds_compact(manager, capsys, layers):
             manager.register(Service(name, [], required_modules=previous))
         names.extend(current)
         previous = current
-    await manager.load(*previous)
+    await manager._start_modules(*previous)
     output = capsys.readouterr().out
     assert manager.loaded == set(names)
     assert len(output.splitlines()) <= len(names)

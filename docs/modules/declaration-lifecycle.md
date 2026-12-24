@@ -30,7 +30,7 @@ issue: https://example.org/reports/issues
 `alias` 是可选的别名列表，默认为空；每项也必须是合法的模块名，不能等于本模块的 `name`，列表内不能重复。
 同一部署内，别名不能与其他模块的 `name` 或任何模块的别名重名；模块名本身仍保持唯一。
 别名可用于 `run`、`remove`、`uninstall` 等接受模块名的命令，以及接受已注册模块名的
-`load`、`check_health` 接口；`add`、`install` 按规范模块名或来源处理，不解析别名。
+`run`、`check_health` 接口；`add`、`install` 按规范模块名或来源处理，不解析别名。
 `required_modules`、`alira.modules.<name>` 导入路径和事件归属始终使用规范名称 `name`。
 例如把 `hotreload` 的别名设为 `reload` 后，`alira run reload` 与 `alira run hotreload` 启动同一个模块实例。
 `description` 默认是空字符串，作者、邮箱和链接可省略。模块元数据清单中不能出现重复或未定义的字段。
