@@ -55,7 +55,7 @@ def lock(name, requirements, package, version):
     }
 
 
-async def test_module_changed_lists_changed_cached_modules(
+async def test_module_changed_returns_changed_cached_snapshots(
     tmp_path,
     monkeypatch,
     module_manager_factory,
@@ -69,17 +69,25 @@ async def test_module_changed_lists_changed_cached_modules(
     monkeypatch.syspath_prepend(str(tmp_path))
     manager = module_manager_factory(root, package=package)
     manager.discover()
-    assert manager.module_changed() == []
+    assert manager.module_changed() == {}
+    before_first = module_metadata_manager.read(first)
+    before_second = module_metadata_manager.read(second)
 
     (first / "module.yaml").write_text(
         "name: first\nversion: '2'\ndescription: updated\n"
     )
     (second / "module.yaml").write_text("name: second\nversion: '1'\nalias: [other]\n")
-    assert manager.module_changed() == ["first", "second"]
+    changes = manager.module_changed()
+    assert list(changes) == ["first", "second"]
+    assert changes["first"]["before"] is before_first
+    assert changes["second"]["before"] is before_second
+    assert changes["first"]["after"].version == "2"
+    assert changes["first"]["after"].description == "updated"
+    assert changes["second"]["after"].alias == ["other"]
 
     (first / "module.yaml").write_text("name: first\nversion: '1'\n")
     (second / "module.yaml").write_text("name: second\nversion: '1'\n")
-    assert manager.module_changed() == []
+    assert manager.module_changed() == {}
 
 
 async def test_module_changed_propagates_invalid_current_manifest(
@@ -161,6 +169,7 @@ async def test_pypkg_changed_keeps_startup_versions_after_environment_updates(
     if start_first:
         await manager.start()
     manager.discover()
+    assert manager._acquire_pkg("demo-pkg", "first") == 2
     if locked:
         manager._dependencies.ledger.write_lock(
             lock("demo", ["demo-pkg>=2"], "demo-pkg", "2.0")
@@ -168,6 +177,7 @@ async def test_pypkg_changed_keeps_startup_versions_after_environment_updates(
     monkeypatch.setattr(manager._dependencies, "installed", lambda: {"demo-pkg": "2.0"})
     await manager.start()
     manager.discover(names=[], incremental=True)
+    assert manager._release_pkg("demo-pkg", "first") == 1
     (directory / "module.yaml").write_text(
         "name: demo\nversion: '1'\nrequirements: ['demo-pkg>=0.5']\n"
     )
@@ -271,5 +281,5 @@ async def test_pypkg_changed_ignores_unrelated_module_changes(
         "name: demo\nversion: '2'\ndescription: changed\n"
         "requirements: ['demo-pkg>=1']\n"
     )
-    assert manager.module_changed() == ["demo"]
+    assert list(manager.module_changed()) == ["demo"]
     assert manager.pypkg_changed() is False

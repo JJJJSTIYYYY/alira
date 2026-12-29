@@ -70,13 +70,14 @@ class BaseModule(ModuleMetadata):
             None when cleanup has completed.
 
         Raises:
-            Exception: Cleanup failed. The kernel logs the error immediately and
-                continues closing other modules without retrying this hook.
+            Exception: Global shutdown logs the failure and continues. A targeted
+                unload stops at this hook and retains the batch for retry.
 
         Notes:
             Support cleanup of partially initialized state after startup fails or is
-            cancelled. The kernel invokes this hook once for each startup attempt.
-            Shutdown does not uninstall Python dependencies or clear import caches.
+            cancelled. A failed shutdown may be retried after partial cleanup.
+            A completed hook is skipped when retrying the same unload.
+            The manager retires imports only after the entire batch closes.
         """
 
     async def health(self) -> ModuleStatus:

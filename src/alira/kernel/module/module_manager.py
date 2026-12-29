@@ -8,20 +8,23 @@ import json
 import platform
 import sys
 import tomllib
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Self
 
-from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 from alira._version import __version__
 from alira.kernel.module.base_module import BaseModule, ModuleStatus
 from alira.kernel.module.dependencies.deployment import ModuleDependencies
 from alira.kernel.module.dependencies.ledger import DependencyLedger
-from alira.kernel.module.dependencies.requirements import requirements_hash
+from alira.kernel.module.dependencies.requirements import (
+    applicable_requirements,
+    requirements_hash,
+)
 from alira.kernel.module.dependencies.types import (
     DependencyError,
     DependencyInfo,
@@ -29,8 +32,17 @@ from alira.kernel.module.dependencies.types import (
 )
 from alira.kernel.module.discovery.catalog import ModuleCatalog
 from alira.kernel.module.discovery.resolution import parse_module_requirement
-from alira.kernel.module.metadata import module_metadata_manager
-from alira.kernel.module.runtime.lifecycle import ModuleRuntime
+from alira.kernel.module.metadata import (
+    ModuleMetadata,
+    ModuleSpec,
+    module_metadata_manager,
+)
+from alira.kernel.module.runtime.lifecycle import ModuleRuntime, UnloadedModule
+from alira.kernel.module.runtime.packages import (
+    SourceFile,
+    discard_packages,
+    resolve_packages,
+)
 from alira.kernel.module.sources.archive import (
     install_source,
     uninstall_sources,
@@ -38,6 +50,48 @@ from alira.kernel.module.sources.archive import (
 from alira.kernel.module.sources.package import read_package
 from alira.kernel.module.sources.scaffold import initialize_module
 from alira.shared.application import config
+
+
+@dataclass
+class _RuntimePackage:
+    """Keep a startup version (None if absent) and module reference count."""
+
+    version: str | None
+    modules: set[str] = field(default_factory=set)
+    sources: frozenset[SourceFile] = frozenset()
+
+    @property
+    def ref_count(self) -> int:
+        """Count distinct module owners."""
+        return len(self.modules)
+
+
+@dataclass(frozen=True)
+class RuntimePackageInfo:
+    """Owners of a direct or transitive package before and after a cascade."""
+
+    version: str | None
+    modules: frozenset[str]
+    remaining_modules: frozenset[str]
+
+    @property
+    def ref_count(self) -> int:
+        """Number of modules currently referencing this distribution."""
+        return len(self.modules)
+
+    @property
+    def remaining_ref_count(self) -> int:
+        """Projected count if all selected modules are unregistered."""
+        return len(self.remaining_modules)
+
+
+@dataclass(frozen=True)
+class ModuleUnloadPlan:
+    """Explicit canonical targets, additional dependents and full package impact."""
+
+    targets: tuple[str, ...]
+    dependents: frozenset[str]
+    packages: Mapping[str, RuntimePackageInfo]
 
 
 class ModuleManager:
@@ -77,9 +131,14 @@ class ModuleManager:
         root = config.deployment_directory() / "modules"
         self._home = Path(config.ALIRA_HOME)
         self._dependencies = ModuleDependencies(config.deployment_state_directory())
-        self._runtime = ModuleRuntime(root, "alira.modules")
-        self._startup_package_versions: dict[str, str] | None = None
+        self._runtime_packages: dict[str, _RuntimePackage] | None = None
+        self._module_packages: dict[str, set[str]] = {}
+        self._runtime = ModuleRuntime(
+            root, "alira.modules",
+            acquire_packages=self._acquire_module_packages,
+        )
         self._lock = asyncio.Lock()
+        self._owner: asyncio.Task | None = None
         self._initialized = True
 
     @classmethod
@@ -88,6 +147,31 @@ class ModuleManager:
         instance = object.__new__(cls)
         instance.__init__()
         return instance
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[None]:
+        """Serialize related manager operations within this asyncio task.
+
+        The owning task may call other management methods inside the block.
+        Other tasks wait, including child tasks, so never await a lifecycle
+        hook that calls back into the manager. A deployment retains its own
+        ledger transaction. Completed hooks and package changes cannot be undone.
+        """
+        task = asyncio.current_task()
+        if self._owner is task:
+            yield
+            return
+        async with self._lock:
+            self._owner = task
+            try:
+                yield
+            finally:
+                self._owner = None
+
+    def _check_writer(self) -> None:
+        """Synchronous registry mutations cannot wait for a different task."""
+        if self._owner is not None and self._owner is not asyncio.current_task():
+            raise RuntimeError("Another task owns the module management transaction")
 
     @property
     def modules_dir(self) -> Path:
@@ -165,14 +249,24 @@ class ModuleManager:
             module: BaseModule instance whose base constructor completed.
 
         Raises:
-            ModuleLoadError: The instance is invalid or a different instance already
-                owns its name. Registering the identical object again is a no-op.
+            ModuleLoadError: The instance is invalid or another registration or
+                unavailable entry owns its name. Registering it again is a no-op.
+            DependencyError: A Python requirement cannot be evaluated.
+            RuntimeError: Another task owns the transaction. Use
+                async with manager.transaction() to wait before registering.
+
+        Registration records the current Python dependency closure. A later
+        startup rechecks it after dependency preparation. A manual registration
+        with requirements can capture the version baseline before the first
+        start() or discover().
         """
+        self._check_writer()
         self._runtime.register(module)
 
     def discover(
         self, *, names: Collection[str] | None = None, frozen: bool = False,
         incremental: bool = False,
+        preflight: Mapping[str, ModuleMetadata] | None = None,
     ) -> Mapping[str, BaseModule]:
         """Prepare one runtime selection without starting services.
 
@@ -180,26 +274,35 @@ class ModuleManager:
             names: Module names whose transitive prerequisites should also be
                 prepared. None selects all sources. An empty list selects none.
             frozen: Use external source locations from the deployment lock.
-            incremental: Discover additional selections while retaining all existing
-                instances. Used by protected runtime startup; defaults to one discovery.
+            incremental: Read current declarations for new names, retaining registered
+                instances. Used by protected runtime startup.
+            preflight: Check declarations and locations against select() before
+                importing entries. Reimport unregistered sources in this selection
+                so independent imports cannot pin an older implementation.
 
         Returns:
             The live, read-only registry. Subsequent calls reuse the initial
-            selection unless incremental=True. Entries without a lifecycle class
-            appear in unavailable. If start() has not captured installed package
-            versions yet, capture them before the first entry import for
-            pypkg_changed(); later discoveries do not replace this snapshot.
+            selection unless incremental=True or given a preflight. Entries
+            without a lifecycle class appear in unavailable. Capture installed
+            versions before the first entry import for pypkg_changed() unless
+            already captured. Later discoveries do not replace this snapshot.
+            Discovery acquires one reference for each applicable direct or transitive
+            dependency per module, including unavailable entries.
+            Repeated discoveries do not duplicate references; a failed batch
+            acquires none of its pending references.
 
         Raises:
             ModuleLoadError: Invalid manifest, dependency graph or ambiguous entry.
-            DependencyError: Missing lock or conflicting source locations.
+            DependencyError: Missing lock, conflicting sources or invalid requirements.
+            RuntimeError: Another task owns the management transaction.
             Exception: Entry import or module initialization failed.
 
         All selected manifests are checked before importing main.py. The kernel
         constructs each module with the fields from its manifest. Business
         resources are acquired by module startup.
         """
-        if self._runtime.discovered and not incremental:
+        self._check_writer()
+        if self._runtime.discovered and not incremental and preflight is None:
             return self.modules
         if frozen:
             lock = self._dependencies.ledger.read_lock()
@@ -209,24 +312,153 @@ class ModuleManager:
         else:
             locations = self._locations()
         self._capture_package_versions()
-        self._runtime.discover(locations, names, incremental=incremental)
+        self._runtime.discover(locations, names, incremental=incremental, preflight=preflight)
         return self.modules
 
     async def start(self) -> None:
-        """Capture installed package versions on first kernel startup.
+        """Initialize package versions and reference counts on first kernel startup.
 
         This implements LifecycleService.start for application-owned kernel startup;
         it does not discover or start business modules. Use run() to start modules.
-        A prior discovery may already have captured the snapshot. Later starts,
+        A prior discovery or manual registration may have captured it. Later starts,
         dependency installation and lock updates never replace it. No module
-        declarations or Python entries are read here.
+        declarations or Python entries are read here. Captured distributions start
+        with zero references. Discovery and manual registration acquire references.
         """
         self._capture_package_versions()
 
     def _capture_package_versions(self) -> None:
-        """Keep one installed-version baseline before runtime module imports."""
-        if self._startup_package_versions is None:
-            self._startup_package_versions = self._dependencies.installed()
+        """Capture installed versions once, with no runtime references acquired."""
+        if self._runtime_packages is None:
+            self._runtime_packages = {
+                name: _RuntimePackage(version)
+                for name, version in self._dependencies.installed().items()
+            }
+
+    def _acquire_pkg(self, name: str, module: str) -> int:
+        """Record one owner of a distribution and return its distinct owner count.
+
+        Preserve the startup version, including None for packages absent then.
+        Repeated acquisition by the same module has no effect.
+        """
+        packages = self._runtime_packages
+        if packages is None:
+            raise RuntimeError("Call start() or discover() before acquiring packages")
+        name = canonicalize_name(name)
+        package = packages.get(name)
+        if package is None:
+            package = packages[name] = _RuntimePackage(None)
+        package.modules.add(module)
+        return package.ref_count
+
+    def _release_pkg(self, name: str, module: str) -> int:
+        """Release one owner and return the remaining count, keeping the version.
+
+        Unknown packages raise KeyError. Releasing an unowned reference raises
+        ValueError without affecting other owners.
+        """
+        packages = self._runtime_packages
+        if packages is None:
+            raise RuntimeError("Call start() or discover() before releasing packages")
+        package = packages[canonicalize_name(name)]
+        if module not in package.modules:
+            raise ValueError(f"Module {module} has no acquired references to {name}")
+        package.modules.remove(module)
+        return package.ref_count
+
+    def _acquire_module_packages(self, modules: Collection[ModuleMetadata]) -> None:
+        """Prepare the whole batch before publishing any references.
+
+        Reconcile unstarted registrations with the installed graph. Acquire
+        all new owners before releasing stale claims so ownership transfers
+        within a batch never temporarily drop a shared import.
+        """
+        batch = resolve_packages(modules, directory=self.modules_dir)
+        if any(batch.values()):
+            self._capture_package_versions()
+        obsolete = {}
+        for module, packages in batch.items():
+            owned = self._module_packages.get(module)
+            if owned and (retired := owned - packages.keys()):
+                obsolete[module] = retired
+            for name, sources in packages.items():
+                self._acquire_pkg(name, module)
+                assert self._runtime_packages is not None
+                package = self._runtime_packages[name]
+                if sources and package.sources != sources:
+                    package.sources = package.sources | sources if package.sources else sources
+            self._module_packages[module] = set(packages)
+        if obsolete:
+            self._release_claims(obsolete)
+
+    def _release_module_packages(self, modules: Collection[str]) -> None:
+        """Release the registration snapshot regardless of later deployment changes."""
+        self._release_claims({module: self._module_packages.pop(module) for module in modules})
+
+    def _release_claims(self, claims: Mapping[str, set[str]]) -> None:
+        """Retire only the last owner's recorded imports, even after a disk change."""
+        released = {}
+        for module, packages in claims.items():
+            for name in packages:
+                if self._release_pkg(name, module) == 0:
+                    assert self._runtime_packages is not None
+                    package = self._runtime_packages[name]
+                    released[name] = package.sources
+                    package.sources = frozenset()
+        if released:
+            discard_packages(released, directory=self.modules_dir)
+
+    def preview_unload(self, *names: str) -> ModuleUnloadPlan:
+        """Preview the entire cascade without reading disk or invoking hooks.
+
+        targets contains the distinct explicit names after alias resolution.
+        dependents contains all additional direct and indirect running dependents,
+        including successfully closed registrations from an interrupted attempt.
+        Packages include transitive dependencies. Their version is the startup
+        baseline (None if missing), independent of the current installation.
+
+        Raises:
+            ModuleLoadError: The selection is empty or a name is unknown.
+            RuntimeError: Global stop has begun.
+        """
+        targets, dependents = self._runtime.unload_selection(names)
+        packages = {}
+        selected = frozenset((*targets, *dependents))
+        for name in selected:
+            for package in self._module_packages[name]:
+                if package in packages:
+                    continue
+                assert self._runtime_packages is not None
+                state = self._runtime_packages[package]
+                owners = frozenset(state.modules)
+                packages[package] = RuntimePackageInfo(
+                    state.version, owners, owners - selected,
+                )
+        return ModuleUnloadPlan(targets, frozenset(dependents), MappingProxyType(packages))
+
+    async def unload(self, *names: str) -> dict[str, UnloadedModule]:
+        """Close targets and their running dependents in reverse startup order.
+
+        Return independent metadata and startup arguments keyed by canonical
+        name. Explicit names come first, then dependents in startup order.
+        Only after all hooks succeed are registrations and package claims
+        released, module imports discarded and exclusive package imports retired
+        best effort. Deployment records, installed packages and sources remain.
+        Use run(..., protect_running=True) to restart selected modules.
+
+        Raises:
+            ModuleLoadError: Empty or unknown selection, or shutdown failed.
+            RuntimeError: Global stop has begun.
+            asyncio.CancelledError: Cancellation waits for the current shutdown.
+
+        On failure or cancellation all registrations and claims remain. Retrying
+        the same targets skips completed hooks and still returns their snapshots.
+        """
+        async with self.transaction():
+            targets, dependents = self._runtime.unload_selection(names)
+            removed = await self._runtime.unload((*targets, *dependents))
+            self._release_module_packages(removed)
+            return removed
 
     async def check_health(self, *names: str) -> dict[str, ModuleStatus]:
         """Collect health reports from selected registered modules.
@@ -260,8 +492,8 @@ class ModuleManager:
             statuses = await module_manager.check_health("web")
             print(statuses["web"]["health"])
         """
-        async with self._lock:
-            aliases = self._registered_aliases()
+        async with self.transaction():
+            aliases = self._runtime.aliases
             selected = dict.fromkeys(
                 aliases.get(name, name)
                 for name in (names or self._runtime.modules)
@@ -300,18 +532,21 @@ class ModuleManager:
         records = self._dependencies.ledger.read()["modules"]
         return {name: record["version"] for name, record in sorted(records.items())}
 
-    def module_changed(self) -> list[str]:
-        """Return sorted module names whose current metadata differs from the cache.
+    def module_changed(self) -> dict[str, dict[str, ModuleSpec]]:
+        """Forward the metadata manager's before/after mapping of changed modules.
 
-        Compares every cached module declaration with the current module.yaml.
-        Does not refresh the metadata cache, import entries or change running
-        modules. Returns an empty list when no cached module changed.
+        Returns:
+            A mapping sorted by cached module name, with "before" holding the
+            cached ModuleSpec and "after" holding the current disk ModuleSpec.
+            A renamed declaration remains keyed by its cached name. An empty dict
+            means no cached module changed. Does not refresh the metadata cache,
+            import entries or change running modules.
 
         Raises:
             DependencyError: A cached module's current module.yaml is missing,
                 unreadable or invalid.
         """
-        return sorted({cached.name for cached, _ in module_metadata_manager.changes()})
+        return module_metadata_manager.changes()
 
     def pypkg_changed(self) -> bool:
         """Report changed Python requirements needing dependency preparation.
@@ -319,7 +554,7 @@ class ModuleManager:
         Returns:
             True when a cached module's requirements list changed and at least one
             applicable new requirement is not satisfied by the Python distribution
-            version installed at the first start() or discover(). Also returns True
+            version in the fixed startup snapshot. Also returns True
             for newly requested extras or direct URLs, whose compatibility cannot
             be established from versions alone. Unchanged requirements, compatible
             version changes and requirements with false markers return False.
@@ -327,8 +562,7 @@ class ModuleManager:
         Raises:
             DependencyError: A cached module's current module.yaml is missing,
                 unreadable or invalid.
-            RuntimeError: Requirements changed before start() or discover()
-                captured the installed-version baseline.
+            RuntimeError: Requirements changed before the version snapshot exists.
 
         Notes:
             Reads only module declarations and the fixed version snapshot; never
@@ -338,45 +572,41 @@ class ModuleManager:
             unchanged extras/URLs and removal of extras do not alone trigger True.
         """
         changed_requirements = [
-            (cached.requirements, current.requirements)
-            for cached, current in module_metadata_manager.changes()
-            if current.requirements != cached.requirements
+            (change["before"].requirements, change["after"].requirements)
+            for change in module_metadata_manager.changes().values()
+            if change["after"].requirements != change["before"].requirements
         ]
         if not changed_requirements:
             return False
-        versions = self._startup_package_versions
-        if versions is None:
+        packages = self._runtime_packages
+        if packages is None:
             raise RuntimeError(
                 "Call start() or discover() before checking Python dependency changes"
             )
         return any(
-            not self._requirements_compatible(cached, current, versions)
+            not self._requirements_compatible(cached, current, packages)
             for cached, current in changed_requirements
         )
 
     @staticmethod
     def _requirements_compatible(
-        cached: Sequence[str], current: Sequence[str], versions: Mapping[str, str]
+        cached: Sequence[str], current: Sequence[str],
+        packages: Mapping[str, _RuntimePackage],
     ) -> bool:
         """Check versions and identify new source/extra requirements without resolving."""
         declared: dict[str, tuple[set[str], set[str | None]]] = {}
-        for value in cached:
-            requirement = Requirement(value)
-            if requirement.marker is not None and not requirement.marker.evaluate():
-                continue
+        for requirement in applicable_requirements(cached):
             extras, urls = declared.setdefault(
                 canonicalize_name(requirement.name), (set(), set())
             )
             extras.update(canonicalize_name(extra) for extra in requirement.extras)
             urls.add(requirement.url)
-        for value in current:
-            requirement = Requirement(value)
-            if requirement.marker is not None and not requirement.marker.evaluate():
-                continue
+        for requirement in applicable_requirements(current):
             name = canonicalize_name(requirement.name)
-            version = versions.get(name)
-            if version is None or not requirement.specifier.contains(
-                version, prereleases=True
+            package = packages.get(name)
+            if (
+                package is None or package.version is None
+                or not requirement.specifier.contains(package.version, prereleases=True)
             ):
                 return False
             previous = declared.get(name)
@@ -435,6 +665,29 @@ class ModuleManager:
         """Inspect registered locations through the common static graph resolver."""
         return ModuleCatalog(self.modules_dir, self._locations(records))
 
+    def select(
+        self, *names: str, refresh: Collection[str] = (), exclude: Collection[str] = (),
+    ) -> dict[str, ModuleMetadata]:
+        """Inspect a prospective runtime closure in prerequisite-first order.
+
+        Use canonical names. Registered declarations satisfy dependencies
+        except for names in refresh, which are checked against current sources.
+        Omit excluded names and any targets depending on them. Only prerequisites
+        of the remaining targets are returned. Pass the result to run(preflight=...)
+        to reject changes between this preflight and discovery.
+        Does not populate metadata caches, import code or modify deployments.
+        Invalid declarations or conflicts raise DependencyError.
+        """
+        registered = self._runtime.declarations
+        if refresh:
+            replaced = set(refresh)
+            registered = {
+                name: spec for name, spec in registered.items() if name not in replaced
+            }
+        return self._catalog().select(
+            names, registered=registered, use_cache=False, exclude=exclude,
+        )
+
     async def init(self, path: Path | str) -> Path:
         """Create a standalone module repository at a path.
 
@@ -467,7 +720,7 @@ class ModuleManager:
         if not destination.is_absolute():
             destination = Path.cwd() / destination
         directory = destination.parent.resolve() / destination.name
-        async with self._lock:
+        async with self.transaction():
             return initialize_module(directory.parent, directory.name)
 
     @staticmethod
@@ -569,7 +822,7 @@ class ModuleManager:
         lock. ``repair`` restores an interrupted transaction's persisted snapshot
         before resolving. Declared versions must match module.yaml exactly.
         """
-        async with self._lock:
+        async with self.transaction():
             ledger = self._dependencies.ledger
             if check:
                 declaration = ledger.read()
@@ -608,7 +861,7 @@ class ModuleManager:
         File snapshots are restored on errors/cancellation; installed sources and
         partial package changes remain available for an idempotent retry.
         """
-        async with self._lock:
+        async with self.transaction():
             ledger = self._dependencies.ledger
             async with ledger.transaction("sync", repair=repair):
                 try:
@@ -690,7 +943,7 @@ class ModuleManager:
             ]
         if not incoming:
             raise DependencyError("Specify a module name, source or --manifest")
-        async with self._lock:
+        async with self.transaction():
             ledger = self._dependencies.ledger
             async with ledger.transaction("add", repair=repair):
                 declaration = ledger.read()
@@ -842,7 +1095,7 @@ class ModuleManager:
         operation fails is an explicit sync. Purging a repository containing an
         unselected module is rejected before changing state or packages.
         """
-        async with self._lock:
+        async with self.transaction():
             ledger = self._dependencies.ledger
             async with ledger.transaction("remove", repair=repair):
                 declaration = ledger.read()
@@ -1085,7 +1338,7 @@ class ModuleManager:
             tomllib.loads(artifact.decode())
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise DependencyError(f"Cannot read legacy module state: {exc}") from exc
-        async with self._lock:
+        async with self.transaction():
             created_backups = []
             try:
                 async with ledger.transaction("migrate"):
@@ -1142,6 +1395,7 @@ class ModuleManager:
         force_sync: bool = False,
         module_args: Mapping[str, Sequence[str]] | None = None,
         module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
+        preflight: Mapping[str, ModuleMetadata] | None = None,
     ) -> None:
         """Prepare dependencies, discover and start selected modules.
 
@@ -1160,6 +1414,8 @@ class ModuleManager:
             module_kwargs: Keyword arguments keyed by module name. CLI values remain
                 strings, or True for options without values. Startup may return str
                 for output after dependency plans, or None for no output.
+            preflight: Optional select() result. After deployment, reject any
+                changed selection before reimporting its unregistered sources.
 
         Notes:
             This is the shared CLI and runtime startup path. Dependency preflight
@@ -1178,41 +1434,34 @@ class ModuleManager:
             RuntimeError: A repeated unprotected load or any load after stop.
             asyncio.CancelledError: Preparation or startup was cancelled.
         """
-        argument_names = tuple(
-            dict.fromkeys((*(module_args or ()), *(module_kwargs or ())))
-        )
-        resolved = (
-            self._resolve_runtime_names((*names, *argument_names), frozen=frozen)
-            if names else {}
-        )
-        names = tuple(dict.fromkeys(resolved[name] for name in names))
-        module_args = self._resolve_arguments(module_args, resolved)
-        module_kwargs = self._resolve_arguments(module_kwargs, resolved)
-        await self.prepare_run(
-            *names, no_sync=no_sync, locked=locked, frozen=frozen, force_sync=force_sync,
-        )
-        if names:
-            async with self._lock:
+        async with self.transaction():
+            argument_names = tuple(
+                dict.fromkeys((*(module_args or ()), *(module_kwargs or ())))
+            )
+            resolved = (
+                self._resolve_runtime_names((*names, *argument_names), frozen=frozen)
+                if names else {}
+            )
+            names = tuple(dict.fromkeys(resolved[name] for name in names))
+            module_args = self._resolve_arguments(module_args, resolved)
+            module_kwargs = self._resolve_arguments(module_kwargs, resolved)
+            await self.prepare_run(
+                *names, no_sync=no_sync, locked=locked, frozen=frozen, force_sync=force_sync,
+            )
+            if names:
+                pending_registrations = self._runtime.modules.keys() - self._runtime.loaded
                 self.discover(
-                    names=names, frozen=frozen, incremental=protect_running,
+                    names=names, frozen=frozen, incremental=protect_running, preflight=preflight,
                 )
                 unknown = set(names) - self.modules.keys()
                 if unknown:
                     name = min(unknown)
                     raise ModuleLoadError("Unknown or unavailable module", module=name)
-            await self._start_modules(
-                *names, verify_dependencies=False, protect_running=protect_running,
-                module_args=module_args, module_kwargs=module_kwargs,
-                frozen=frozen,
-            )
-
-    def _registered_aliases(self) -> dict[str, str]:
-        """Return alias-to-canonical names for currently registered modules."""
-        return {
-            alias: name
-            for name, module in self._runtime.modules.items()
-            for alias in module.alias
-        }
+                await self._start_modules(
+                    *names, verify_dependencies=False, protect_running=protect_running,
+                    module_args=module_args, module_kwargs=module_kwargs,
+                    frozen=frozen, pending_registrations=pending_registrations,
+                )
 
     def _resolve_aliases(
         self,
@@ -1226,7 +1475,8 @@ class ModuleManager:
             return {}
         return ModuleCatalog(self.modules_dir, locations).resolve_names(
             names,
-            registered=self.modules if include_registered else None,
+            registered=self._runtime.declarations if include_registered else None,
+            use_cache=False,
         )
 
     def _resolve_runtime_names(
@@ -1235,7 +1485,7 @@ class ModuleManager:
         """Resolve registered aliases before reading source locations."""
         if not names:
             return {}
-        aliases = self._registered_aliases()
+        aliases = self._runtime.aliases
         if all(
             name in self._runtime.modules or name in aliases for name in names
         ):
@@ -1272,6 +1522,7 @@ class ModuleManager:
         verify_dependencies: bool = True,
         protect_running: bool = False,
         frozen: bool = False,
+        pending_registrations: set[str] | None = None,
         module_args: Mapping[str, Sequence[str]] | None = None,
         module_kwargs: Mapping[str, Mapping[str, str | bool]] | None = None,
     ) -> None:
@@ -1284,6 +1535,8 @@ class ModuleManager:
             protect_running: Permit incremental discovery and startup; already loaded
                 modules keep their instances and do not execute startup again.
             frozen: Use lock source locations when discovering additional modules.
+            pending_registrations: Unstarted registrations preceding this discovery.
+                Their installed package graph may have changed since registration.
             module_args: Positional string arguments keyed by selected or prerequisite
                 module name. The instance's async startup receives these arguments
                 directly. Omitted modules receive no arguments. Startup may return
@@ -1320,7 +1573,7 @@ class ModuleManager:
             without retries. This method does not start the kernel's other
             lifecycle services on its own.
         """
-        async with self._lock:
+        async with self.transaction():
             if names:
                 argument_names = tuple(
                     dict.fromkeys(
@@ -1333,6 +1586,8 @@ class ModuleManager:
                 names = tuple(dict.fromkeys(resolved[name] for name in names))
                 module_args = self._resolve_arguments(module_args, resolved)
                 module_kwargs = self._resolve_arguments(module_kwargs, resolved)
+            if pending_registrations is None:
+                pending_registrations = self._runtime.modules.keys() - self._runtime.loaded
             if (protect_running or not self._runtime.discovered) and (
                 not self.modules or any(name not in self.modules for name in names)
             ):
@@ -1358,6 +1613,10 @@ class ModuleManager:
                     installed = self._dependencies.installed()
                     for name in sorted(requirements):
                         self._dependencies.verify(name, requirements[name], installed)
+            # Discovery already resolved new registrations against this environment.
+            refresh = pending_registrations.intersection(graph)
+            if refresh:
+                self._acquire_module_packages([self._runtime.modules[name] for name in refresh])
             await self._runtime.start(
                 graph, arguments, keywords, protect_running=protect_running,
             )
@@ -1367,16 +1626,16 @@ class ModuleManager:
 
         Returns:
             None after successful cleanup. The registry, source files, installed Python
-            packages and dependency claims are preserved.
+            packages, deployment claims and runtime package references are preserved.
 
         Raises:
             asyncio.CancelledError: Application shutdown was interrupted.
 
         Notes:
             Ordinary shutdown errors are logged immediately and do not stop cleanup of
-            other modules. There is no single-module unload, reload or cleanup retry.
+            other modules. Use unload() for targeted runtime removal before stop().
         """
-        async with self._lock:
+        async with self.transaction():
             await self._runtime.stop()
 
 

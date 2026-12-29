@@ -2,13 +2,15 @@
 
 import keyword
 import os
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import KW_ONLY, dataclass, field, fields
 from pathlib import Path
 from typing import ClassVar, Self
 
 import yaml
-from packaging.requirements import InvalidRequirement, Requirement
 
+from alira.kernel.module.dependencies.requirements import parse_requirement
 from alira.kernel.module.dependencies.types import DependencyError, ModuleLoadError
 from alira.utils.yaml import UniqueKeySafeLoader
 
@@ -64,13 +66,15 @@ class ModuleMetadataManager:
     """Own complete module metadata shared by the kernel's consumers.
 
     Construction performs no I/O. Cached reads share one ModuleSpec per canonical
-    directory for runtime discovery and source ownership. Uncached reads validate
+    directory for runtime discovery and source ownership. Incremental discovery
+    publishes fresh snapshots for previously unregistered modules. Uncached reads validate
     the current declaration without reading or changing that cache. Sources must
     not contain nested modules. Dependency selection, ordering,
     Python package installation, entry imports and lifecycle are consumer duties.
 
     All normal construction returns the process singleton. Repeated construction
-    preserves its metadata. Use module_metadata_manager in production. Tests
+    preserves its metadata. Targeted unload forgets the selected snapshots.
+    Use module_metadata_manager in production. Tests
     may create an isolated instance through _new_for_tests without replacing it.
     """
 
@@ -173,12 +177,14 @@ class ModuleMetadataManager:
             elif not isinstance(value, str):
                 raise DependencyError(f"{key} must be a string in {path}")
         for requirement in data.get("requirements", ()):
+            if "\n" in requirement or "\r" in requirement:
+                raise DependencyError(
+                    f"Invalid Python requirement in {path}: Expected one requirement per item"
+                )
             try:
-                if "\n" in requirement or "\r" in requirement:
-                    raise InvalidRequirement("Expected one requirement per item")
-                Requirement(requirement)
-            except InvalidRequirement as exc:
-                raise DependencyError(f"Invalid Python requirement in {path}: {exc}") from exc
+                parse_requirement(requirement)
+            except DependencyError as exc:
+                raise DependencyError(f"{path}: {exc}") from exc
         aliases = set()
         for alias in data.get("alias", ()):
             validate_module_name(alias)
@@ -194,6 +200,31 @@ class ModuleMetadataManager:
         if use_cache:
             self._modules[prefix] = spec
         return spec
+
+    def _stage(self, specs: Iterable[ModuleSpec]) -> None:
+        """Make this batch's declarations visible to decorators before entry imports."""
+        for spec in specs:
+            self._modules[os.path.normcase(str(spec.directory)) + os.sep] = spec
+
+    def _discard(self, spec: ModuleSpec) -> None:
+        """Forget only the runtime's own snapshot, even if its source is gone."""
+        prefix = os.path.normcase(str(spec.directory)) + os.sep
+        if self._modules.get(prefix) is spec:
+            del self._modules[prefix]
+
+    @contextmanager
+    def discovery(self) -> Iterator[None]:
+        """Roll back snapshots acquired during one synchronous discovery batch.
+
+        Entry decorators resolve ownership via find() during import, so snapshots
+        must already be visible while constructing the batch.
+        """
+        previous = self._modules.copy()
+        try:
+            yield
+        except BaseException:
+            self._modules = previous
+            raise
 
     def has_changes(self, directory: Path | str) -> bool:
         """Compare the current disk declaration with its cached metadata snapshot.
@@ -237,22 +268,27 @@ class ModuleMetadataManager:
             for item in fields(ModuleMetadata)
         )
 
-    def changes(self) -> list[tuple[ModuleSpec, ModuleSpec]]:
-        """Return cached/current pairs for modules whose declaration changed.
+    def changes(self) -> dict[str, dict[str, ModuleSpec]]:
+        """Return before/after snapshots keyed by cached names of changed modules.
 
         Reads every cached module declaration from disk without replacing or
-        mutating its cached snapshot. Pairs are sorted by the cached module name.
+        mutating its cached snapshot.
+
+        Returns:
+            A mapping sorted by cached module name, including when a declaration
+            is renamed. Each value contains "before" (the cached ModuleSpec) and
+            "after" (the current disk ModuleSpec). No changes returns an empty dict.
 
         Raises:
             DependencyError: A cached module's current module.yaml is missing,
                 unreadable or invalid, as described by read().
         """
-        changed = []
+        changed = {}
         for cached in self._modules.values():
             current = self.read(cached.directory, use_cache=False)
             if self._differs(current, cached):
-                changed.append((cached, current))
-        return sorted(changed, key=lambda pair: pair[0].name)
+                changed[cached.name] = {"before": cached, "after": current}
+        return dict(sorted(changed.items()))
 
     def find(self, source: Path | str) -> ModuleSpec:
         """Return the metadata owning a source filename without loading a module.
@@ -265,7 +301,7 @@ class ModuleMetadataManager:
         Raises:
             ModuleLoadError: No ancestor manifest exists or metadata is invalid.
 
-        Registration and lifecycle never change this manager's metadata. Missing
+        Targeted unload invalidates only the selected source snapshots. Missing
         or invalid manifests are not cached and may be supplied before retrying.
         """
         filename = os.path.normcase(os.path.abspath(source))

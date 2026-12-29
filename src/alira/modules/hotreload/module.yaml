@@ -1,0 +1,12 @@
+name: "hotreload"
+version: "0.1.0"
+description: "In-process module unload, reload and dependent recovery"
+alias:
+- "reload"
+required_modules: []
+required_kernel: ">=3.0.0"
+requirements: []
+author: ""
+email: ""
+repository: ""
+issue: ""

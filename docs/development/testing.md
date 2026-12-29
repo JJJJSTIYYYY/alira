@@ -39,7 +39,9 @@ uv pip install --python .venv/bin/python setuptools 'pydantic>=2,<3'
 
 独立 CLI 测试在临时环境离线安装本地 wheel，内核依赖的锁定版本需已在 uv 缓存中。
 
-模块通信测试无需创建 `ModuleManager` 来登记源码归属。临时源码测试直接在模块目录写入有效的 `module.yaml` 和 `main.py`，再通过真实 bus 验证事件订阅声明与事件发布。业务 Host 可直接导入，实例化不需要模块发现或 Apixis 事件核心。测试函数本身需要发布或订阅时，可使用 `tests/conftest.py` 的 `comlink_test_sources` pytest 测试夹具指定测试目录的模块命名空间。每个测试会隔离共享元数据管理中心的状态，测试源码所属的模块命名空间通过源码归属查询接口提供。独立模块元数据快照测试使用 `ModuleMetadataManager._new_for_tests()`，不提供热重载入口。
+模块通信测试无需通过 `ModuleManager` 登记源码归属。验证[对象订阅](../modules/communication.md#对象订阅)的导入行为时，在含有效 `module.yaml` 的目录下放置测试源码，用独立 Python 进程导入，避免测试夹具提前创建事件核心。默认的 `@bus.subscriber` 允许在创建事件核心前构造 Host。使用 `init=True` 时，构造带订阅声明的对象前须先创建 Apixis 事件核心，无需执行模块发现。
+
+测试函数本身需要发布或订阅时，可使用 `tests/conftest.py` 的 `comlink_test_sources` pytest 测试夹具指定测试目录的模块命名空间。每个测试会隔离共享元数据管理中心的状态，测试源码所属的模块命名空间通过源码归属查询接口提供。独立模块元数据快照测试使用 `ModuleMetadataManager._new_for_tests()`，不提供热重载入口。
 
 ## 覆盖率与发行检查
 

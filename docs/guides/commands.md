@@ -79,7 +79,7 @@ Alira 运行选项写在引号组外；组内同名选项仍传给模块。无�
 ## 命令封装与公共 Python 接口
 
 CLI 通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python 接口；适配器负责参数解析、打印和终端确认，直接使用全局单例，不接收管理器实例参数。CLI 主入口只构造参数解析器并分发命令。本文中的 `manager` 指 `alira.kernel.module_manager`。
-公共 Python 接口可以在同一 Alira 进程的模块运行期间修改部署文件，并通过 `manager.run(..., protect_running=True)` 增量启动模块。部署管理与运行实例分开处理；当前不提供代码热重载、定向停止模块或运行中版本替换。
+公共 Python 接口可以在同一 Alira 进程的模块运行期间修改部署文件，并通过 `manager.run(..., protect_running=True)` 增量启动模块。要在当前进程中重载模块，可使用 [hotreload](../../src/alira/modules/hotreload/README.md) 或内核的[定向卸载与重新发现](../modules/declaration-lifecycle.md#定向卸载与重新发现)接口。涉及原生扩展、仍被共享的包或外部保留的旧对象时，重启进程才能可靠采用新代码。
 
 ### 状态和职责分离
 

@@ -13,7 +13,7 @@
 | `src/alira/kernel` | 生命周期、模块管理和 Apixis 通信门面 | 不导入具体业务实现；ModuleManager 可发现模块入口 |
 | `<module-repository>/src/shared` | 由该模块拥有的公共方法与类型；内置模块仍在 `src/alira/modules` | 不通过公开实例、缓存或服务交换运行时业务数据 |
 
-模块间的业务请求、交付和结果走 Apixis 事件；共享类型可导入，承载业务数据的实例通过事件传递。
+模块间的业务请求、交付和结果走 Apixis 事件。模块在自身 `required_modules` 中直接声明提供方后，可导入其公共类型并向该前置模块定向发送事件。其余通信按[自身事件](../modules/communication.md#定向发送与自身事件)发布，承载业务数据的实例通过事件传递。
 绝对、相对、动态和 `TYPE_CHECKING` 导入都受边界约束。[包导出测试](../../tests/test_package_exports.py)覆盖导入方向和部分导入顺序，移动实现或变更导出时须保留这些检查。
 
 ## 入口和启动边界
@@ -35,6 +35,7 @@
 ## 实现专题
 
 - [模块管理](module-management.md)：元数据、发现、依赖解析、事务和模块调度。
+- [热重载实现与边界](hotreload-readiness.md)说明内核与 hotreload 模块之间的卸载及恢复职责。
 - [内核运行](kernel-runtime.md)：服务顺序、信号和周期清理。
 - [通信实现](communication.md)：Apixis 事件核心、模块命名空间和方法扩展点。
 - [计算进程](computer.md)与[日志实现](logging.md)：各自的队列、错误和关闭边界。

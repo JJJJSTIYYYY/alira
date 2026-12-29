@@ -72,6 +72,7 @@ src/alira/modules/*
 !src/alira/modules/app/
 !src/alira/modules/corn/
 !src/alira/modules/database/
+!src/alira/modules/hotreload/
 !src/alira/modules/tool/
 !src/alira/modules/web/
 !src/alira/modules/__init__.py

@@ -12,7 +12,13 @@ from alira.kernel.module.metadata import (
     ModuleSpec,
     module_metadata_manager,
 )
-from alira.kernel.module.module_manager import ModuleManager, module_manager
+from alira.kernel.module.module_manager import (
+    ModuleManager,
+    ModuleUnloadPlan,
+    RuntimePackageInfo,
+    module_manager,
+)
+from alira.kernel.module.runtime.lifecycle import UnloadedModule
 
 __all__ = [
     "BaseModule",
@@ -24,6 +30,9 @@ __all__ = [
     "ModuleMetadataManager",
     "ModuleSpec",
     "ModuleStatus",
+    "ModuleUnloadPlan",
+    "RuntimePackageInfo",
+    "UnloadedModule",
     "module_manager",
     "module_metadata_manager",
 ]

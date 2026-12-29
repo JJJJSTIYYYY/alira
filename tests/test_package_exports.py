@@ -15,7 +15,8 @@ import pytest
     "alira.kernel.comlink", "alira.kernel.comlink.bus", "alira.kernel.comlink.event",
     "alira.kernel.module.discovery.catalog", "alira.kernel.module.discovery.resolution",
     "alira.kernel.module.metadata",
-    "alira.kernel.module.runtime.lifecycle",
+    "alira.kernel.module.runtime.lifecycle", "alira.kernel.module.runtime.packages",
+    "alira.kernel.module.dependencies.environment",
     "alira.kernel.module.sources.archive", "alira.kernel.module.sources.package",
     "alira.kernel.module.sources.scaffold", "alira.kernel.module.dependencies.deployment",
     "alira.cli", "alira.cli.commands.init",
@@ -91,9 +92,49 @@ for name in upstream.__all__:
     assert namespace[name] is getattr(upstream, name)
 assert namespace["bus"] is kernel.bus
 assert kernel.DependencyError is modules.DependencyError is dependencies.DependencyError
+assert kernel.ModuleUnloadPlan is modules.ModuleUnloadPlan
+assert kernel.RuntimePackageInfo is modules.RuntimePackageInfo
+assert kernel.UnloadedModule is modules.UnloadedModule
+assert issubclass(modules.UnloadedModule, modules.ModuleMetadata)
 assert kernel.ModuleStatus is modules.ModuleStatus is import_module("alira.kernel.module.base_module").ModuleStatus
 '''
     subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+
+
+def test_module_decorators_are_importable_before_kernel_startup(tmp_path):
+    (tmp_path / "module.yaml").write_text("name: standalone\nversion: '1'\n")
+    (tmp_path / "listener.py").write_text("""
+from alira.kernel.comlink import bus, method_comlink
+
+@bus.subscriber
+class Listener:
+    @bus.handles("ready", module="standalone")
+    async def receive(self, event): pass
+
+@bus.subscriber(init=True)
+class Automatic:
+    @bus.handles("ready", module="standalone")
+    async def receive(self, event): pass
+
+@method_comlink("both")
+async def process(): pass
+""")
+    # A fresh interpreter has no event core from the application's test fixtures.
+    script = """
+from listener import Automatic, Listener, process
+from alira.kernel import module_manager
+from apixis import get_core
+
+Listener()
+assert not module_manager.modules
+try:
+    get_core()
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("Declarative import created an event core")
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=tmp_path, check=True)
 
 
 @pytest.mark.parametrize(("layer", "forbidden"), [

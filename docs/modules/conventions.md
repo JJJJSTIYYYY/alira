@@ -31,7 +31,7 @@
 `src/shared/events.py` 定义模块拥有的公开事件名称和 payload 契约，`src/shared/model` 放可复用的公共模型。
 生成的 `src/shared/__init__.py` 只重导出事件定义；新增公共模型时由作者明确决定导出面。
 运行时的包名为 `alira.modules.<BaseModule.name>`，与仓库目录名无关；内部优先使用相对导入。
-其他模块可通过此包名导入 `src/shared` 的模块接口契约，路径挂接由内核完成。
+其他模块在 `required_modules` 中直接声明依赖后，可通过此包名导入 `src/shared` 的模块接口契约，路径挂接由内核完成。没有声明依赖的模块不允许导入。
 
 共享内容放在所有消费者可访问的最低所属层：只供一个模块复用的类型与方法留在该模块 `src/shared`；
 应用全局配置、日志、版本支持属于 `alira.shared`；与业务无关的通用工具属于 `alira.utils`。
@@ -99,8 +99,7 @@ alira run module_B
 模块自身的代码优先用相对导入，跨模块导入统一使用 `alira.modules.<name>.src.shared`，
 不混用 `module_A.src.shared` 等顶层包名。
 
-登记源码不会让普通 Python 进程自动获得外部包的导入路径。
-独立脚本或测试使用已登记的外部模块时，先在同一 Alira 部署完成模块发现，再导入公共类型：
+登记源码不会让普通 Python 进程自动获得外部包的导入路径。Python 已能解析的公共包可直接导入。独立脚本或测试需要 Alira 为外部仓库建立包名映射时，可以先在同一部署发现 module_B，再导入前置模块 module_A 的公共类型。
 
 ```python
 from alira.kernel.module import module_manager
@@ -124,14 +123,19 @@ from alira.modules.module_A.src.shared import SharedItem
 | `utils` | 标准库、第三方基础依赖、同层工具 | `shared`、`kernel`、业务模块 |
 | 全局 `shared` | `utils` 和本层 | `kernel`、业务模块 |
 | `kernel` | 全局 `shared`、`utils` | 具体业务实现；模块发现按约定导入声明入口除外 |
-| 业务模块 | `kernel`、全局 `shared`、`utils`，以及其他模块的公开契约定义 | 其他模块的内部服务、私有缓存和运行时实例 |
+| 业务模块 | `kernel`、全局 `shared`、`utils`，以及已在自身 `required_modules` 中直接声明的其他模块的公开契约定义 | 未声明前置依赖的其他模块公共包、其他模块的内部服务、私有缓存和运行时实例 |
 
 绝对导入、相对导入、动态导入和 `TYPE_CHECKING` 导入都遵守同一边界。
+
+跨模块导入公共包时，模块作者必须在 `module.yaml` 的 `required_modules` 中直接声明提供方。内核按依赖顺序启动双方。传递依赖不能代替直接声明。条件导入、函数内导入、动态导入和 `TYPE_CHECKING` 下的类型导入同样受限。若声明会形成 `required_modules` 环，应调整模块依赖或把公共契约移到合适的共享层，不能用延迟导入规避。依赖与启动关系见[声明与生命周期](declaration-lifecycle.md#两种依赖)。
+
 变更导出或移动实现时应保留 `tests/test_package_exports.py` 的依赖方向和导入顺序检查。
 
 ## 模块间事件数据约定
 
-模块通过 Apixis 事件请求、交付业务数据和返回结果。其他模块可以导入公开类型、纯方法和事件常量，
+模块通过 Apixis 事件请求、交付业务数据和返回结果。后置模块只能向自身 `required_modules` 直接声明的前置模块定向发送事件，其余通信均发布自身事件，供其他模块自主订阅。示例见[定向发送与自身事件](communication.md#定向发送与自身事件)。
+
+模块可以导入其直接前置模块的公开类型、纯方法和事件常量，
 但不能用共享模块访问所属模块的单例服务、缓存或可变运行时状态。携带业务数据的模型实例通过事件交付。
 
 模块通信统一通过 `alira.kernel.comlink.bus` 发布，context 显式使用 `ReqRespDTO` 或 `NotificationDTO`。

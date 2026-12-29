@@ -222,7 +222,10 @@ async def test_runtime_incremental_run_does_not_manage_application_kernel(
         extra = BaseModule("extra", "1", required_modules=["child"])
         extra.startup = AsyncMock(return_value=None)
         extra.shutdown = AsyncMock()
-        manager.register(extra)
+        # The ready signal comes from inside startup. Wait for the CLI's
+        # startup transaction before mutating the registry from this task.
+        async with manager.transaction():
+            manager.register(extra)
         with monkeypatch.context() as patch:
             patch.setattr(
                 cli_application.auto_init, "start",
@@ -596,7 +599,7 @@ async def test_application_starts_kernel_before_run_prepares_and_discovers_modul
         await asyncio.wait_for(manager.modules["child"].ready.wait(), 2)
         discover.assert_called_once_with(
             names=("child",), frozen="--frozen" in options,
-            incremental="--protect-running" in options,
+            incremental="--protect-running" in options, preflight=None,
         )
         assert calls == ["core:start", "start:base", "start:child"]
     finally:

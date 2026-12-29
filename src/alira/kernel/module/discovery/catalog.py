@@ -14,7 +14,7 @@ from alira.kernel.module.metadata import (
 )
 
 
-def _validate_aliases(
+def validate_aliases(
     specs: Mapping[str, ModuleMetadata], known_names: Collection[str]
 ) -> dict[str, str]:
     """Validate aliases and return their canonical owners in one traversal."""
@@ -131,7 +131,7 @@ class ModuleCatalog:
         aliases = {}
         if any(name not in known for name in names):
             candidates = self._alias_candidates(prepared, registered, use_cache)
-            aliases = _validate_aliases(candidates, known)
+            aliases = validate_aliases(candidates, known)
         return {name: aliases.get(name, name) for name in names}
 
     def select(
@@ -141,31 +141,34 @@ class ModuleCatalog:
         prepared: Mapping[str, ModuleSpec] | None = None,
         registered: Mapping[str, ModuleMetadata] | None = None,
         use_cache: bool = True,
-    ) -> dict[str, ModuleSpec]:
+        exclude: Collection[str] = (),
+    ) -> dict[str, ModuleMetadata]:
         """Read a selected source closure and order prerequisites before dependents.
 
         Args:
             names: Initial module names; empty input returns an empty mapping.
             prepared: Optional name/spec overrides for staged, not-yet-published sources.
                 Other prerequisite specifications are read from this catalogue's root.
-            registered: Existing runtime instances satisfying graph dependencies.
-                They participate in validation but need no further imports.
+            registered: Existing runtime declarations satisfying graph dependencies.
+                Selected ones appear in the result and need no further imports.
             use_cache: Reuse runtime metadata snapshots by default. False reads
                 each unprepared source's latest declaration without changing those
                 snapshots; installation management uses this mode.
+            exclude: Omit these names and requests that depend on them.
 
         Returns:
-            Name/spec mapping in topological order, including transitive prerequisites.
+            Name/declaration mapping in topological order, including prerequisites.
 
         Raises:
             DependencyError: A selection or prerequisite is missing, metadata is invalid
                 or the selected graph contains a cycle. No entry code is executed.
         """
-        selected = dict(prepared or {})
+        selected: dict[str, ModuleMetadata] = dict(prepared or {})
 
         def get_module(name: str) -> ModuleMetadata:
             if registered is not None and name in registered:
-                return registered[name]
+                selected[name] = registered[name]
+                return selected[name]
             if name not in selected:
                 directory = (
                     self.locations[name]
@@ -179,10 +182,12 @@ class ModuleCatalog:
                     raise DependencyError(f"Module source is missing: {directory / 'main.py'}")
             return selected[name]
 
-        graph = resolve_module_graph(names, get_module)
-        result = {
-            name: selected[name] for name in TopologicalSorter(graph).static_order()
-            if name in selected
-        }
-        _validate_aliases(result, self._known_names(prepared, registered))
+        graph = resolve_module_graph(names, get_module, exclude=exclude)
+        result = {name: selected[name] for name in TopologicalSorter(graph).static_order()}
+        # Old and new versions can coexist after an incremental deployment.
+        # Their aliases must be unique across the entire runtime namespace.
+        validate_aliases(
+            {**registered, **result} if registered else result,
+            self._known_names(prepared, registered),
+        )
         return result

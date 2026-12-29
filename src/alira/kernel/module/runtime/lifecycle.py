@@ -2,11 +2,12 @@
 
 import asyncio
 import importlib
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, fields
 from graphlib import TopologicalSorter
 from pathlib import Path
 from types import ModuleType
+from typing import cast
 
 from alira.kernel.module.base_module import BaseModule
 from alira.kernel.module.dependencies.types import (
@@ -14,11 +15,37 @@ from alira.kernel.module.dependencies.types import (
     ModuleLoadError,
     sync_hint,
 )
-from alira.kernel.module.discovery.catalog import ModuleCatalog
-from alira.kernel.module.discovery.resolution import resolve_module_graph
-from alira.kernel.module.metadata import ModuleMetadata
-from alira.kernel.module.runtime.imports import ModuleFinder
+from alira.kernel.module.discovery.catalog import ModuleCatalog, validate_aliases
+from alira.kernel.module.discovery.resolution import (
+    parse_module_requirement,
+    resolve_module_graph,
+)
+from alira.kernel.module.metadata import (
+    ModuleMetadata,
+    ModuleSpec,
+    module_metadata_manager,
+)
+from alira.kernel.module.runtime.imports import (
+    ModuleFinder,
+    discard_failed_bytecode,
+    discard_imports,
+    module_imports,
+)
 from alira.shared.logger import logger
+
+
+@dataclass(kw_only=True)
+class UnloadedModule(ModuleMetadata):
+    """Detached declaration and last successful startup arguments.
+
+    directory is None for manual registrations. was_loaded stays true across
+    interrupted shutdown retries until the registration is actually removed.
+    """
+
+    directory: Path | None
+    args: tuple[str, ...]
+    kwargs: dict[str, str | bool]
+    was_loaded: bool
 
 
 @dataclass
@@ -100,22 +127,32 @@ class ModuleRuntime:
     Construction performs no discovery, imports or lifecycle hooks.
     """
 
-    def __init__(self, directory: Path, package: str):
+    def __init__(
+        self, directory: Path, package: str, *,
+        acquire_packages: Callable[[Collection[ModuleMetadata]], None],
+    ):
         """Initialize discovery and lifecycle state without touching module sources.
 
         Args:
             directory: Module source root, not scanned by construction.
             package: Python import prefix used for <package>.<name>.main.
+            acquire_packages: Acquire package references for an entire validated batch.
         """
         self.directory = directory
         self.package = package
+        self._acquire_packages = acquire_packages
+        self.declarations: dict[str, ModuleMetadata] = {}
+        self.aliases: dict[str, str] = {}
+        self._finder: ModuleFinder | None = None
         self.modules: dict[str, BaseModule] = {}
         self.unavailable: set[str] = set()
         self.discovered = False
         self.loaded: set[str] = set()
         self._started = False
         self._closed = False
-        self._shutdown_order: list[str] = []
+        # Insertion order is the actual startup order, including a closed
+        # suffix retained until a targeted unload commits or is retried.
+        self._starts: dict[str, tuple[tuple[str, ...], dict[str, str | bool]]] = {}
 
     def register(self, module: BaseModule) -> None:
         """Register an initialized instance without invoking its lifecycle.
@@ -127,68 +164,107 @@ class ModuleRuntime:
         """
         if not isinstance(module, BaseModule) or not hasattr(module, "version"):
             raise ModuleLoadError("Module declarations must be initialized BaseModule instances")
-        if module.name in self.modules and self.modules[module.name] is not module:
+        if self.modules.get(module.name) is module:
+            return
+        if module.name in self.declarations or module.name in self.aliases:
             raise ModuleLoadError(f"Duplicate module name: {module.name}")
+        if module.alias:
+            try:
+                validate_aliases({module.name: module}, self.declarations.keys() | {module.name})
+            except DependencyError as exc:
+                raise ModuleLoadError(str(exc)) from exc
+            for alias in module.alias:
+                if alias in self.aliases:
+                    raise ModuleLoadError(f"Duplicate module alias: {alias}")
+        self._acquire_packages((module,))
+        self.declarations[module.name] = module
         self.modules[module.name] = module
+        self.aliases.update((alias, module.name) for alias in module.alias)
 
     def discover(
         self, locations: Mapping[str, Path], names: Collection[str] | None = None,
-        *, incremental: bool = False,
+        *, incremental: bool = False, preflight: Mapping[str, ModuleMetadata] | None = None,
     ) -> Mapping[str, BaseModule]:
-        """Read the selected manifests before importing any lifecycle classes.
+        """Validate and publish one discovery batch including unavailable entries.
 
-        None selects every source, an empty selection imports nothing. All
-        manifests are read before the first import. Decorators resolve their
-        ownership independently from module.yaml.
-        Entry modules define a single local BaseModule subclass. Discovery
-        constructs its instance without invoking startup.
-        An entry without a lifecycle class is unavailable. Import or construction
-        failure rolls back pending instances and releases the finder so discovery
-        can be retried.
-        incremental=True permits additional selections after the initial discovery,
-        reusing registered instances and accumulating newly unavailable entries.
+        None selects all sources. Incremental discovery retains earlier registrations
+        and reads new declarations from disk. A preflight must match the entire
+        closure before its unregistered sources are reimported. Failure rolls
+        back staged metadata and new imports. Entry code must defer external
+        side effects until startup.
         """
-        if self.discovered and not incremental:
+        if self.discovered and not incremental and preflight is None:
             return self.modules
         catalog = ModuleCatalog(self.directory, locations)
-        selected = locations.keys() if names is None else names
-        if names is not None:
+        with module_metadata_manager.discovery():
             try:
-                resolved = catalog.resolve_names(names, registered=self.modules)
+                selected = locations.keys() if names is None else catalog.resolve_names(
+                    names, registered=self.declarations, use_cache=False,
+                ).values()
+                unknown = set(selected) - locations.keys() - self.declarations.keys()
+                if unknown:
+                    name = min(unknown)
+                    raise ModuleLoadError(f"Unknown module: {name}", module=name)
+                # A decorator may have cached an unregistered module's old manifest.
+                # Only registered declarations are authoritative across an update.
+                cached = not incremental and preflight is None
+                closure = catalog.select(
+                    selected, registered=self.declarations, use_cache=cached,
+                )
+                if preflight is not None and closure != preflight:
+                    raise ModuleLoadError("Module selection changed after preflight")
+            except ModuleLoadError:
+                raise
             except DependencyError as exc:
                 raise ModuleLoadError(str(exc)) from exc
-            selected = tuple(resolved[name] for name in names)
-        unknown = set(selected) - locations.keys() - self.modules.keys()
-        if unknown:
-            name = min(unknown)
-            raise ModuleLoadError(f"Unknown module: {name}", module=name)
+            specs = {
+                name: cast(ModuleSpec, spec) for name, spec in closure.items()
+                if name not in self.declarations
+            }
+            if specs:
+                if not cached:
+                    module_metadata_manager._stage(specs.values())
+                self._import_batch(locations, specs, refresh=preflight is not None)
+        self.discovered = True
+        return self.modules
+
+    def _import_batch(
+        self, locations: Mapping[str, Path], specs: Mapping[str, ModuleSpec], *, refresh: bool,
+    ) -> None:
+        """Stage entry imports and package ownership before publishing the batch."""
+        finder = ModuleFinder(self.package, locations)
+        previous = module_imports(self.package, specs)
+        finder.install()
+        instances = {}
         try:
-            specs = catalog.select(selected, registered=self.modules)
-        except DependencyError as exc:
-            raise ModuleLoadError(str(exc)) from exc
-        if specs:
-            finder = ModuleFinder(self.package, locations)
-            finder.install()
-            instances = {}
-            unavailable = set()
-            try:
-                importlib.invalidate_caches()
-                for name, spec in specs.items():
-                    entry = importlib.import_module(f"{self.package}.{name}.main")
-                    module_type = self.module_class(entry)
-                    if module_type is None:
-                        unavailable.add(name)
-                        continue
+            if refresh and previous:
+                # An independent import between unload and recovery can pin old
+                # code even when its declaration has already been refreshed.
+                discard_imports(previous)
+                previous.clear()
+            importlib.invalidate_caches()
+            for name, spec in specs.items():
+                entry = importlib.import_module(f"{self.package}.{name}.main")
+                module_type = self.module_class(entry)
+                if module_type is not None:
                     instances[name] = module_type(**{
                         item.name: getattr(spec, item.name) for item in fields(ModuleMetadata)
                     })
-            except BaseException:
-                finder.uninstall()
-                raise
-            self.modules.update(instances)
-            self.unavailable.update(unavailable)
-        self.discovered = True
-        return self.modules
+            self._acquire_packages(specs.values())
+        except BaseException as exc:
+            finder.uninstall()
+            discard_failed_bytecode(exc, self.package, specs)
+            discard_imports(module_imports(self.package, specs) - previous)
+            raise
+        if self._finder is not None:
+            self._finder.uninstall()
+        self._finder = finder
+        self.declarations.update(specs)
+        self.modules.update(instances)
+        self.unavailable.update(specs.keys() - instances.keys())
+        self.aliases.update(
+            (alias, name) for name, spec in specs.items() for alias in spec.alias
+        )
 
     @staticmethod
     def module_class(entry: ModuleType) -> type[BaseModule] | None:
@@ -218,11 +294,7 @@ class ModuleRuntime:
             Unselected modules outside the closure are not validated. No lifecycle
             hooks, dependency resolution or package installation are performed.
         """
-        aliases = {
-            alias: name
-            for name, module in self.modules.items()
-            for alias in module.alias
-        }
+        aliases = self.aliases
         names = tuple(dict.fromkeys(aliases.get(name, name) for name in names))
 
         def get_module(name):
@@ -240,7 +312,7 @@ class ModuleRuntime:
     @property
     def active(self) -> bool:
         """Whether module startup or running resources still need their shutdown hook."""
-        return bool(self._shutdown_order)
+        return bool(self._starts)
 
     async def start(
         self,
@@ -276,8 +348,7 @@ class ModuleRuntime:
             finish. Shared subgraphs are expanded once and referenced by name.
             These display plans do not control the topological scheduler.
             Failed or cancelled startups immediately close their partial resources.
-            Successful modules remain running until stop; there is no runtime reload,
-            individual unload or cleanup retry.
+            Successful modules remain running until targeted unload or global stop.
         """
         if self._started and not protect_running:
             raise RuntimeError("Modules can only be loaded once per application run")
@@ -341,7 +412,8 @@ class ModuleRuntime:
         and added to the load's reporting set; cancellation propagates after cleanup.
         Successful modules remain in startup order until application shutdown.
         """
-        self._shutdown_order.append(name)
+        self._starts.pop(name, None)
+        self._starts[name] = tuple(args), dict(kwargs)
         try:
             try:
                 message = await self.modules[name].startup(*args, **kwargs)
@@ -349,7 +421,10 @@ class ModuleRuntime:
                     if not isinstance(message, str):
                         raise TypeError("startup must return str or None")
                     messages[name] = message
-            except ImportError as exc:
+            except BaseException as exc:
+                discard_failed_bytecode(exc, self.package, (name,))
+                if not isinstance(exc, ImportError):
+                    raise
                 raise ModuleLoadError(
                     f"missing or incompatible startup dependency {exc.name or '(unknown)'}: {exc}",
                     module=name,
@@ -368,25 +443,98 @@ class ModuleRuntime:
                 try:
                     await self._shutdown_one(name)
                 finally:
-                    self._shutdown_order.remove(name)
+                    del self._starts[name]
 
-    async def _shutdown_one(self, name: str) -> None:
-        """Finish one shutdown even if its caller is cancelled, logging ordinary errors."""
+    async def _shutdown_one(self, name: str, *, strict: bool = False) -> None:
+        """Finish the current hook despite caller cancellation. Unload requires success."""
 
         async def shutdown() -> None:
             try:
                 await self.modules[name].shutdown()
-            except Exception:  # noqa: BLE001 - process shutdown must continue after module cleanup failures
+            except Exception as exc:
+                if strict:
+                    raise ModuleLoadError(f"Shutdown failed: {exc}", module=name) from exc
                 logger.exception(f"[module:{name}] shutdown failed")
-            finally:
-                self.loaded.discard(name)
+            except asyncio.CancelledError:
+                if not strict:
+                    self.loaded.discard(name)
+                raise
+            self.loaded.discard(name)
 
         cleanup = asyncio.create_task(shutdown(), name=f"module:{name}:shutdown")
         try:
             await asyncio.shield(cleanup)
         except asyncio.CancelledError:
-            await cleanup
+            # Repeated cancellation must not propagate into the cleanup task.
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+            cleanup.result()
             raise
+
+    def unload_selection(self, names: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Select explicit targets and their dependent closure in startup order."""
+        if self._closed:
+            raise RuntimeError("Modules cannot be unloaded after application stop")
+        if not names:
+            raise ModuleLoadError("Specify at least one module to unload")
+        targets = tuple(dict.fromkeys(self.aliases.get(name, name) for name in names))
+        affected = set(targets)
+        unknown = affected - self.declarations.keys()
+        if unknown:
+            raise ModuleLoadError(f"Unknown modules: {', '.join(sorted(unknown))}")
+        dependents = []
+        for name in self._starts:
+            if name not in affected and any(
+                parse_module_requirement(value)[0] in affected
+                for value in self.declarations[name].required_modules
+            ):
+                affected.add(name)
+                dependents.append(name)
+        return targets, tuple(dependents)
+
+    def _snapshot(self, name: str) -> UnloadedModule:
+        """Capture just the declaration and arguments, never host or class references."""
+        source = self.declarations[name]
+        args, kwargs = self._starts.get(name, ((), {}))
+        values = {item.name: getattr(source, item.name) for item in fields(ModuleMetadata)}
+        for key in ("alias", "required_modules", "requirements"):
+            values[key] = list(values[key])
+        return UnloadedModule(
+            **values,
+            directory=source.directory if isinstance(source, ModuleSpec) else None,
+            args=args, kwargs=kwargs.copy(), was_loaded=name in self._starts,
+        )
+
+    async def unload(self, targets: Collection[str]) -> dict[str, UnloadedModule]:
+        """Drain selected hooks before committing any registration or import changes."""
+        removed = {name: self._snapshot(name) for name in targets}
+        for name in reversed(self._starts):
+            if name in removed and name in self.loaded:
+                await self._shutdown_one(name, strict=True)
+
+        sources = set()
+        for name, snapshot in removed.items():
+            self._starts.pop(name, None)
+            self.modules.pop(name, None)
+            self.unavailable.discard(name)
+            for alias in snapshot.alias:
+                del self.aliases[alias]
+            spec = self.declarations.pop(name)
+            if isinstance(spec, ModuleSpec):
+                module_metadata_manager._discard(spec)
+                sources.add(name)
+        if sources:
+            discard_imports(module_imports(self.package, sources))
+            if self._finder is not None:
+                for name in sources:
+                    self._finder.locations.pop(f"{self.package}.{name}", None)
+                if not self._finder.locations:
+                    self._finder.uninstall()
+                    self._finder = None
+        return removed
 
     async def stop(self) -> None:
         """Close remaining modules once in reverse startup order.
@@ -399,5 +547,7 @@ class ModuleRuntime:
         remaining modules are still closed. Repeated stop calls have nothing to do.
         """
         self._closed = True
-        while self._shutdown_order:
-            await self._shutdown_one(self._shutdown_order.pop())
+        while self._starts:
+            name, _ = self._starts.popitem()
+            if name in self.loaded:
+                await self._shutdown_one(name)

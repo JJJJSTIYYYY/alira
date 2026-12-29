@@ -195,6 +195,33 @@ def test_has_changes_ignores_source_and_yaml_formatting_changes(tmp_path):
     assert metadata.read(root) is original
 
 
+def test_changes_returns_before_after_snapshots_keyed_by_cached_names(tmp_path):
+    metadata = ModuleMetadataManager._new_for_tests()
+    assert metadata.changes() == {}
+    second = module(tmp_path / "second", "second")
+    first = module(tmp_path / "first", "first")
+    unchanged = module(tmp_path / "unchanged", "unchanged")
+    before_second = metadata.read(second)
+    before_first = metadata.read(first)
+    metadata.read(unchanged)
+    assert metadata.changes() == {}
+
+    (first / "module.yaml").write_text("name: renamed\nversion: '2'\n")
+    (second / "module.yaml").write_text("name: second\nversion: '2'\n")
+    for _ in range(2):
+        changes = metadata.changes()
+        assert list(changes) == ["first", "second"]
+        for name, before in (("first", before_first), ("second", before_second)):
+            assert set(changes[name]) == {"before", "after"}
+            assert changes[name]["before"] is before
+            assert changes[name]["after"].directory == before.directory
+            assert changes[name]["after"].version == "2"
+            assert metadata.read(before.directory) is before
+            assert before.version == "1"
+        assert changes["first"]["after"].name == "renamed"
+        assert changes["second"]["after"].name == "second"
+
+
 def test_has_changes_requires_a_cached_snapshot_without_creating_one(tmp_path):
     root = module(tmp_path / "example", "example")
     metadata = ModuleMetadataManager._new_for_tests()

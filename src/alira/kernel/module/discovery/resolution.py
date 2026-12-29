@@ -35,14 +35,16 @@ def parse_module_requirement(value: str) -> tuple[str, SpecifierSet]:
 
 
 def resolve_module_graph(
-    names: Collection[str], get_module: Callable[[str], ModuleMetadata]
+    names: Collection[str], get_module: Callable[[str], ModuleMetadata],
+    *, exclude: Collection[str] = (),
 ) -> dict[str, set[str]]:
     """Resolve and validate a selected closure without invoking startup hooks.
 
     The provider supplies runtime declarations or static source metadata. Nodes are
     recorded before iterative traversal of prerequisites so cycles terminate without
-    recursion, and are reported by
-    TopologicalSorter. Every incoming constraint must match the one selected module
+    recursion, and are reported by TopologicalSorter. Excluded names are never
+    opened. Omit requests depending on them, including constraints and prerequisites
+    unique to those requests. Every remaining constraint must match the selected module
     version; incompatible consumers therefore fail the whole preflight. Kernel and
     module versions use PEP 440 comparisons, including prerelease semantics.
     """
@@ -53,7 +55,7 @@ def resolve_module_graph(
     pending = list(reversed(tuple(names)))
     while pending:
         name = pending.pop()
-        if name in graph:
+        if name in graph or name in exclude:
             continue
         validate_module_name(name)
         declaration = get_module(name)
@@ -73,12 +75,35 @@ def resolve_module_graph(
             graph[name].add(dependency)
             constraints.setdefault(dependency, []).append((name, specifier))
             dependencies.append(dependency)
-        pending.extend(reversed(dependencies))
+        if not exclude or graph[name].isdisjoint(exclude):
+            pending.extend(reversed(dependencies))
+
+    has_blocked_branches = bool(exclude) and not constraints.keys().isdisjoint(exclude)
+    if has_blocked_branches:
+        # Incoming constraints already identify every direct consumer.
+        blocked = set(exclude)
+        pending = list(blocked)
+        while pending:
+            for owner, _ in constraints.get(pending.pop(), ()):
+                if owner not in blocked:
+                    blocked.add(owner)
+                    pending.append(owner)
+
+        # A blocked target may also have unblocked, otherwise unused prerequisites.
+        selected = set()
+        pending = [name for name in names if name not in blocked]
+        while pending:
+            name = pending.pop()
+            if name not in selected:
+                selected.add(name)
+                pending.extend(graph[name])
+        graph = {name: deps for name, deps in graph.items() if name in selected}
     try:
         TopologicalSorter(graph).prepare()
     except CycleError as exc:
         raise DependencyError(f"Module dependency cycle: {exc.args[1]}") from exc
-    for name, declaration in declarations.items():
+    for name in graph:
+        declaration = declarations[name]
         try:
             version = Version(declaration.version)
             kernel = SpecifierSet(declaration.required_kernel)
@@ -91,6 +116,8 @@ def resolve_module_graph(
                 f"Module {name} requires kernel{kernel}, current kernel is {__version__}"
             )
         incoming = constraints.get(name, ())
+        if has_blocked_branches:
+            incoming = [(owner, spec) for owner, spec in incoming if owner in graph]
         if any(
             specifier and not specifier.contains(version) for _, specifier in incoming
         ):

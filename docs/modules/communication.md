@@ -26,6 +26,8 @@ from alira.modules.agent.src.shared.events import (
 )
 ```
 
+业务模块导入这些定义前，必须按[导入方向](conventions.md#导入方向)在自己的 `required_modules` 中直接声明提供方。
+
 模块自身实现优先使用相对导入。跨模块代码不能导入另一模块的服务、缓存或运行时实例；
 业务数据通过事件传递，调用方式见下文。
 
@@ -37,27 +39,27 @@ required_modules:
   - "agent>=3,<4"
 ```
 
-`required_modules` 决定选择、启动顺序和版本检查，并随所选模块纳入已登记或内置的前置模块；
+内核按 `required_modules` 选择已登记或内置的前置模块，校验版本并确定启动顺序。直接声明提供方是跨模块导入的开发约定，Python 导入器不会逐次检查调用方的依赖。
 它不会查找外部仓库或下载未登记的模块源码。仅声明而不同时登记外部前置模块时，`add` 会因模块源码缺失失败。
 需要一次安装多个外部来源时使用[源码安装清单](../guides/commands.md#源码来源)。
 模块的 Python 包依赖写在 `requirements`，由 Alira 在安装和同步阶段解析安装，不使用 `required_modules` 声明。
 
-运行时导入映射由模块发现在当前进程内建立。使用模块启动（例如 `alira run <module>`）时会执行发现，且在业务模块 startup 之前完成；
-独立脚本或测试要先在同一部署完成发现，再导入其他模块的公开类型：
+如果 Python 已能找到模块，导入公共类型和声明对象订阅无需执行模块发现或启动内核。导入时仍需满足文件自身的 Python 依赖。需要使用已登记外部仓库的包名映射时，`alira run <module>` 会在启动钩子前建立映射。独立脚本可先调用 `module_manager.discover(names=[...])`，示例见[独立仓库间导入 shared](conventions.md#独立仓库间导入-shared)。
 
-```python
-from alira.kernel.module import module_manager
+模块发现会导入选中模块及其前置模块的入口并构造实例。只有启动成功后才能依赖相应的运行时服务。
 
-module_manager.discover(names=["module_B"])
+## 定向发送与自身事件
 
-from alira.modules.module_A.src.shared import SharedItem
-```
+**定向发送只允许后置模块向直接声明的前置模块发起。** 如果业务操作指定某个模块处理请求或接收通知，发送方必须在自己的 `required_modules` 中直接声明该模块。前置模块不得向后置模块发起定向事件，只有传递依赖或没有依赖关系的模块之间也不得定向发送。处理器在原请求上写入结果属于完成请求。
 
-发现会为当前部署已登记的模块建立包名映射，但只有选中模块及其前置模块会被构造，并在启动阶段执行 `startup()`。
-导入公开类型不表示目标模块已启动或提供服务；未选中模块只能使用其公共定义，不能依赖其运行时服务。
-模块名来自 `module.yaml`，仓库目录可以不同；同一部署不能为同名模块登记多个来源。
+其他通信一律以本模块拥有的事件对外发布，由感兴趣的模块自主订阅。两种方式都使用发布方前缀，订阅参数 `module` 指定事件来源。是否等待结果、当前有几个订阅者，都不决定发送方向。该约束由模块作者遵守，通信总线不会从事件名推断目标或检查依赖图。
 
-完整的独立仓库登记、`src/shared` 骨架与导入方向说明见[模块结构与边界](conventions.md#独立仓库间导入-shared)。
+| 场景 | 示例 |
+| --- | --- |
+| 定向请求 | 报表模块在 `required_modules` 中声明 `database`，按 [database 的通用存储请求](database/README.md#通用存储请求)发送 `DATABASE_QUERY`，请求由 database 提供的存储服务。 |
+| 发布自身事件 | [agent](../../src/alira/modules/agent/src/manager/generation_manager.py) 发布自身的 `AGENT_CONTEXT_LOAD_MESSAGES`，完整事件名为 `agent.context.load.messages`。发布方等待消息列表，不指定处理模块。[DatabaseHost](../../src/alira/modules/database/src/database_host.py) 自主订阅该事件并写入结果。 |
+
+订阅自身以外的事件时，仍须遵守[跨模块导入约束](conventions.md#导入方向)。订阅关系不会赋予导入事件来源模块公共包的权限。
 
 ## 统一事件模型
 
@@ -116,7 +118,8 @@ Alira 模块通信统一通过 `bus` 发布，`event.context` 必须显式使用
 `ComlinkBus` 通过共享的 `ModuleMetadataManager.find` 查询调用处源码所属的完整元数据，
 管理中心首次向上查找第一个 `module.yaml`，之后复用已读模块元数据清单及其绝对目录。缓存命中只做带目录边界的前缀匹配，不再访问文件系统。模块不支持嵌套，
 独立仓库目录可以与模块名不同。找不到模块元数据清单或模块元数据清单无效时同步抛出 `ModuleLoadError`，不注册订阅。
-源码归属解析不依赖模块发现或启动，实际订阅仍放在 `startup()` 中，等待 Apixis 事件核心就绪后执行。
+源码归属解析不依赖模块发现或启动。`@bus.subscribe(...)` 应用到函数时立即登记处理器，需要已创建的 Apixis 事件核心。
+要让模块能在内核启动前导入，请把函数订阅放在 `startup()` 中，或使用[对象订阅](#对象订阅)延迟登记。
 
 | 选项 | 行为 |
 | --- | --- |
@@ -172,9 +175,14 @@ class ContextListener:
         await self.service.handle_load(event)
 ```
 
-`@bus.subscriber` 默认只声明类，`@bus.handles` 只标记方法；导入类和创建对象均不登记订阅，
-均无需访问 Apixis 事件核心。模块在 `startup()` 中等待资源就绪，再调用 `bus.handle(listener)`；
-在 `shutdown()` 中先 `await bus.aunhandle(listener)`，再关闭资源。
+导入类时，`@bus.handles` 标记实例方法，`@bus.subscriber` 收集订阅声明。两种登记方式都无需先发现模块或启动内核即可导入类。
+
+| 类装饰器 | 何时登记处理器 | 何时需要 Apixis 事件核心 |
+| --- | --- | --- |
+| `@bus.subscriber`（默认） | 显式调用 `bus.handle(listener)` 时 | 调用 `handle` 前须创建事件核心。仅构造对象无需事件核心。 |
+| `@bus.subscriber(init=True)` | 对象的 `__init__` 成功返回后自动登记 | 构造带订阅声明的对象前须创建事件核心。登记失败会使对象构造失败。 |
+
+登记处理器无需执行模块发现，也无需启动事件消费。需要异步资源的 Host 应使用默认方式，在 `startup()` 中等待资源就绪后调用 `bus.handle(listener)`，在 `shutdown()` 中先 `await bus.aunhandle(listener)`，再关闭资源。
 对象登记失败时，本次新增订阅回滚，已打开的业务资源仍由模块的 `shutdown()` 清理。
 
 `module` 是事件来源模块名或 glob，自动加到事件名和 `filter_event` 模式之前；
@@ -196,11 +204,9 @@ class ContextListener:
 手工 `subscribe` 的注册和业务自行创建的任务不在对象注销范围内。
 不要在处理器内部等待自身注销；注销等待被取消时，应重试等待，完成后再释放资源。
 
-需要构造后自动登记时可使用 `@bus.subscriber(init=True)`，此时构造前必须完成模块发现并创建 Apixis 事件核心；
-登记失败视为初始化失败。需要异步资源的 Host 使用默认的延迟登记方式。
-每个具体子类都需要声明 `@bus.subscriber`；未标记的覆写方法会屏蔽父类订阅。
-对象订阅的源码归属、登记和清理由 Apixis 管理。直接从 `alira.kernel.comlink` 导入的同名 Apixis 函数
-保留上游行为，需要完整事件名和显式 group；模块业务使用这里的 `bus` 封装。
+每个具体子类都需要声明 `@bus.subscriber`，并独立选择是否使用 `init=True`。未标记的覆写方法会屏蔽父类订阅。
+Alira 根据源码归属确定订阅组，Apixis 负责登记和清理。直接从 `alira.kernel.comlink` 导入的同名 Apixis 函数
+保留上游行为，不会自动补齐模块前缀或订阅组。模块业务使用这里的 `bus` 封装。
 
 ## 标准处理器与公开类型
 
@@ -215,12 +221,13 @@ handler 是接收 `ApixEvent` 的普通异步函数或绑定方法，显式读�
 在 `handle_load_messages` 中读取 `ContextLoadMessagesRequest`，通过 `_execute` 调用本模块拥有的
 `StoreManager.query("list_messages", ...)` 并统一检查错误，再写入 `ContextLoadMessagesResponse`。
 订阅声明和生命周期见[对象订阅](#对象订阅)。
-其他模块的插件可导入相同 Request/Response 类型，用显式变量注解获得字段提示；
+直接声明事件契约提供方为前置模块的插件可导入相同 Request/Response 类型，用显式变量注解获得字段提示。
 需要替换请求时使用 `set_request`，可用 `dataclasses.replace` 保留其他字段。
 标准 handler 读取执行时的当前请求，异常与取消直接交给 Apixis，不写入成功响应。
 
 ## 发布与完成确认
 
+`post_event` 和 `post_and_wait` 都须遵守[定向发送与自身事件](#定向发送与自身事件)的方向限制。
 `post_event` 和 `post_and_wait` 的 `event_name` 传模块内名称；发布模块由**调用接口处的源码文件**自动识别。
 例如 agent 模块发布 `event_name="context.load.messages"`，实际事件名为 `agent.context.load.messages`。
 接口不接收发布模块参数。识别规则与订阅组相同，无法确定源码归属时同步抛出 `ModuleLoadError`。
@@ -380,6 +387,7 @@ request 最初描述该扩展点的参数和返回值，插件可以修改或替
 | 术语 | 本文含义 |
 | --- | --- |
 | 源码归属 | 源码文件所属的 Alira 模块，由其祖先目录中的 `module.yaml` 确定；与之后由谁调用该代码无关。 |
+| 定向发送 | 业务契约指定另一模块提供服务或接收通知。事件名称仍由发布方的源码归属确定。 |
 | Apixis 事件核心 | Apixis 提供的事件队列、处理器注册表和调度运行状态，由 Alira 内核统一启停。 |
 | 事件载荷 | `ApixEvent.context` 中的 `ReqRespDTO` 或 `NotificationDTO` 对象；不同于等待器的异步上下文管理器。 |
 | 前台事件处理 | 按处理器顺序等待执行的事件处理阶段；`post_and_wait` 等待该阶段，不等待另行启动的后台处理器。 |

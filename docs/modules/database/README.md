@@ -38,7 +38,7 @@ agent 的 `GenerationManager.create_generation` 通过会话消息请求加载�
 
 ## 通用存储请求
 
-其他存储操作使用 database 拥有的共享事件常量：
+其他存储操作使用 database 拥有的共享事件常量。发起这种[定向请求](../communication.md#定向发送与自身事件)的模块必须在自身 `required_modules` 中直接声明 `database`。
 
 ```python
 from alira.kernel.comlink import ReqRespDTO, bus, get_result

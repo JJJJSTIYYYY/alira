@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from alira._version import __version__
+from alira.kernel.module.dependencies import environment
 from alira.kernel.module.dependencies.requirements import (
     legacy_requirements_fingerprint,
     requirements_hash,
@@ -46,7 +47,7 @@ def test_kernel_protection_includes_installed_dependency_tool(monkeypatch, with_
     if with_uv:
         versions["uv"] = "0.9.7"
     monkeypatch.setattr(
-        code,
+        environment,
         "distributions",
         lambda: [
             SimpleNamespace(
@@ -57,7 +58,7 @@ def test_kernel_protection_includes_installed_dependency_tool(monkeypatch, with_
             for name, version in versions.items()
         ],
     )
-    assert code.kernel_packages() == {
+    assert environment.kernel_packages() == {
         name: version for name, version in versions.items() if name != "plugin-extra"
     }
 
@@ -200,7 +201,7 @@ async def test_upload_times_survive_resolution_json_storage_and_installation(
 
     installer = AsyncMock(side_effect=install_uv)
     monkeypatch.setattr(code, "run_uv", installer)
-    monkeypatch.setattr(code, "_installed_distributions", lambda: ({}, set()))
+    monkeypatch.setattr(code, "installed_distributions", lambda: ({}, set()))
     await env.dependency.install(restored, cwd=env.root, prune=False)
     installer.assert_awaited_once()
 
@@ -310,7 +311,7 @@ async def test_install_consumes_only_exact_hashed_lock_and_temp_artifact(
         ]
 
     monkeypatch.setattr(code, "run_uv", uv)
-    monkeypatch.setattr(code, "_installed_distributions", lambda: ({}, set()))
+    monkeypatch.setattr(code, "installed_distributions", lambda: ({}, set()))
     await env.dependency.install(lock, cwd=env.root, prune=False)
     assert paths and not paths[0].exists()
     assert not paths[0].parent.exists()
@@ -325,7 +326,7 @@ async def test_exact_sync_prunes_extras_but_run_preserves_them(
     lock = await env.dependency.resolve(env.declaration, env.specs, cwd=env.root)
     installer = AsyncMock()
     monkeypatch.setattr(code, "run_uv", installer)
-    monkeypatch.setattr(code, "_installed_distributions", lambda: ({}, set()))
+    monkeypatch.setattr(code, "installed_distributions", lambda: ({}, set()))
     monkeypatch.setattr(
         env.dependency,
         "installed",

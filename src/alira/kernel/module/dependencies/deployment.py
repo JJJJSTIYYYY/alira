@@ -8,16 +8,20 @@ import os
 import platform
 import tomllib
 from collections.abc import Collection, Mapping
-from importlib.metadata import distributions
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from alira._version import __version__
+from alira.kernel.module.dependencies.environment import (
+    development_packages,
+    installed_distributions,
+    iter_distributions,
+    kernel_packages,
+)
 from alira.kernel.module.dependencies.ledger import DependencyLedger, inputs_hash
 from alira.kernel.module.dependencies.requirements import (
     legacy_requirements_fingerprint,
@@ -42,122 +46,6 @@ from alira.kernel.module.sources.archive import source_hash
 from alira.shared.application import config
 
 
-def _installed_distributions():
-    """Return complete distributions by canonical name and incomplete metadata names.
-
-    A nameless fragment contributes None to the incomplete set so repair can force
-    reinstall of the selected managed package set after interrupted installation.
-    """
-    installed, incomplete = {}, set()
-    for dist in distributions():
-        name = dist.metadata["Name"]
-        name = canonicalize_name(name) if name else None
-        if name is None or not dist.version:
-            incomplete.add(name)
-        else:
-            installed[name] = dist
-    return installed, incomplete
-
-
-def kernel_packages() -> dict[str, str]:
-    """Read and pin the installed Alira runtime closure independently of user records.
-
-    Returns:
-        Canonical distribution names mapped to installed versions, starting at
-        alira-harness and following applicable non-extra requirements. If uv is
-        installed in this interpreter, its closure is included too.
-
-    Raises:
-        KeyError: Required kernel distribution metadata is absent. A working Alira
-            installation is a precondition; editable ownership records cannot
-            authorize changing or removing kernel packages.
-    """
-    installed, _ = _installed_distributions()
-    protected = {}
-
-    def visit(name):
-        """Collect one installed distribution and its applicable runtime requirements once."""
-        if name in protected:
-            return
-        dist = installed[name]
-        protected[name] = dist.version
-        for text in dist.requires or ():
-            requirement = Requirement(text)
-            if requirement.marker is None or requirement.marker.evaluate({"extra": ""}):
-                visit(canonicalize_name(requirement.name))
-
-    visit("alira-harness")
-    if "uv" in installed:
-        visit("uv")
-    return protected
-
-
-def _development_packages(directory: Path) -> set[str]:
-    """Preserve installed dev dependencies from the nearest project configuration.
-
-    Follow included groups and installed distribution metadata, evaluating markers
-    and requested extras for the current interpreter. Missing development packages
-    are not installed here; this only determines which packages removal retains.
-    No resolver, project lock or network access is needed.
-    """
-    project = next(
-        (
-            candidate / "pyproject.toml"
-            for candidate in (directory, *directory.parents)
-            if (candidate / "pyproject.toml").is_file()
-        ),
-        None,
-    )
-    if project is None:
-        return set()
-    try:
-        with project.open("rb") as stream:
-            groups = tomllib.load(stream).get("dependency-groups", {})
-    except tomllib.TOMLDecodeError as exc:
-        raise DependencyError(f"Cannot read development dependencies: {exc}") from exc
-    if "dev" not in groups:
-        return set()
-
-    pending_groups = ["dev"]
-    visited_groups = set()
-    pending = []
-    while pending_groups:
-        group = pending_groups.pop()
-        if group in visited_groups:
-            continue
-        visited_groups.add(group)
-        for entry in groups[group]:
-            if isinstance(entry, str):
-                requirement = Requirement(entry)
-                if requirement.marker is None or requirement.marker.evaluate():
-                    pending.extend(
-                        (canonicalize_name(requirement.name), extra)
-                        for extra in {"", *requirement.extras}
-                    )
-            else:
-                pending_groups.append(entry["include-group"])
-
-    installed, _ = _installed_distributions()
-    visited = set()
-    protected = set()
-    while pending:
-        name, extra = pending.pop()
-        if (name, extra) in visited or name not in installed:
-            continue
-        visited.add((name, extra))
-        protected.add(name)
-        for text in installed[name].requires or ():
-            requirement = Requirement(text)
-            if requirement.marker is None or requirement.marker.evaluate(
-                {"extra": extra}
-            ):
-                pending.extend(
-                    (canonicalize_name(requirement.name), child_extra)
-                    for child_extra in {"", *requirement.extras}
-                )
-    return protected
-
-
 def _release_kernel_file_claims(
     removable: Collection[str], protected: Collection[str]
 ) -> None:
@@ -167,11 +55,7 @@ def _release_kernel_file_claims(
     or Python file. Release those claims before invoking uv, so interruption
     during uninstall cannot remove files still owned by the kernel.
     """
-    providers = [
-        (canonicalize_name(name), dist)
-        for dist in distributions()
-        if (name := dist.metadata["Name"])
-    ]
+    providers = list(iter_distributions())
     owned = {
         os.path.abspath(dist.locate_file(file))
         for name, dist in providers
@@ -246,7 +130,7 @@ class ModuleDependencies:
     def installed() -> dict[str, str]:
         """Read complete canonical distribution/version metadata in this interpreter."""
         return {
-            name: dist.version for name, dist in _installed_distributions()[0].items()
+            name: dist.version for name, dist in installed_distributions()[0].items()
         }
 
     def restore(self) -> dict:
@@ -604,7 +488,7 @@ class ModuleDependencies:
                         f"Dependency artifact fingerprint does not match: {package['name']}"
                     )
             if packages:
-                installed, incomplete = _installed_distributions()
+                installed, incomplete = installed_distributions()
                 reinstall = (
                     set(packages)
                     if None in incomplete
@@ -670,7 +554,7 @@ class ModuleDependencies:
         try:
             protected = kernel_packages()
             removable = sorted(
-                set(names) - protected.keys() - _development_packages(cwd)
+                set(names) - protected.keys() - development_packages(cwd)
             )
             if removable:
                 _release_kernel_file_claims(removable, protected)

@@ -7,12 +7,14 @@ import shutil
 import subprocess
 import sys
 from importlib.metadata import distributions
+from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
 
 from alira.kernel.module import BaseModule
 from alira.kernel.module.dependencies import DependencyError
+from alira.kernel.module.dependencies import environment as package_environment
 from alira.kernel.module.dependencies.uv import resolve_requirements, run_uv
 from alira.kernel.module.metadata import module_metadata_manager
 
@@ -21,7 +23,7 @@ deployment_module = importlib.import_module(
 )
 
 
-def wheel(directory, name, version, dependencies=(), extras=()):
+def wheel(directory, name, version, dependencies=(), extras=(), *, source=""):
     normalized = name.replace("-", "_")
     info = f"{normalized}-{version}.dist-info"
     path = directory / f"{normalized}-{version}-py3-none-any.whl"
@@ -29,7 +31,7 @@ def wheel(directory, name, version, dependencies=(), extras=()):
     metadata += "".join(f"Provides-Extra: {extra}\n" for extra in extras)
     metadata += "".join(f"Requires-Dist: {dependency}\n" for dependency in dependencies)
     with ZipFile(path, "w") as archive:
-        archive.writestr(f"{normalized}/__init__.py", "")
+        archive.writestr(f"{normalized}/__init__.py", source)
         archive.writestr(f"{info}/METADATA", metadata)
         archive.writestr(
             f"{info}/WHEEL",
@@ -86,10 +88,14 @@ def environment(tmp_path, monkeypatch):
     )
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(scripts) + os.pathsep + os.environ["PATH"])
+    # Let deployment and runtime see the same isolated kernel and managed wheels.
+    kernel = tmp_path / "kernel" / "alira_harness-1.dist-info"
+    kernel.mkdir(parents=True)
+    (kernel / "METADATA").write_text("Name: alira-harness\nVersion: 1\n")
     monkeypatch.setattr(
-        deployment_module, "distributions", lambda: distributions(path=[str(site)])
+        package_environment, "distributions",
+        lambda: distributions(path=[str(kernel.parent), str(site)]),
     )
-    monkeypatch.setattr(deployment_module, "kernel_packages", dict)
     packages = tmp_path / "wheels"
     packages.mkdir()
     wheel(packages, "shared-pkg", "1.0")
@@ -120,6 +126,59 @@ def installed(site):
         distribution.metadata["Name"]: distribution.version
         for distribution in distributions(path=[str(site)])
     }
+
+
+async def test_runtime_reload_imports_upgraded_and_reinstalled_wheels(
+    environment, module_manager_factory, monkeypatch,
+):
+    root, packages, site = environment
+    package = f"modules_{uuid4().hex}"
+    dependency = f"runtime_{uuid4().hex}"
+    project = dependency.replace("_", "-")
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.syspath_prepend(str(root))
+    modules = root / package
+    demo = modules / "demo"
+    demo.mkdir(parents=True)
+    (modules / "__init__.py").touch()
+    manager = module_manager_factory(modules, package=package)
+
+    def publish(version):
+        wheel(packages, project, version, source=f"VERSION = {version!r}\n")
+        (demo / "module.yaml").write_text(
+            f"name: demo\nversion: '{version}'\nrequirements: ['{project}=={version}']\n"
+        )
+        (demo / "main.py").write_text(
+            "from alira.kernel import BaseModule\n"
+            "class Module(BaseModule):\n"
+            "    async def startup(self):\n"
+            f"        import {dependency} as library\n"
+            f"        self.versions = ({version!r}, library.VERSION)\n"
+        )
+
+    try:
+        publish("1.0")
+        await manager.add("demo")
+        await manager.run("demo")
+        assert manager.modules["demo"].versions == ("1.0", "1.0")
+        publish("2.0")
+        await manager.add("demo")
+        assert installed(site) == {project: "2.0"}
+        await manager.unload("demo")
+        await manager.run("demo", protect_running=True)
+        assert manager.modules["demo"].versions == ("2.0", "2.0")
+
+        await manager.remove("demo")
+        assert installed(site) == {}
+        await manager.unload("demo")
+        assert dependency not in sys.modules
+        await manager.add("demo", no_sync=True)
+        await manager.run("demo", protect_running=True)
+        assert installed(site) == {project: "2.0"}
+        assert manager.modules["demo"].versions == ("2.0", "2.0")
+        await manager.unload("demo")
+    finally:
+        await manager.stop()
 
 
 @pytest.mark.parametrize(

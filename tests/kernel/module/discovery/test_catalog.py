@@ -73,6 +73,18 @@ def test_selection_reports_missing_prerequisites_and_cycles(tmp_path):
         catalog.select(["a"])
 
 
+def test_excluded_branch_contributes_no_constraints_aliases_or_prerequisites(tmp_path):
+    entry(tmp_path, "base", "name: base\nversion: '1'")
+    entry(tmp_path, "unused", "name: unused\nversion: '1'\nalias: [base]")
+    entry(tmp_path, "branch", "name: branch\nversion: '1'\nrequired_modules: [missing]")
+    entry(
+        tmp_path, "candidate",
+        "name: candidate\nversion: '1'\nrequired_modules: [unused, base>=2, branch]",
+    )
+    selected = ModuleCatalog(tmp_path).select(["candidate", "base"], exclude={"missing"})
+    assert list(selected) == ["base"]
+
+
 def test_uncached_selection_reads_latest_transitive_declarations(tmp_path):
     consumer = entry(
         tmp_path, "consumer", "name: consumer\nversion: '1'\nrequired_modules: [base>=1]",

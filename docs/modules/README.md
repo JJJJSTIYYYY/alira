@@ -7,8 +7,8 @@
 | 文档 | 内容 |
 | --- | --- |
 | [模块结构与边界](conventions.md) | 目录、独立仓库间 shared 导入、导入方向与模块接口契约边界 |
-| [声明与生命周期](declaration-lifecycle.md) | module.yaml、前置依赖、启动、关闭和健康检查 |
-| [通信接口](communication.md) | 模块间导入、事件模型、订阅、对象处理器、请求响应、等待与方法扩展 |
+| [声明与生命周期](declaration-lifecycle.md) | module.yaml、前置依赖、启动、关闭、健康检查、定向卸载与重新发现 |
+| [通信接口](communication.md) | 模块间导入、定向发送、事件模型、订阅、对象处理器、请求响应、等待与方法扩展 |
 | [日志与文件导出](logging.md) | 共享日志器调用、生命周期与显式导出 |
 | [子进程计算](computer.md) | 计算调用、可序列化输入、重试和取消 |
 
@@ -18,6 +18,7 @@
 | --- | --- |
 | [agent](agent/README.md) | Agent 生成上下文创建、会话复用与消息读写契约 |
 | [database](database/README.md) | 存储事件、数据请求、完成边界和生命周期 |
+| [hotreload](../../src/alira/modules/hotreload/README.md) | 进程内卸载与重载、后置模块恢复和版本升级通知 |
 
 运行命令、模块配置与文件管理见[使用指南](../guides/README.md)。元数据中心、模块依赖解析、存储表结构等内部机制见[框架开发](../development/README.md)。
 
