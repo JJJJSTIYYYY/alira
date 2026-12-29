@@ -18,7 +18,9 @@
 
 ## 入口和启动边界
 
-[`src/alira/main.py`](../../src/alira/main.py) 转入 [`cli/entrypoint.py`](../../src/alira/cli/entrypoint.py)。CLI 先解析参数；管理命令直接调用对应 handler，应用启动由 `run_application` 启动内核，再调用 `manager.run` 执行 `prepare_run → discover → _start_modules → ModuleRuntime.start`。
+[`src/alira/main.py`](../../src/alira/main.py) 转入 [`cli/entrypoint.py`](../../src/alira/cli/entrypoint.py)。CLI 解析参数后，管理命令直接调用对应 handler。需要启动应用时，[`run_application`](../../src/alira/cli/application.py) 启动内核，再调用 `manager.run` 执行 `prepare_run → discover → _start_modules → ModuleRuntime.start`。
+
+单独选择 `hotreload` 或 `reload` 时，CLI 在内核启动和部署预检前按需导入 [hotreload 客户端](../../src/alira/modules/hotreload/src/shared/control.py)。转发成功后客户端直接退出。主进程的[本机控制服务](../../src/alira/modules/hotreload/src/server.py)通过进程内 Apixis 事件提交请求，复用同一套模块管理接口。控制端口、认证和恢复意图由 hotreload 模块管理。内核无需导入控制模块的实现。
 
 管理命令不启动内核生命周期或注册进程信号处理器。构造 ModuleManager 单例只建立依赖管理器、统一模块运行时和 asyncio 锁，不扫描模块或启动服务。
 
@@ -35,7 +37,7 @@
 ## 实现专题
 
 - [模块管理](module-management.md)：元数据、发现、依赖解析、事务和模块调度。
-- [热重载实现与边界](hotreload-readiness.md)说明内核与 hotreload 模块之间的卸载及恢复职责。
+- [热重载实现与边界](hotreload-readiness.md)说明本机请求转发、内核卸载及 hotreload 的恢复职责。
 - [内核运行](kernel-runtime.md)：服务顺序、信号和周期清理。
 - [通信实现](communication.md)：Apixis 事件核心、模块命名空间和方法扩展点。
 - [计算进程](computer.md)与[日志实现](logging.md)：各自的队列、错误和关闭边界。

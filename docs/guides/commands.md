@@ -41,6 +41,7 @@
 | `alira run` | 由 application 启动内核，检查并按需同步模块安装声明要求的环境，不加载业务模块 |
 | `alira run <module> ...` | 启动选定模块及其前置模块 |
 | `alira run <alias> ...` | 通过 `module.yaml` 中 `alias` 声明的别名启动对应模块，与使用规范模块名等价 |
+| `alira run 'hotreload demo'` | 请求当前部署的主进程启动或重载 demo，首次运行可启动[热重载服务](#从另一个终端热重载) |
 | `alira run ... --protect-running` | 开启已启动模块保护；默认关闭，对已有进程增量启动使用 Python 接口 |
 | `alira run 'module_a --foo value' 'module_b --bar value'` | 按引号组分别向各模块的 `startup` 传递启动参数；模块名和参数需替换为实际模块契约 |
 | `alira run ... --sync` | 显式执行业务模块启动前同步，保留无关 Python 包 |
@@ -76,6 +77,31 @@ Alira 运行选项写在引号组外；组内同名选项仍传给模块。无�
 模块 `startup()` 异常会立即打印日志，失败模块标为红色 `name[x]`，被跳过的模块标为灰色；
 汇合分支显示为 `(A -> B, C) -> D`。共享非叶子子图单独展开一次，其他位置引用名称，避免打印全部依赖路径。
 
+### 从另一个终端热重载
+
+在空目录准备一个示例模块，启动当前部署的热重载主进程并保持终端打开。
+
+```bash
+alira init ./demo
+alira add hotreload ./demo
+alira run hotreload
+```
+
+在同一台机器上，用同一用户、同一份 Alira 安装打开第二个终端。
+
+```bash
+alira run 'hotreload demo'           # 首次启动 demo
+# 修改 demo 的源码或 module.yaml 后再执行
+alira run 'reload demo'              # 重载 demo 及受影响的后置模块
+alira run 'hotreload demo --unload'  # 显式停用 demo，保留部署记录
+alira run 'reload --status'          # 查询运行、待恢复和停用状态
+alira run 'reload demo'              # 重新启用 demo 并恢复符合条件的后置模块
+```
+
+**控制请求必须放在同一个引号组中。** `alira run hotreload demo` 会在新进程中选择两个模块一起启动。单独选择 `hotreload` 或 `reload` 时，CLI 先在本机查找当前部署的主进程。找到后转发请求，打印 JSON 结果并退出。客户端跳过本地环境同步，主进程负责准备依赖和启动。此时省略目标可查询状态。
+
+没有主进程时，`alira run hotreload` 启动服务，`alira run 'hotreload demo'` 还会在服务启动后异步处理首批目标，进程继续运行。`--status` 和 `--unload` 要求已有服务。请求失败或结果中的 `failed` 非空时，客户端以非零状态退出。等待超时或连接中断时操作可能已执行，先查询状态再决定是否重试。端口配置见[系统文件](system-files.md)，结果字段见 [hotreload 使用说明](../../src/alira/modules/hotreload/README.md)。
+
 ## 命令封装与公共 Python 接口
 
 CLI 通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python 接口；适配器负责参数解析、打印和终端确认，直接使用全局单例，不接收管理器实例参数。CLI 主入口只构造参数解析器并分发命令。本文中的 `manager` 指 `alira.kernel.module_manager`。
@@ -110,7 +136,7 @@ CLI 通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python �
 | `remove` | `manager.remove(*names, purge=False, no_sync=False, background=False, repair=False, confirm_delete=None)` | `None` |
 | `uninstall` | `manager.uninstall(*names, background=False, repair=False, confirm_delete=None)` | `None` |
 | `migrate` | `manager.migrate()` | `None` |
-| `run` | `manager.run(*names, protect_running=False, no_sync=False, locked=False, frozen=False, force_sync=False, module_args=None, module_kwargs=None)` | `None`；启动完成即返回，CLI 随后等待退出并负责统一关闭 |
+| `run` | `manager.run(*names, protect_running=False, no_sync=False, locked=False, frozen=False, force_sync=False, module_args=None, module_kwargs=None, preflight=None)` | `None`，启动完成即返回。启动应用的 CLI 随后等待退出并负责统一关闭 |
 
 `install` 的 `--manifest`、`--package`、`-r` 对应同一 `manifest` 参数。`run --sync` 对应 `manager.run(force_sync=True)`；启动位置参数和关键词参数分别使用 `module_args`、`module_kwargs`。
 `background=True` 是捕获依赖子进程输出后等待其完成，不是立即返回的后台任务；`prune` 控制是否精确清理无关包。这两项供 Python 集成使用，没有同名 CLI 开关。
@@ -119,7 +145,7 @@ CLI 通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python �
 模块管理器用异步操作锁串行化同实例的管理操作，部署写入另用进程文件锁串行化，默认等待上限 30 秒。
 `lock`、`sync`、`add/install`、`remove/uninstall` 和 `migrate` 均可在已有模块运行时调用，不刷新注册实例，不调用模块启动或停止钩子。只需更新安装声明与模块依赖锁时，使用 `add/install/remove(..., no_sync=True)` 或 `lock()`；`no_sync` 仍保留源码准备和显式 purge 的行为。`sync()` 始终执行包环境同步，没有只更新部署文件的模式。
 默认安装、同步和卸载仍会修改当前解释器的磁盘包环境，显式 purge 仍会删除源码；保留运行实例不代表这些磁盘变更对其后续动态导入没有影响。`tree(frozen=True)` 直接读原模块依赖锁，不经锁定准备。
-没有按运行模块固定 Python 包版本、选择性关闭模块或自动解决版本冲突的并行机制。另一个 CLI 进程也不会向已有进程发送管理请求。
+部署命令不会向已有进程发送控制请求，也不会按运行实例固定 Python 包版本。需要切换运行代码时，使用[热重载请求](#从另一个终端热重载)或重启应用。
 
 ### 运行期间准备，重启后使用
 
@@ -234,13 +260,13 @@ CLI 通过 `src/alira/cli/commands/` 中的命令适配器调用公共 Python �
 
 ### `run`：预检、发现和启动
 
-CLI 与 Python 调用通过同一 `manager.run()` 执行模块启动流程。CLI 入口只解析子命令并分发；`run` 命令适配器解析模块引号组，把模块名称、启动参数和全部运行选项交给 `run_application`。application 打印 Logo 和部署目录、安装 SIGTERM 处理器，登记并启动内核服务，再调用全局 `module_manager.run()`，模块启动完成后等待退出。这些应用输出由 application 负责，运行时模块接口不负责。
+`run` 命令适配器解析模块引号组，把模块名称、启动参数和运行选项交给 `run_application`。[热重载客户端](#从另一个终端热重载)转发请求后直接返回。需要启动应用时，application 打印 Logo 和部署目录、安装 SIGTERM 处理器，登记并启动内核服务，再调用全局 `module_manager.run()`，模块启动完成后等待退出。
 
 `manager.run()` 按以下顺序执行：
 
-1. 按当前发现使用的来源解析所选别名，启动参数字典中的别名键也归一到规范名称。规范名称不触发其他模块的元数据扫描；出现未知名称时才读取全部可用声明查找别名并校验别名命名空间。
+1. 使用同步接口 `manager.resolve_names(*names, frozen=False)` 将所选名称和启动参数中的别名键映射到规范名称。优先使用已注册名称和别名，再查部署来源，`frozen=True` 时查模块依赖锁中的来源。未知名称保留原拼写，交给后续检查报错。
 2. 以规范名称调用 `prepare_run(*names, no_sync=..., locked=..., frozen=..., force_sync=...)`。默认按需同步部署环境；显式 sync 强制准备，使用 `background=True, prune=False, repair=True`。no_sync 跳过这整个依赖准备阶段。
-3. 有模块选择时调用 `discover(names=names, frozen=..., incremental=protect_running)`，检查未知或不可用模块。元数据和依赖图通过后才导入入口，实例尚未启动。默认复用首次发现结果，保护启动允许发现新增模块及其前置模块。
+3. 有模块选择时调用 `discover(names=names, frozen=..., incremental=protect_running, preflight=preflight)`，检查未知或不可用模块。默认复用首次发现结果，保护启动允许发现新增模块及其前置模块。可选的 `preflight` 接收 `manager.select` 的结果，导入前核对声明和来源目录，再重新导入本批未注册模块。详见[组合内核接口](../modules/declaration-lifecycle.md#组合内核接口)。
 4. 选择非空时进入内部模块启动阶段，验证模块依赖图和启动参数。依赖准备已经完成，因此不重复执行 Python 包环境验证。
 5. 按依赖图执行模块 startup，前置完成后才启动依赖方，独立分支可并行；模块加载完成后返回 `None`。
 
@@ -274,7 +300,7 @@ asyncio.run(main())
 
 该接口不会自动 add 未登记模块，调用前仍需按管理流程准备安装声明。依赖解析和既有版本检查保持不变，仍可能拒绝不兼容的请求；保护参数只控制重复启动，不保证被保留实例符合最新部署的版本要求。已有实例及其元数据快照不会被新声明替换。模块启动统一使用 `manager.run()`；`manager.start()` 是内核服务生命周期钩子，只建立依赖版本快照，不启动业务模块。
 startup 的普通异常即时记录，跳过依赖方，独立分支继续；因此 CLI 继续运行不证明全部模块成功。依赖预检和入口导入错误直接传播，不纳入钩子的失败隔离。
-CLI 在 `run_application` 的 finally 中检查 `auto_init.active`，启动已尝试且仍有待清理服务时统一停止，然后移除信号处理器。SIGTERM 请求退出，模块加载完成后进入统一清理；取消 CLI 任务也执行这条关闭流程，不卸载源码或 Python 包。再次执行 alira run 是新进程，不是向已有进程提交加载请求。
+启动应用的 CLI 在 `run_application` 的 finally 中检查 `auto_init.active`，启动已尝试且仍有待清理服务时统一停止，然后移除信号处理器。SIGTERM 请求退出，模块加载完成后进入统一清理。取消 CLI 任务也执行这条关闭流程，不卸载源码或 Python 包。
 
 ### 帮助、空命令与错误处理
 
@@ -355,3 +381,4 @@ Python 删除接口不读取 stdin；回收站失败时由 `confirm_delete(direc
 | 模块依赖锁 | `modules.lock.json`；由 Alira 管理，记录已登记模块的源码信息、Python 依赖版本和包归属。 |
 | 源码安装清单 | 传给 `add --manifest` 等命令的 YAML 文件，如 `package.yml`；列出模块源码位置及可选 Git 修订。 |
 | application | 持有内核服务生命周期的应用外层；CLI 中由 `run_application` 启动内核、调用模块接口并负责退出清理。 |
+| 热重载主进程 | 当前部署中运行 hotreload 控制服务、接收本机请求并实际操作模块的应用进程。 |

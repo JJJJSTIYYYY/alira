@@ -43,11 +43,8 @@ class HotreloadHost:
     async def submit(self, event: ApixEvent) -> None:
         """Release the foreground chain before waiting for any lifecycle hooks."""
         request: HotreloadRequest = get_request(event)
-        if request.action not in ("unload", "reload") or not request.names:
-            raise ValueError("Specify an unload or reload action and at least one module")
         task = asyncio.create_task(
-            self._change(request.action == "reload", request.names),
-            name="hotreload:change", context=Context(),
+            self._execute(request), name=f"hotreload:{request.action}", context=Context(),
         )
         self._tasks.add(task)
         task.add_done_callback(self._finish)
@@ -65,57 +62,80 @@ class HotreloadHost:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
-    async def _change(self, reload: bool, names: tuple[str, ...]) -> HotreloadResult:
+    def _result(
+        self, *, unloaded: frozenset[str] = frozenset(), restored: frozenset[str] = frozenset(),
+        started: frozenset[str] = frozenset(), failed: frozenset[str] = frozenset(),
+    ) -> HotreloadResult:
+        """Snapshot the recovery records and runtime under the same transaction."""
+        return HotreloadResult(
+            unloaded=unloaded, restored=restored, started=started, failed=failed,
+            pending=frozenset(self._saved.keys() - self._disabled),
+            disabled=frozenset(self._disabled), loaded=self._manager.loaded,
+        )
+
+    async def _execute(self, request: HotreloadRequest) -> HotreloadResult:
         manager = self._manager
         upgrades: list[ModuleUpgraded] = []
         async with manager.transaction():
-            # A successful direct start supersedes our snapshot. Discovery alone
-            # neither starts an instance nor changes the user's recovery intent.
+            # Only a successful direct start supersedes a saved registration.
             for name in self._saved.keys() & manager.loaded:
                 del self._saved[name]
                 self._disabled.discard(name)
-
-            # A dependent may already have been removed by an earlier cascade.
-            requested = self._saved.keys() & names
-            live = tuple(name for name in names if name not in requested)
-            targets: tuple[str, ...] = ()
-            affected: set[str] = set()
-            if live:
-                plan = manager.preview_unload(*live)
-                targets = plan.targets
-                affected = set(targets) | plan.dependents
-                if "hotreload" in affected:
+            if request.action == "status":
+                return self._result()
+            reload = request.action == "reload"
+            names = request.names
+            registered = manager.modules.keys() | manager.unavailable
+            if reload:
+                requested = set(manager.resolve_names(*names).values())
+                targets = requested & registered
+            else:
+                # Unload needs only snapshots and the registry, even after
+                # source removal. The kernel resolves live aliases below.
+                requested = self._saved.keys() & names
+                targets = set(names) - requested
+            dependents: frozenset[str] = frozenset()
+            if targets:
+                plan = manager.preview_unload(*targets)
+                targets = set(plan.targets)
+                dependents = plan.dependents
+                if "hotreload" in targets or "hotreload" in dependents:
                     raise ModuleLoadError("A control request cannot unload hotreload")
                 requested.update(targets)
 
             ready: set[str] = set()
+            failed: set[str] = set()
             closure: dict[str, ModuleMetadata] = {}
             if reload:
-                # Validate new declarations before closing any live instance.
                 disabled = self._disabled - requested
-                candidates = (self._saved.keys() | affected) - disabled
+                candidates = (self._saved.keys() | requested | dependents) - disabled
                 closure = manager.select(
                     *sorted(candidates), refresh=candidates, exclude=disabled,
                 )
                 ready = candidates.intersection(closure)
+                # A blocked first start has no recovery record to retry.
+                failed = requested - ready - registered - self._saved.keys()
+                if ready:
+                    await self._prepare(closure, registered - ready)
             else:
                 disabled = self._disabled | requested
 
             # Retire any intervening unstarted registrations for these names.
             # Their empty arguments must not replace a successful startup's record.
-            rediscovered = self._saved.keys() & (requested | ready)
-            rediscovered.intersection_update(manager.modules.keys() | manager.unavailable)
-            removed = (
-                await manager.unload(*targets, *rediscovered)
-                if targets or rediscovered else {}
-            )
+            targets.update(self._saved.keys() & (requested | ready) & registered)
+            removed = await manager.unload(*targets) if targets else {}
             for name, snapshot in removed.items():
                 self._saved.setdefault(name, snapshot)
             self._disabled = disabled
             restored: set[str] = set()
+            started: frozenset[str] = frozenset()
             if ready:
+                before = manager.loaded
                 await self._restore(ready, closure)
-                restored = ready & manager.loaded
+                activated = manager.loaded - before
+                restored = self._saved.keys() & activated
+                started = activated - restored
+                failed.update(ready - activated)
                 for name in closure:
                     if name not in restored:
                         continue
@@ -124,32 +144,40 @@ class HotreloadHost:
                     if old.was_loaded and Version(version) > Version(old.version):
                         upgrades.append(ModuleUpgraded(name, old.version, version))
 
-            result = HotreloadResult(
+            result = self._result(
                 unloaded=frozenset(removed), restored=frozenset(restored),
-                pending=frozenset(self._saved.keys() - self._disabled),
-                disabled=frozenset(self._disabled), failed=frozenset(ready - restored),
+                failed=frozenset(failed), started=started,
             )
 
         for upgrade in upgrades:
             await bus.post_event(event_name=HOTRELOAD_UPGRADED, context=NotificationDTO(upgrade))
         return result
 
-    async def _restore(self, ready: set[str], closure: dict[str, ModuleMetadata]) -> None:
-        """Use ordinary deployment and startup, retaining failed requests for retry."""
+    async def _prepare(self, closure: dict[str, ModuleMetadata], retained: set[str]) -> None:
+        """Check deployment before shutdown, leaving package installation to run()."""
         manager = self._manager
         deployed = manager.list()
-        # run() synchronizes stale dependency declarations at the same version.
-        # Only a new module or a version change requires explicit deployment.
-        changed = [name for name, spec in closure.items() if deployed.get(name) != spec.version]
+        # The retained declaration describes the running instance. Its version
+        # cannot authorize accepting a different version from disk.
+        changed = [
+            name for name, spec in closure.items()
+            if name not in deployed or (name not in retained and deployed[name] != spec.version)
+        ]
         if changed:
-            await manager.add(*changed, background=True)
+            await manager.add(*changed, no_sync=True)
+        else:
+            await manager.lock()
 
+    async def _restore(self, ready: set[str], closure: dict[str, ModuleMetadata]) -> None:
+        """Start selected modules, replaying arguments only from real snapshots."""
+        manager = self._manager
+        saved = ready & self._saved.keys()
         registered = manager.modules.keys() | manager.unavailable
         try:
             await manager.run(
                 *sorted(ready), protect_running=True, preflight=closure,
-                module_args={name: self._saved[name].args for name in ready},
-                module_kwargs={name: self._saved[name].kwargs for name in ready},
+                module_args={name: self._saved[name].args for name in saved},
+                module_kwargs={name: self._saved[name].kwargs for name in saved},
             )
         finally:
             # A failed startup leaves its instance registered. Retire only this

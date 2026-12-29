@@ -14,6 +14,8 @@ from alira.kernel.comlink import (
     bus,
     get_result,
 )
+from alira.kernel.module import ModuleLoadError
+from alira.kernel.module.metadata import validate_module_name
 from alira.shared.type import ModuleNotLoadedError
 
 HOTRELOAD_CHANGE = "modules.change"
@@ -22,10 +24,19 @@ HOTRELOAD_UPGRADED = "module.upgraded"
 
 @dataclass(slots=True)
 class HotreloadRequest(Request):
-    """Change registered modules or revisit saved canonical names."""
+    """Validated names for a change request, or a status query with no targets."""
 
-    action: Literal["unload", "reload"]
+    action: Literal["unload", "reload", "status"]
     names: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if self.action == "status":
+            if self.names:
+                raise ModuleLoadError("Status does not accept module names")
+        elif self.action not in ("reload", "unload") or not self.names:
+            raise ModuleLoadError("Specify an unload or reload action and at least one module")
+        for name in self.names:
+            validate_module_name(name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +48,8 @@ class HotreloadResult:
     pending: frozenset[str]
     disabled: frozenset[str]
     failed: frozenset[str]
+    started: frozenset[str] = frozenset()
+    loaded: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)
@@ -78,13 +91,18 @@ async def unload_modules(*names: str) -> HotreloadResult:
 
 
 async def reload_modules(*names: str) -> HotreloadResult:
-    """Reload named modules and recover eligible dependents using saved arguments.
+    """Start or reload named modules and recover eligible dependents using saved arguments.
 
     Call from an independent task outside lifecycle hooks and affected handlers.
     Check failed for isolated startup failures and pending for deferred modules.
     Cancelling the wait does not cancel an admitted operation.
     """
     return await _change(HotreloadRequest("reload", names))
+
+
+async def module_status() -> HotreloadResult:
+    """Read loaded, pending and disabled names after earlier management work."""
+    return await _change(HotreloadRequest("status", ()))
 
 
 __all__ = [
@@ -94,6 +112,7 @@ __all__ = [
     "HotreloadResponse",
     "HotreloadResult",
     "ModuleUpgraded",
+    "module_status",
     "reload_modules",
     "unload_modules",
 ]

@@ -18,7 +18,7 @@
 | --- | --- |
 | [agent](agent/README.md) | Agent 生成上下文创建、会话复用与消息读写契约 |
 | [database](database/README.md) | 存储事件、数据请求、完成边界和生命周期 |
-| [hotreload](../../src/alira/modules/hotreload/README.md) | 进程内卸载与重载、后置模块恢复和版本升级通知 |
+| [hotreload](../../src/alira/modules/hotreload/README.md) | 本机跨进程控制与进程内事件接口、状态查询、启动、卸载、重载、后置模块恢复和升级通知 |
 
 运行命令、模块配置与文件管理见[使用指南](../guides/README.md)。元数据中心、模块依赖解析、存储表结构等内部机制见[框架开发](../development/README.md)。
 

@@ -1439,7 +1439,7 @@ class ModuleManager:
                 dict.fromkeys((*(module_args or ()), *(module_kwargs or ())))
             )
             resolved = (
-                self._resolve_runtime_names((*names, *argument_names), frozen=frozen)
+                self.resolve_names(*names, *argument_names, frozen=frozen)
                 if names else {}
             )
             names = tuple(dict.fromkeys(resolved[name] for name in names))
@@ -1479,25 +1479,32 @@ class ModuleManager:
             use_cache=False,
         )
 
-    def _resolve_runtime_names(
-        self, names: Collection[str], *, frozen: bool
-    ) -> dict[str, str]:
-        """Resolve registered aliases before reading source locations."""
-        if not names:
-            return {}
+    def resolve_names(self, *names: str, frozen: bool = False) -> dict[str, str]:
+        """Map startup names and aliases to their canonical module names.
+
+        Registered names and aliases take precedence. For other names, consult
+        the deployment sources or, with frozen=True, locked sources. Unknown
+        names retain their spelling for select() or run() to diagnose. Reading
+        an invalid declaration or conflicting aliases raises DependencyError.
+        This does not import entries or change the registry.
+        """
         aliases = self._runtime.aliases
-        if all(
-            name in self._runtime.modules or name in aliases for name in names
-        ):
-            return {name: aliases.get(name, name) for name in names}
+        resolved = {name: aliases.get(name, name) for name in names}
+        pending = [
+            name for name, canonical in resolved.items()
+            if canonical not in self._runtime.declarations
+        ]
+        if not pending:
+            return resolved
         if frozen:
             lock = self._dependencies.ledger.read_lock()
             if lock is None:
-                return {name: name for name in names}
+                return resolved
             locations = self._locations(lock["modules"])
         else:
             locations = self._locations()
-        return self._resolve_aliases(names, locations=locations)
+        resolved.update(self._resolve_aliases(pending, locations=locations))
+        return resolved
 
     @staticmethod
     def _resolve_arguments(
@@ -1580,9 +1587,7 @@ class ModuleManager:
                         (*(module_args or ()), *(module_kwargs or ()))
                     )
                 )
-                resolved = self._resolve_runtime_names(
-                    (*names, *argument_names), frozen=frozen
-                )
+                resolved = self.resolve_names(*names, *argument_names, frozen=frozen)
                 names = tuple(dict.fromkeys(resolved[name] for name in names))
                 module_args = self._resolve_arguments(module_args, resolved)
                 module_kwargs = self._resolve_arguments(module_kwargs, resolved)

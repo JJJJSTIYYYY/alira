@@ -76,6 +76,23 @@ def test_alias_cannot_shadow_another_module_name(tmp_path):
         ModuleCatalog(tmp_path).select(["demo"])
 
 
+def test_startup_name_resolution_uses_registered_and_source_aliases_without_imports(
+    tmp_path, module_manager_factory,
+):
+    manager = module_manager_factory(tmp_path)
+    module = BaseModule("running", "1", alias=["active"])
+    manager.register(module)
+    entry(tmp_path, "new", ["addon"])
+
+    assert manager.resolve_names("active", "addon", "new", "unknown") == {
+        "active": "running", "addon": "new", "new": "new", "unknown": "unknown",
+    }
+    assert manager.resolve_names("active", "unknown", frozen=True) == {
+        "active": "running", "unknown": "unknown",
+    }
+    assert manager.modules == {"running": module}
+
+
 def test_duplicate_aliases_are_rejected_within_the_namespace(tmp_path):
     entry(tmp_path, "first", ["shared"])
     entry(tmp_path, "second", ["shared"])

@@ -14,14 +14,19 @@ from alira.modules.hotreload.src.shared import (
     HOTRELOAD_CHANGE,
     HOTRELOAD_UPGRADED,
     ModuleUpgraded,
+    module_status,
     reload_modules,
     unload_modules,
 )
+from alira.shared.application import config
 from alira.shared.type import ModuleNotLoadedError
 
 
 @pytest.fixture
-async def control(tmp_path, module_manager_factory, monkeypatch):
+async def control(tmp_path, module_manager_factory, monkeypatch, unused_tcp_port):
+    state = config.deployment_state_directory()
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "config.yaml").write_text(f"HOTRELOAD:\n  ports: [{unused_tcp_port}]\n")
     package = f"hotreload_test_{uuid4().hex}"
     root = tmp_path / package
     root.mkdir()
@@ -78,6 +83,7 @@ async def test_cascade_reloads_changed_sources_arguments_and_notifies_upgrade(co
         notification = await waiter.wait()
     assert notification.context.data == ModuleUpgraded("child", "1", "2")
     assert result.restored == {"base", "child", "leaf"}
+    assert result.started == {"extra"}
     assert not result.pending
     assert not result.failed
     assert not result.disabled
@@ -85,6 +91,100 @@ async def test_cascade_reloads_changed_sources_arguments_and_notifies_upgrade(co
     assert manager.modules["peer"] is peer
     assert manager.modules["child"].state == ("new", ("profile",), {"flag": True})
     assert manager.list()["child"] == "2"
+
+
+async def test_reload_starts_new_targets_and_restarts_registered_ones_in_one_batch(control):
+    manager, write = control
+    peer = manager.modules["peer"]
+    write("child", "base", code="new")
+    write("helper", "peer")
+    write("extra", "child", "helper", aliases=("addon",))
+
+    result = await reload_modules("child", "addon", "extra")
+
+    assert result.unloaded == result.restored == {"child", "leaf"}
+    assert result.started == {"extra", "helper"}
+    assert result.loaded == manager.loaded
+    assert not result.failed
+    assert manager.modules["peer"] is peer
+    assert manager.modules["child"].state == ("new", ("profile",), {"flag": True})
+    assert manager.modules["extra"].state == ("old", (), {})
+    assert {"extra", "helper"} <= manager.deployments
+
+
+async def test_first_start_cannot_bypass_a_disabled_prerequisite(control):
+    manager, write = control
+    await unload_modules("base")
+    write("extra", "child")
+    write("independent")
+
+    result = await reload_modules("extra", "independent")
+
+    assert result.started == {"independent"}
+    assert result.failed == {"extra"}
+    assert result.disabled == {"base"}
+    assert result.pending == {"child", "leaf"}
+    assert "extra" not in manager.deployments
+    assert (await reload_modules("base")).restored == {"base", "child", "leaf"}
+    assert "extra" not in manager.loaded
+    assert (await reload_modules("extra")).started == {"extra"}
+
+
+async def test_partial_first_start_reports_failures_without_fabricating_snapshots(control):
+    manager, write = control
+    write("broken", fail=True)
+    write("blocked", "broken")
+    write("other", "peer")
+
+    result = await reload_modules("other", "blocked", "broken")
+
+    assert result.started == {"other"}
+    assert result.failed == {"broken", "blocked"}
+    assert not result.restored
+    assert not result.pending
+    assert result.failed.isdisjoint(manager.modules)
+    write("broken", code="fixed")
+    result = await reload_modules("blocked")
+    assert result.started == {"broken", "blocked"}
+    assert manager.modules["broken"].state == ("fixed", (), {})
+
+
+async def test_status_distinguishes_discovery_from_direct_start(control):
+    manager, _ = control
+    await unload_modules("base")
+    manager.discover(names=["child"], incremental=True)
+    status = await module_status()
+    assert status.loaded == {"peer", "hotreload"}
+    assert status.disabled == {"base"}
+    assert status.pending == {"child", "leaf"}
+    await manager.run("child", protect_running=True)
+    status = await module_status()
+    assert status.loaded == {"peer", "hotreload", "base", "child"}
+    assert not status.disabled
+    assert status.pending == {"leaf"}
+    assert not (status.started or status.restored or status.unloaded or status.failed)
+
+
+@pytest.mark.parametrize("drift", ["source", "constraint", "retained"])
+async def test_deployment_drift_is_detected_before_closing_live_dependents(control, drift):
+    manager, write = control
+    instances = dict(manager.modules)
+    write("base", version="2")
+    if drift != "source":
+        await manager.add("base", no_sync=True)
+    if drift == "constraint":
+        write("child", "base<2")
+    if drift == "retained":
+        # The running v1 base was already deployed at v2. Refreshing child
+        # must not implicitly authorize a third version of base from disk.
+        write("base", version="3")
+        write("child", "base", version="2")
+    deployed = manager.list()
+    with pytest.raises(DependencyError, match="version"):
+        await reload_modules("child")
+    assert manager.loaded == instances.keys()
+    assert dict(manager.modules) == instances
+    assert manager.list() == deployed
 
 
 @pytest.mark.parametrize("rediscover", [False, True])
@@ -337,3 +437,35 @@ async def test_shutdown_cancels_a_request_waiting_for_the_transaction(control):
         await manager.stop()
         with pytest.raises(asyncio.CancelledError):
             await request
+
+
+async def test_client_timeout_does_not_replay_or_cancel_the_admitted_change(control, monkeypatch):
+    from alira.modules.hotreload.src.shared import control as client
+
+    manager, _ = control
+    calls = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def shutdown():
+        calls.append("shutdown")
+        entered.set()
+        await release.wait()
+
+    manager.modules["child"].shutdown = shutdown
+    monkeypatch.setattr(client, "COMMAND_TIMEOUT", 0.25)
+    async def forward():
+        async with client.control_launch(["child"], {"unload": True}):
+            pytest.fail("Disconnected client started a second application")
+
+    caller = asyncio.create_task(forward())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        with pytest.raises(DependencyError, match="result unknown"):
+            await caller
+    finally:
+        release.set()
+    status = await asyncio.wait_for(module_status(), 3)
+    assert calls == ["shutdown"]
+    assert status.disabled == {"child"}
+    assert status.pending == {"leaf"}

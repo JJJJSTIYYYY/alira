@@ -39,6 +39,12 @@ uv pip install --python .venv/bin/python setuptools 'pydantic>=2,<3'
 
 独立 CLI 测试在临时环境离线安装本地 wheel，内核依赖的锁定版本需已在 uv 缓存中。
 
+[热重载测试](../../tests/modules/hotreload/)可单独运行。跨进程用例使用临时用户目录和外部示例模块，需要允许子进程在 `127.0.0.1` 上监听和连接 TCP 端口，并支持 SIGTERM。
+
+```bash
+.venv/bin/python -m pytest -q tests/modules/hotreload
+```
+
 模块通信测试无需通过 `ModuleManager` 登记源码归属。验证[对象订阅](../modules/communication.md#对象订阅)的导入行为时，在含有效 `module.yaml` 的目录下放置测试源码，用独立 Python 进程导入，避免测试夹具提前创建事件核心。默认的 `@bus.subscriber` 允许在创建事件核心前构造 Host。使用 `init=True` 时，构造带订阅声明的对象前须先创建 Apixis 事件核心，无需执行模块发现。
 
 测试函数本身需要发布或订阅时，可使用 `tests/conftest.py` 的 `comlink_test_sources` pytest 测试夹具指定测试目录的模块命名空间。每个测试会隔离共享元数据管理中心的状态，测试源码所属的模块命名空间通过源码归属查询接口提供。独立模块元数据快照测试使用 `ModuleMetadataManager._new_for_tests()`，不提供热重载入口。

@@ -1,6 +1,6 @@
 name: "hotreload"
 version: "0.1.0"
-description: "In-process module unload, reload and dependent recovery"
+description: "Local control service for module startup, unload, reload and dependent recovery"
 alias:
 - "reload"
 required_modules: []
