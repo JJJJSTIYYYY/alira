@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +40,7 @@ _reservation: ContextVar[_Reservation | None] = ContextVar("hotreload.reservatio
 
 
 def ports() -> tuple[int, ...]:
-    """Read the ordered port registry, with per-deployment overrides."""
+    """Read the deployment's distinct candidate ports."""
     settings = YamlConfig(
         config.deployment_state_directory() / "config.yaml",
         defaults=Path(config.ALIRA_HOME) / "config.yaml",
@@ -126,9 +126,16 @@ def verified(signature: object, expected: str) -> bool:
     return isinstance(signature, str) and hmac.compare_digest(signature.encode(), expected.encode())
 
 
-async def _probe(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-) -> tuple[dict, bytes] | None:
+type _Connection = tuple[asyncio.StreamReader, asyncio.StreamWriter, dict, bytes]
+
+
+async def _probe(port: int, writers: set[asyncio.StreamWriter]) -> _Connection | None:
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT):
+            reader, writer = await asyncio.open_connection(ADDRESS, port, limit=MAX_MESSAGE)
+    except (ConnectionRefusedError, TimeoutError):
+        return None
+    writers.add(writer)
     nonce = secrets.token_hex(32)
     try:
         async with asyncio.timeout(PROBE_TIMEOUT):
@@ -145,7 +152,7 @@ async def _probe(
     signature = identity.pop("proof", None)
     if not verified(signature, proof(key, "server", nonce, identity)):
         raise DependencyError("Cannot authenticate the hotreload service")
-    return identity, key
+    return reader, writer, identity, key
 
 
 async def _send(
@@ -176,23 +183,46 @@ async def _send(
         raise DependencyError("Failed to start: " + ", ".join(response["failed"]))
 
 
-async def _forward(request: HotreloadRequest, registry: tuple[int, ...]) -> bool:
-    """Only retry discovery, never a command that might have reached its target."""
-    for port in registry:
-        try:
-            async with asyncio.timeout(PROBE_TIMEOUT):
-                reader, writer = await asyncio.open_connection(ADDRESS, port, limit=MAX_MESSAGE)
-        except (ConnectionRefusedError, TimeoutError):
-            continue
-        try:
-            peer = await _probe(reader, writer)
+async def _discover(
+    registry: tuple[int, ...], writers: set[asyncio.StreamWriter],
+) -> _Connection | None:
+    """Race probes without letting a faulty peer preempt a valid primary."""
+    probes = [asyncio.create_task(_probe(port, writers)) for port in registry]
+    error = None
+    try:
+        for completed in asyncio.as_completed(probes):
+            try:
+                peer = await completed
+            except (DependencyError, OSError) as exc:
+                error = exc
+                continue
             if peer is not None:
-                await _send(reader, writer, *peer, request)
-                return True
-        finally:
-            writer.close()
+                return peer
+        if error is not None:
+            raise error
+        return None
+    finally:
+        for task in probes:
+            task.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
 
-    return False
+
+async def _forward(request: HotreloadRequest, registry: tuple[int, ...]) -> bool:
+    """Keep just the authenticated connection and submit the command once."""
+    writers: set[asyncio.StreamWriter] = set()
+    try:
+        peer = await _discover(registry, writers)
+        if peer is None:
+            return False
+        reader, writer, identity, key = peer
+        writers.remove(writer)
+    finally:
+        for other in writers:
+            other.close()
+
+    with closing(writer):
+        await _send(reader, writer, identity, key, request)
+    return True
 
 
 @asynccontextmanager
@@ -201,7 +231,7 @@ async def control_launch(
 ) -> AsyncIterator[bool]:
     """Yield whether the CLI should boot the kernel or has already forwarded the call.
 
-    Probe in registry order. A concurrent cold start may own the process lock
+    Probe all ports concurrently. A concurrent cold start may own the process lock
     before its listener is ready. Give that process time to start without
     running another local deployment preflight.
     """

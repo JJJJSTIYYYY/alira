@@ -4,17 +4,23 @@ import asyncio
 import json
 import os
 import socket
+from contextlib import AsyncExitStack, closing
 
 import pytest
 
 from alira.kernel import DependencyError
+from alira.modules.hotreload.src import server
 from alira.modules.hotreload.src.server import ControlServer
+from alira.modules.hotreload.src.shared import control
 from alira.modules.hotreload.src.shared.control import (
     ADDRESS,
     PROTOCOL,
     SERVICE,
     control_launch,
     deployment_id,
+    encode,
+    proof,
+    read_message,
 )
 from alira.shared.application import config
 
@@ -106,6 +112,82 @@ async def test_all_ports_busy_fails_and_releases_owner_lock(registry):
         assert replacement.serving
     finally:
         await replacement.stop()
+
+
+async def test_primary_skips_busy_ports_in_random_order(
+    registry, unused_tcp_port_factory, monkeypatch,
+):
+    first, second = unused_tcp_port_factory(), unused_tcp_port_factory()
+    # Force the occupied port to be tried first, then the second free candidate.
+    monkeypatch.setattr(server, "sample", lambda ports, k: list(reversed(ports)))
+    with socket.socket() as occupied:
+        occupied.bind((ADDRESS, 0))
+        occupied.listen()
+        registry(first, second, occupied.getsockname()[1])
+        owner = ControlServer()
+        try:
+            await owner.start(())
+            reader, writer = await asyncio.open_connection(ADDRESS, second)
+            with closing(writer):
+                writer.write(encode({"action": "probe", "nonce": "test"}))
+                assert (await read_message(reader))["service"] == SERVICE
+        finally:
+            await owner.stop()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_parallel_probes_send_one_command_and_close_other_connections(
+    registry, monkeypatch, disconnect,
+):
+    # Require all peers to see the probe before either authenticated peer replies.
+    # The silent peer must be cancelled well before its probe timeout.
+    monkeypatch.setattr(control, "PROBE_TIMEOUT", 10)
+    key = os.urandom(32)
+    (config.deployment_state_directory() / "hotreload.key").write_bytes(key)
+    roles = ("silent", "incompatible", "primary", "primary")
+    ready = asyncio.Barrier(len(roles))
+    commands = []
+
+    async def peer(reader, writer, role):
+        with closing(writer):
+            probe = await read_message(reader)
+            assert probe["action"] == "probe"
+            if role == "incompatible":
+                writer.write(encode({
+                    "service": SERVICE, "protocol": PROTOCOL + 1, "deployment": deployment_id(),
+                }))
+            await ready.wait()
+            if role != "primary":
+                assert await reader.read() == b""
+                return
+            identity = {
+                "service": SERVICE, "protocol": PROTOCOL, "deployment": deployment_id(),
+                "instance": "test", "challenge": "test",
+            }
+            identity["proof"] = proof(key, "server", probe["nonce"], identity)
+            writer.write(encode(identity))
+            if line := await reader.readline():
+                commands.append(json.loads(line))
+                if not disconnect:
+                    writer.write(encode({"instance": "test", "failed": []}))
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as clients, AsyncExitStack() as listeners:
+        ports = []
+        for role in roles:
+            listener = await listeners.enter_async_context(await asyncio.start_server(
+                lambda r, w, role=role: clients.create_task(peer(r, w, role)), ADDRESS, 0,
+            ))
+            ports.append(listener.sockets[0].getsockname()[1])
+        registry(*ports)
+        if disconnect:
+            with pytest.raises(DependencyError, match="result unknown"):
+                async with control_launch(["demo"], {}):
+                    pytest.fail("Must not retry a command after disconnect")
+        else:
+            async with control_launch(["demo"], {}) as primary:
+                assert not primary
+    assert len(commands) == 1
+    assert commands[0]["action"] == "reload" and commands[0]["names"] == ["demo"]
 
 
 @pytest.mark.parametrize("peer", ["unrelated", "different_deployment", "incompatible"])

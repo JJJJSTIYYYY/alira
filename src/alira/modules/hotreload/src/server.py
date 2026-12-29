@@ -7,6 +7,7 @@ import os
 import secrets
 from collections.abc import Coroutine
 from dataclasses import fields
+from random import sample
 
 from alira.kernel import DependencyError
 from alira.shared import logger
@@ -44,9 +45,9 @@ class ControlServer:
         return self._server is not None and self._server.is_serving()
 
     async def start(self, targets: tuple[str, ...]) -> str:
-        """Bind the first free registered port while holding the primary lock."""
+        """Try each registered port at most once in random order under the primary lock."""
         self._lock, registry = acquire_primary()
-        for port in registry:
+        for port in sample(registry, k=len(registry)):
             try:
                 self._server = await asyncio.start_server(
                     self._accept, ADDRESS, port, limit=MAX_MESSAGE, start_serving=False,
