@@ -18,14 +18,16 @@ if __name__ == "__main__":
         check=True,
     )
 
-    # Locked sync fetches wheels directly. Cache their index entries too so
-    # isolated CLI tests can resolve the local Alira wheel fully offline.
+    # Locked sync fetches wheels directly. Offline CLI tests need both the
+    # platform metadata for pip install and universal metadata for uv run.
     pins = kernel_packages()
     del pins["alira-harness"]
-    subprocess.run(
-        ["uv", "pip", "compile", "--python", sys.executable, "-"],
-        input="".join(f"{name}=={version}\n" for name, version in pins.items()),
-        text=True,
-        stdout=subprocess.DEVNULL,
-        check=True,
-    )
+    constraints = "".join(f"{name}=={version}\n" for name, version in pins.items())
+    for flags in ((), ("--universal",)):
+        subprocess.run(
+            ["uv", "pip", "compile", *flags, "--python", sys.executable, "-"],
+            input=constraints,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
