@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from my_llm import ToolCall
 
 from alira.modules.agent.src.core.graph import AgentGraphCreator, agent_graph
+from alira.modules.tool.src import ToolNode
 from alira.modules.agent.src.shared.model.message import (
     AliraAssistantMessage,
     AliraToolMessage,
@@ -60,7 +61,7 @@ async def test_custom_messages_key_reaches_tool_node():
 
     graph = (
         AgentGraphCreator(CustomState, messages_key="conversation")
-        .add_tools([hello])
+        .add_node(ToolNode([hello], messages_key="conversation"))
         .compile_agent("tools")
     )
     result = await graph.invoke(
@@ -124,7 +125,7 @@ async def test_server_lifespan_handles_local_events_health_and_shutdown(
     stop.assert_awaited_once()
 
 
-async def test_add_tools_forwards_llm_binding_with_custom_messages_key():
+async def test_tool_node_forwards_llm_binding_with_custom_messages_key():
     class CustomState(TypedDict, total=False):
         conversation: Annotated[list, AutoMerge()]
         observed: str
@@ -138,7 +139,7 @@ async def test_add_tools_forwards_llm_binding_with_custom_messages_key():
 
     graph = (
         AgentGraphCreator(CustomState, messages_key="conversation")
-        .add_tools([hello], bind_llm_node="model")
+        .add_node(ToolNode([hello], messages_key="conversation", bind_llm_node="model"))
         .add_node(model)
         .compile_agent("tools")
     )

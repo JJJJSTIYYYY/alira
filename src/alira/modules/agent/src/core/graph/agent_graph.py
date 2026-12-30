@@ -1,20 +1,45 @@
-'''AgentGraph should only manage a context prepare node, a messages __COMPRESSOR__ node and a llm node.
-The tool node should be portable; we simply send a tool call event to the foreign tool module
-and wait its result whenever a tool call is generated.
-'''
+"""Apixis graph lifecycle for one Alira generation.
 
+Only preparation, compression and model calls are graph nodes. The model
+publishes tool requests to independent executors through the module bus.
+"""
+
+import asyncio
 from typing import get_type_hints
 
-from apixis.core.graph import BaseNode, GraphManager, NodeGraph
+from alira.kernel.comlink import GraphManager, NodeGraph
 
-from alira.modules.tool.src import BaseTool, ToolNode
-from alira.modules.tool.src.base import ToolFunction
-from alira.modules.tool.src.utils.manager import ToolManager
-from alira.modules.agent.src.shared.model.identity import ConversationIdentity
+from ...shared.events import GenerationRunRequest
+from ...shared.model.loop import LoopResult
+from ..context import generation_context
+from .nodes import AgentNodes, AgentState
 
 
 class AgentGraph(NodeGraph):
     """Alira agent graph using the Apixis execution lifecycle."""
+
+    async def run_nodes(self, nodes: AgentNodes) -> AgentState:
+        """Wait for this generation and close an in-flight node on cancellation."""
+        context = self.create_context({})
+        # A nested invoke may need to reacquire the last dispatch permit on
+        # exit. Keep its cancellation separate so we can first stop the node
+        # holding that permit, even when the model stream is blocked.
+        invocation = asyncio.create_task(self.invoke(graph_context=context))
+        try:
+            state = await asyncio.shield(invocation)
+            if context.status == "aborted":
+                raise asyncio.CancelledError
+            return state
+        except asyncio.CancelledError:
+            if context.is_active:
+                context.abort()
+            active = nodes.active_task
+            if active is not None and not active.done():
+                active.cancel()
+                await asyncio.gather(active, return_exceptions=True)
+            invocation.cancel()
+            await asyncio.gather(invocation, return_exceptions=True)
+            raise
 
 
 class AgentGraphCreator(GraphManager):
@@ -93,34 +118,37 @@ class AgentGraphCreator(GraphManager):
             exist_ok=exist_ok,
         )
 
-    def add_tools(
-        self,
-        tools: list[ToolFunction | BaseTool | ToolManager],
-        node_name: str = "tools",
-        *,
-        bind_llm_node: str | BaseNode | None = None,
-        identity: ConversationIdentity | None = None,
-    ):
-        """Add tools for agent.
 
-        Tools added by this method will be organized as :class:`ToolNode`.
+async def run_generation(request: GenerationRunRequest) -> LoopResult:
+    """Consume a pending generation and release its graph on every exit.
 
-        Args:
-            tools: Tool managers, discovered MCP tools, or function tools.
-            node_name: Optional tools node name.
-            bind_llm_node: Optional LLM node name or node object to run next.
-            identity: Identity selecting a resident MCP manager's tool catalog.
-
-        Returns:
-            This creator, allowing fluent graph construction.
-        """
-        self.add_node(
-            ToolNode(
-                tools,
-                node_name,
-                messages_key=self.messages_key,
-                bind_llm_node=bind_llm_node,
-                identity=identity,
-            )
+    Cancelling a graph invocation prevents further commits but does not stop a
+    running Apixis node. Join that node before exposing a terminal generation.
+    Already admitted module events remain owned by their respective handlers.
+    """
+    generation = request.generation
+    if generation.status != "pending":
+        raise RuntimeError("An Agent graph requires a pending generation.")
+    generation.transition_to("running")
+    try:
+        nodes = AgentNodes(request)
+        # One preparation plus at most one compression and one model node per attempt.
+        attempts = nodes.config["max_llm_calls"] + nodes.config["max_llm_retries"]
+        graph = (
+            AgentGraphCreator(AgentState)
+            .add_nodes([nodes.context_prepare, nodes.context_summary, nodes.llm_call])
+            .compile_agent("context_prepare", max_steps=1 + 2 * attempts, no_snapshot=True)
         )
-        return self
+        with graph, generation_context(generation):
+            state = await graph.run_nodes(nodes)
+        messages = state["messages"]
+        nodes.context["messages"] = messages
+        result = LoopResult(generation, messages[-1], tuple(messages), nodes.runtime["llm_calls"])
+        generation.transition_to("finished")
+        return result
+    except BaseException:
+        generation.transition_to("aborted")
+        raise
+    finally:
+        if request.stream:
+            generation.stream_pipe.put_nowait(None)

@@ -119,13 +119,23 @@ def divide_conversation_context(
 
 
 def cut_compressed_context(messages: list[AliraMessage]) -> list[AliraMessage]:
-    """Return history from the latest __COMPRESSOR__ message, including it.
+    """Project the last summary and its retained messages into model order.
 
-    Without a marker, return the original list. Otherwise, return a new list
-    starting at the marker. Detection uses the message name. Neither the input
-    list nor its message objects are modified; message objects are shared.
+    Legacy markers already precede their tail. A summary appended to a stored
+    branch names the first retained message, which may precede older summaries.
+    Never include those superseded markers or mutate the caller's history.
     """
     for index in range(len(messages) - 1, -1, -1):
-        if messages[index].name == "__COMPRESSOR__":
-            return messages[index:]
+        marker = messages[index]
+        if marker.name != "__COMPRESSOR__":
+            continue
+        retained_uid = marker.extensions.get("retained_from_uid")
+        if retained_uid and index:
+            for start in range(index - 1, -1, -1):
+                if messages[start].message_uid == retained_uid:
+                    return [
+                        marker,
+                        *(m for m in messages[start:] if m.name != "__COMPRESSOR__"),
+                    ]
+        return messages[index:]
     return messages

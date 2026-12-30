@@ -46,8 +46,8 @@ async def save_messages(
 
     Args:
         messages: Ordered Alira messages with node/parent IDs already filled.
-            Compressed messages use parent_id for the last ordinary node of
-            their compressed prefix. The list and messages are shared with
+            Compressed messages use parent_id for the selected branch leaf.
+            Their retained tail is identified separately by message UID. The list and messages are shared with
             request plugins, which may modify them before persistence.
         identity: Existing user and conversation receiving the delta.
 

@@ -86,6 +86,7 @@ class GenerationManager:
         messages: list[AliraMessage] = (
             list(inputs) if isinstance(inputs, list) else [inputs] if inputs else []
         )
+        input_count = len(messages)
         if conversation_key is not None:
             event = await bus.post_and_wait(
                 event_name=AGENT_CONTEXT_LOAD_MESSAGES,
@@ -121,7 +122,9 @@ class GenerationManager:
             },
         )
 
-        generation = Generation(identity=identity, loop_parameter=loop_parameter)
+        generation = Generation(
+            identity=identity, loop_parameter=loop_parameter, input_count=input_count,
+        )
         if conversation_key is not None:
             self.generation_cache[conversation_key] = generation
         return generation

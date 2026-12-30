@@ -133,7 +133,7 @@ async def test_one_graph_node_routes_function_and_mcp_managers(manager):
     mcp_tools = await manager.get_mcp_tools(META, IDENTITY)
     graph = (
         AgentGraphCreator(State)
-        .add_tools([functions, manager], identity=IDENTITY)
+        .add_node(ToolNode([functions, manager], identity=IDENTITY))
         .compile_agent("tools")
     )
     result = await graph.invoke(state("first", "local", "second"))

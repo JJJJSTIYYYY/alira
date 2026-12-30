@@ -1,5 +1,5 @@
 """Agent graphs powered by Apixis."""
 
-from alira.modules.agent.src.core.graph.agent_graph import AgentGraph, AgentGraphCreator
+from .agent_graph import AgentGraph, AgentGraphCreator, run_generation
 
-__all__ = ["AgentGraph", "AgentGraphCreator"]
+__all__ = ["AgentGraph", "AgentGraphCreator", "run_generation"]

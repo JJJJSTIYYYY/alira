@@ -1,21 +1,26 @@
 from typing import ClassVar, Self
 
 from alira.kernel.comlink import ApixEvent, bus, get_request, set_result
-from alira.modules.agent.src.manager.generation_manager import GenerationManager
-from alira.modules.agent.src.shared.events import (
+
+from .core.graph import run_generation
+from .manager.generation_manager import GenerationManager
+from .shared.events import (
     AGENT_GENERATION_CREATE,
+    AGENT_GENERATION_RUN,
     GenerationCreateRequest,
     GenerationCreateResponse,
+    GenerationRunRequest,
+    GenerationRunResponse,
 )
 
 
 @bus.subscriber
 class AgentHost:
-    """Listen for generation requests and delegate creation to GenerationManager.
+    """Prepare pending generations and run them only on explicit requests.
 
     AgentModule registers declared handlers after start and awaits aunhandle
     before stop, including captured requests and their history loads. Construction
-    needs no event core. The host does not execute or close generations.
+    needs no event core. Each run owns its graph until the handler exits.
     """
 
     _instance: ClassVar[Self | None] = None
@@ -66,3 +71,10 @@ class AgentHost:
             identity=request.identity, config=request.config, unsuspend=request.unsuspend,
         )
         set_result(event, GenerationCreateResponse(generation))
+
+    @bus.handles(AGENT_GENERATION_RUN, module="*", background=False)
+    async def handle_generation_run(self, event: ApixEvent) -> None:
+        """Keep the run in the foreground so shutdown drains its final writes."""
+        request: GenerationRunRequest = get_request(event)
+        result = await run_generation(request)
+        set_result(event, GenerationRunResponse(result))

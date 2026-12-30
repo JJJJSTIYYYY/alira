@@ -75,14 +75,14 @@ wheels = [
 
 [[package]]
 name = "apixis"
-version = "3.2.0"
+version = "3.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f5/f4/9c9aa6bedbe02486e3e238e6c54529b10e78e677c558505eda1258fa06e7/apixis-3.2.0.tar.gz", hash = "sha256:d1f2bc6893edbf30b6d1fb34aec705ffa7149db6dec8d220bd5e3e9c5a10d4ca", size = 415887, upload-time = "2026-12-23T18:02:52.851Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ff/02/a21f21f404b7c1f5f1ef7bebe010f0225aa16abebc05cee2f6dd20f20c4d/apixis-3.2.1.tar.gz", hash = "sha256:736e99406f825c309f7a2c67babeb809e527c17a55071fbea7e4220e711b37be", size = 422691, upload-time = "2026-12-26T14:50:07.312Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0f/4c/a5a7c38aa7baf816a9b3ec86464672982f4fc0bba9e5dd74a70c4613e7b7/apixis-3.2.0-py3-none-any.whl", hash = "sha256:1dd04627629638b01f382621e4ebf965272dd1c4d5e234a166f337ae11b1ef2e", size = 98386, upload-time = "2026-12-23T18:02:51.077Z" },
+    { url = "https://files.pythonhosted.org/packages/05/1a/492823e3b9b3d94fa2cd465b474ea0486cdfd2881c46766c8c0c90533ce7/apixis-3.2.1-py3-none-any.whl", hash = "sha256:c6878597f6950deda0193c5bf8390c69e96de06bdf2bb441a193df72e564974a", size = 99431, upload-time = "2026-12-26T14:50:05.714Z" },
 ]
 
 [[package]]

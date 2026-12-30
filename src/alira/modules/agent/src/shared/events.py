@@ -1,17 +1,15 @@
-"""Public Agent event names and typed payloads.
+"""Public Agent request and response contracts carried by ReqRespDTO."""
 
-Creation and context requests use ReqRespDTO and the request/response pairs
-below. Other names reserve inactive lifecycle/loop integration points; they
-have no active publication contract.
-"""
-
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from alira.kernel.comlink import Request, Response
-from alira.modules.agent.src.shared.model.controller import Config
-from alira.modules.agent.src.shared.model.generation import Generation
-from alira.modules.agent.src.shared.model.identity import ConversationIdentity
-from alira.modules.agent.src.shared.model.message import AliraMessage
+
+from .model.controller import Config
+from .model.generation import Generation
+from .model.identity import ConversationIdentity
+from .model.loop import GenerationOptions, LoopResult
+from .model.message import AliraMessage, AliraToolMessage, ToolCall
+from .model.tools import FunctionTool
 
 
 @dataclass(slots=True)
@@ -30,6 +28,55 @@ class GenerationCreateResponse(Response):
     """Prepared pending generation, without starting execution."""
 
     generation: Generation
+
+
+@dataclass(slots=True)
+class GenerationRunRequest(Request):
+    """Run a pending generation using only the supplied function schemas."""
+
+    generation: Generation
+    stream: bool = True
+    system_prompt: list[AliraMessage] = field(default_factory=list)
+    parameters: GenerationOptions = field(default_factory=dict)
+    tools: list[FunctionTool] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class GenerationRunResponse(Response):
+    """Final model reply, active context and number of regular model calls."""
+
+    result: LoopResult
+
+
+@dataclass(slots=True)
+class LoopPrepareRequest(Request):
+    """Extend the model context once, after history loading and before inference.
+
+    Foreground subscribers may edit or replace the request, including runtime
+    prompts, tool declarations and model options. Message objects are borrowed.
+    History edits are model-only. Keep the generation and its identity intact.
+    """
+
+    generation: Generation
+    messages: list[AliraMessage]
+    system_prompt: list[AliraMessage]
+    parameters: GenerationOptions
+    tools: list[FunctionTool]
+
+
+@dataclass(slots=True)
+class LoopToolsRequest(Request):
+    """Execute one model batch. The executor owns authorization and timeouts."""
+
+    generation: Generation
+    tool_calls: list[ToolCall]
+
+
+@dataclass(slots=True)
+class LoopToolsResponse(Response):
+    """One tool message for each requested call, in the original order."""
+
+    messages: list[AliraToolMessage]
 
 
 @dataclass(slots=True)
@@ -77,5 +124,3 @@ AGENT_CONTEXT_SAVE_MESSAGES = "context.save.messages"
 
 AGENT_LOOP_PREPARE = "loop.prepare"
 AGENT_LOOP_TOOLS = "loop.tools"
-AGENT_LOOP_PERSIST = "loop.persist"
-AGENT_LOOP_STREAM = "loop.stream"

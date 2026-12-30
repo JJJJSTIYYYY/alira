@@ -240,3 +240,14 @@ def test_cut_context_accepts_empty_history():
 def test_cut_context_recognizes_the_marker_name_on_a_regular_user_message():
     marker = AliraUserMessage(name="__COMPRESSOR__", content=[TextContent("summary")])
     assert cut_compressed_context([AliraUserMessage(), marker]) == [marker]
+
+
+def test_latest_appended_summary_replays_only_ordinary_retained_rows():
+    old, first, second = AliraUserMessage(), AliraUserMessage(), AliraAssistantMessage()
+    prior = AliraCompressedMessage(extensions={"retained_from_uid": first.message_uid})
+    latest = AliraCompressedMessage(extensions={"retained_from_uid": first.message_uid})
+    final = AliraAssistantMessage()
+    stored = [old, first, prior, second, latest, final]
+    projected = cut_compressed_context(stored)
+    assert projected == [latest, first, second, final]
+    assert cut_compressed_context(projected) == projected

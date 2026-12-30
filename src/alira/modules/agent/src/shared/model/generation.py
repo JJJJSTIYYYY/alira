@@ -28,6 +28,8 @@ class Generation:
     identity: ConversationIdentity | None = None
     created_at: float = field(default_factory=time.time)
     loop_parameter: LoopParameter = field(default_factory=LoopParameter)
+    # Only the trailing inputs supplied at creation need to be persisted.
+    input_count: int = 0
     stream_pipe: Queue = field(default_factory=Queue, repr=False)
     status: Literal["pending", "running", "suspended", "finished", "aborted"] = (
         "pending"
