@@ -396,9 +396,10 @@ def test_sync_repairs_incomplete_distribution_metadata(
         app.python_run("import sysconfig; print(sysconfig.get_path('purelib'))")
     )
     path = site / "left_pkg-1.0.dist-info/METADATA"
-    if metadata is None:
-        path.unlink()
-    else:
+    # Break uv's hard link before corrupting the installed copy. The cached
+    # wheel must stay intact for the repair and subsequent offline installs.
+    path.unlink()
+    if metadata is not None:
         path.write_text(metadata)
     app.run("sync", "--locked")
     assert app.packages() == core | {"left-pkg": "1.0", "shared-pkg": "1.0"}
