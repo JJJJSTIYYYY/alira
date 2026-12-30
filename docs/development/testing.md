@@ -37,7 +37,7 @@ uv pip install --python .venv/bin/python setuptools 'pydantic>=2,<3'
 .venv/bin/python -m pytest -q tests/kernel/module/test_deployment_cli.py tests/kernel/module/test_isolated_commands.py
 ```
 
-独立 CLI 测试在临时环境离线安装本地 wheel，内核依赖的锁定版本需已在 uv 缓存中。
+独立 CLI 测试在临时环境离线安装本地 wheel。首次运行或更换 uv 缓存目录后，先执行项目同步和上面的全量测试依赖安装脚本。项目同步下载内核依赖，脚本按已安装的版本补齐离线解析所需的索引记录。
 
 [热重载测试](../../tests/modules/hotreload/)可单独运行。跨进程用例使用临时用户目录和外部示例模块，需要允许子进程在 `127.0.0.1` 上监听和连接 TCP 端口，并支持 SIGTERM。
 

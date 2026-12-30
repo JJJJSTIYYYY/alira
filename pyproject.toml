@@ -48,6 +48,8 @@ cache-keys = [{file = "pyproject.toml"}, {file = "src/alira/_version.py"}]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Spawned process workers must be able to import test functions with the pytest CLI.
+pythonpath = ["."]
 addopts = "--import-mode=importlib"
 # Process-global runtime queues share one asyncio loop across tests.
 asyncio_mode = "auto"
